@@ -246,6 +246,9 @@ type harness struct {
 	dt     zarr.DataType
 	rng    *rand.Rand
 	report *caseReport
+	// pyMeta, if set, corrects zarr-python's metadata documents before
+	// they are compared; compareStores stores the corrected ones.
+	pyMeta func([]byte) []byte
 }
 
 // caseReport counts what was compared.
@@ -353,6 +356,10 @@ func (h *harness) compareStores(when string) {
 	for _, k := range pk {
 		h.report.Comparisons++
 		if isMetadataKey(k) {
+			if fixed := h.pyMeta; fixed != nil && !bytes.Equal(fixed(py[k]), py[k]) {
+				py[k] = fixed(py[k])
+				must(t, os.WriteFile(filepath.Join(h.pyDir, k), py[k], 0o644))
+			}
 			if !bytes.Equal(py[k], gs[k]) {
 				t.Fatalf("%s: %s differs:\n%s", when, k, lineDiff(string(py[k]), string(gs[k])))
 			}

@@ -29,8 +29,8 @@ type ArraySpec struct {
 	Type     DataType
 	// FillValue defaults to the type's zero value (false, 0, 0.0, "", NaT).
 	// Go values of the element type are accepted, as are the JSON
-	// spellings "NaN", "Infinity", "-Infinity" and hex bit patterns, a
-	// json.RawMessage, or a 0-d *NDArray.
+	// spellings "NaN", "Infinity", "-Infinity" and, for floats, hex bit
+	// patterns ("0x7fc00001"), a json.RawMessage, or a 0-d *NDArray.
 	FillValue any
 
 	// The codecs, as zarr-python's create_array takes them: Filters

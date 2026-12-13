@@ -26,6 +26,11 @@ type storedCase struct {
 	resize []uint64
 	// compressed: chunks are compared by value, not byte for byte.
 	compressed bool
+	// nanFill is a hex NaN fill other than the canonical NaN, which Go
+	// writes back as stored and zarr-python as "NaN" (TestKnownPythonIssues
+	// nan_fill_rewritten). zarr-python's documents get it back before they
+	// are compared, and its store keeps it, so both read the same fill.
+	nanFill string
 }
 
 func v2Doc(shape, chunks, dtype, fill, extra string) string {
@@ -94,6 +99,11 @@ func storedCases() []storedCase {
 		return storedCase{name: name, docs: map[string]string{"zarr.json": doc}}
 	}
 	refused := func(c storedCase) storedCase { c.refused = true; return c }
+	nanFill := func(name, dataType, fill string) storedCase {
+		c := v3(name, v3Doc(`[5]`, dataType, regular(`[2]`), `"`+fill+`"`, bytesLE, ``))
+		c.nanFill = fill
+		return c
+	}
 	grown := func(c storedCase, shape ...uint64) storedCase { c.resize = shape; return c }
 	return []storedCase{
 		// Chunk sizes of 0, false and true (zarr-python 3.4.1 repairs).
@@ -148,6 +158,28 @@ func storedCases() []storedCase {
 		v3("v3-template-format", withKeys(v3Doc(`[4, 6]`, `"int8"`, regular(`[2, 3]`), `0`, `[{"name": "bytes"}]`, ``), `{"name": "template", "configuration": {"format": "c{1}.{0}", "separator": null}}`)),
 		refused(v3("v3-template-both", withKeys(v3Doc(`[4, 6]`, `"int8"`, regular(`[2, 3]`), `0`, `[{"name": "bytes"}]`, ``), `{"name": "template", "configuration": {"template": "c{1}.{0}", "format": "c{1}.{0}"}}`))),
 		refused(v3("v3-template-none", withKeys(v3Doc(`[4, 6]`, `"int8"`, regular(`[2, 3]`), `0`, `[{"name": "bytes"}]`, ``), `{"name": "template", "configuration": {"separator": "/"}}`))),
+		// Float fills as hex bit patterns (zarr-python 3 does not write them).
+		v3("v3-fill-hex", v3Doc(`[5]`, `"float32"`, regular(`[2]`), `"0x3f800000"`, bytesLE, ``)),
+		v3("v3-fill-hex-negative-zero", v3Doc(`[5]`, `"float32"`, regular(`[2]`), `"0x80000000"`, bytesLE, ``)),
+		v3("v3-fill-hex-infinity", v3Doc(`[5]`, `"float64"`, regular(`[2]`), `"0xfff0000000000000"`, bytesLE, ``)),
+		v3("v3-fill-hex-nan-upper", v3Doc(`[5]`, `"float32"`, regular(`[2]`), `"0x7FC00000"`, bytesLE, ``)),
+		v3("v3-fill-hex-float16", v3Doc(`[5]`, `"float16"`, regular(`[2]`), `"0x3c00"`, bytesLE, ``)),
+		v3("v3-fill-hex-complex", v3Doc(`[5]`, `"complex64"`, regular(`[2]`), `["0x3f800000", "0x40000000"]`, bytesLE, ``)),
+		// zarr-python reads float16 NaN fills without their payload and
+		// quiets signaling ones (TestKnownPythonIssues nan_fill_bits), so
+		// those are left to the unit tests.
+		nanFill("v3-fill-nan-payload", `"float32"`, "0x7fc00001"),
+		nanFill("v3-fill-nan-r-na", `"float64"`, "0x7ff00000000007a2"), // R's NA
+		nanFill("v3-fill-nan-negative", `"float32"`, "0xffc00000"),
+		refused(v3("v3-fill-hex-int", v3Doc(`[5]`, `"int32"`, regular(`[2]`), `"0x00000001"`, bytesLE, ``))),
+		refused(v3("v3-fill-hex-long", v3Doc(`[5]`, `"float32"`, regular(`[2]`), `"0x7fc000000"`, bytesLE, ``))),
+		refused(v3("v3-fill-hex-empty", v3Doc(`[5]`, `"float32"`, regular(`[2]`), `"0x"`, bytesLE, ``))),
+		refused(v2("v2-fill-hex", v2Doc(`[5]`, `[2]`, `"<f4"`, `"0x3f800000"`, ``))),
+		refused(v2("v2-fill-hex-complex", v2Doc(`[5]`, `[2]`, `"<c8"`, `["0x3f800000", 0.0]`, ``))),
+		refused(v3("v3-fill-hex-upper-prefix", v3Doc(`[5]`, `"float32"`, regular(`[2]`), `"0X3f800000"`, bytesLE, ``))),
+		// Non-finite attributes, which Python's json writes bare.
+		v3("v3-attributes-non-finite", strings.Replace(v3Doc(`[5]`, `"float32"`, regular(`[2]`), `0.0`, bytesLE, ``), `"attributes": {}`, `"attributes": {"i": Infinity, "m": [-Infinity], "n": NaN}`, 1)),
+		{name: "v2-attributes-non-finite", docs: map[string]string{".zarray": v2Doc(`[5]`, `[2]`, `"<f4"`, `"NaN"`, ``), ".zattrs": `{"i": Infinity, "m": [-Infinity], "n": NaN}`}},
 	}
 }
 
@@ -161,6 +193,11 @@ func TestStoredDocuments(t *testing.T) {
 		t.Run(sc.name, func(t *testing.T) {
 			o := pythonOracle(t)
 			h := newHarness(t, o, Case{Parity: ptrBool(!sc.compressed)}, seedOf(t.Name()))
+			if sc.nanFill != "" {
+				h.pyMeta = func(doc []byte) []byte {
+					return bytes.Replace(doc, []byte(`"fill_value": "NaN"`), []byte(`"fill_value": "`+sc.nanFill+`"`), 1)
+				}
+			}
 			for _, dir := range []string{h.pyDir, h.goDir} {
 				for name, doc := range sc.docs {
 					p := filepath.Join(dir, "arr", name)
@@ -223,6 +260,9 @@ func (h *harness) adopt(refused bool) bool {
 	}
 	for name, enc := range py.Documents {
 		want, _ := base64.StdEncoding.DecodeString(enc)
+		if h.pyMeta != nil {
+			want = h.pyMeta(want)
+		}
 		h.report.Comparisons++
 		if !bytes.Equal(want, goDocs[name]) {
 			t.Fatalf("%s to write back differs:\n%s", name, lineDiff(string(want), string(goDocs[name])))
@@ -288,24 +328,36 @@ func TestTruncatedShards(t *testing.T) {
 	}
 }
 
-// TestGroupExtraFields checks Zarr v3 group documents with extra fields:
-// objects with "must_understand": false are kept and written back (also in
-// consolidated metadata), others refused, as zarr-python 3.4.1 does.
-func TestGroupExtraFields(t *testing.T) {
+// TestStoredGroups opens group documents other programs stored with both
+// implementations: Zarr v3 extra fields (objects with "must_understand":
+// false are kept and written back, also in consolidated metadata, others
+// refused, as zarr-python 3.4.1 does), and attributes Python's json writes
+// bare (NaN, Infinity and -Infinity).
+func TestStoredGroups(t *testing.T) {
 	ctx := context.Background()
+	const nonFinite = `{"i": Infinity, "m": [-Infinity], "n": NaN}`
 	for _, c := range []struct {
-		name, doc string
-		refused   bool
+		name    string
+		docs    map[string]string
+		refused bool
 	}{
-		{"kept", `{"ext": {"must_understand": false, "x": 1}, "zarr_format": 3, "node_type": "group", "attributes": {"a": 1}}`, false},
-		{"not-object", `{"zarr_format": 3, "node_type": "group", "attributes": {}, "ext": [1]}`, true},
-		{"must-understand", `{"zarr_format": 3, "node_type": "group", "attributes": {}, "ext": {"must_understand": true}}`, true},
+		{"extra-field-kept", map[string]string{"zarr.json": `{"ext": {"must_understand": false, "x": 1}, "zarr_format": 3, "node_type": "group", "attributes": {"a": 1}}`}, false},
+		{"extra-field-not-object", map[string]string{"zarr.json": `{"zarr_format": 3, "node_type": "group", "attributes": {}, "ext": [1]}`}, true},
+		{"extra-field-must-understand", map[string]string{"zarr.json": `{"zarr_format": 3, "node_type": "group", "attributes": {}, "ext": {"must_understand": true}}`}, true},
+		{"v3-attributes-non-finite", map[string]string{"zarr.json": `{"zarr_format": 3, "node_type": "group", "attributes": ` + nonFinite + `}`}, false},
+		{"v2-attributes-non-finite", map[string]string{".zgroup": `{"zarr_format": 2}`, ".zattrs": nonFinite}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			o := pythonOracle(t)
 			py, gd := t.TempDir(), t.TempDir()
-			for _, dir := range []string{py, gd} {
-				must(t, os.WriteFile(filepath.Join(dir, "zarr.json"), []byte(c.doc), 0o644))
+			format := 3
+			for name, doc := range c.docs {
+				if name == ".zgroup" {
+					format = 2
+				}
+				for _, dir := range []string{py, gd} {
+					must(t, os.WriteFile(filepath.Join(dir, name), []byte(doc), 0o644))
+				}
 			}
 			var pyDocs struct {
 				Documents map[string]string `json:"documents"`
@@ -321,10 +373,16 @@ func TestGroupExtraFields(t *testing.T) {
 			if pyErr != nil || goErr != nil {
 				t.Fatalf("open: python %v; go %v", pyErr, goErr)
 			}
-			must(t, o.call("update_attributes", map[string]any{"store": py, "path": "", "attributes": map[string]any{"b": 2}}, nil))
-			must(t, g.SetAttributes(ctx, map[string]any{"a": 1, "b": 2}))
+			// "z" sorts after the stored keys, which zarr-python keeps in
+			// their order and Go writes sorted.
+			attrs := map[string]any{"z": 2}
+			for k, v := range g.Attributes() {
+				attrs[k] = v
+			}
+			must(t, o.call("update_attributes", map[string]any{"store": py, "path": "", "attributes": map[string]any{"z": 2}}, nil))
+			must(t, g.SetAttributes(ctx, attrs))
 			compareDirs(t, py, gd, "after setting attributes")
-			ac := hierarchyCase(Case{Shape: []uint64{3}, Chunks: []uint64{2}}, 3)
+			ac := hierarchyCase(Case{Shape: []uint64{3}, Chunks: []uint64{2}}, format)
 			must(t, o.call("create", map[string]any{"store": py, "path": "x", "case": ac}, nil))
 			spec, err := ac.goSpec()
 			must(t, err)

@@ -462,9 +462,16 @@ func parseV2Fill(raw json.RawMessage, d DataType) (fillValue, error) {
 		}
 		return parseFillValue(nil, d)
 	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil && strings.HasPrefix(s, "0x") && d.Kind == KindFloat {
-		return fillValue{}, fmt.Errorf("zarr: hex fill_value %q is not valid in Zarr v2", s)
+	// Hex bit patterns are Zarr v3's, for floats and complex components.
+	var parts []json.RawMessage
+	if d.Kind != KindComplex || json.Unmarshal(raw, &parts) != nil {
+		parts = []json.RawMessage{raw}
+	}
+	for _, p := range parts {
+		var s string
+		if json.Unmarshal(p, &s) == nil && strings.HasPrefix(s, "0x") && (d.Kind == KindFloat || d.Kind == KindComplex) {
+			return fillValue{}, fmt.Errorf("zarr: hex fill_value %q is not valid in Zarr v2", s)
+		}
 	}
 	return parseFillValue(raw, d)
 }

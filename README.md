@@ -171,6 +171,12 @@ Icechunk repositories.
   so documents other programs wrote in another key order or with other codec
   defaults may be rewritten differently. Zarr v2 `.zarray` documents are
   rewritten as zarr-python writes them.
+- A Zarr v3 float fill value that is a NaN other than `"NaN"` (one with a
+  payload, such as R's `NA`, or with the sign bit set) is written back as
+  its hex bit pattern, as TensorStore does; zarr-python 3.4.2 writes
+  `"NaN"`. Hex fill values need two digits per byte (`"0x7fc00001"`) and
+  are refused for integers and in Zarr v2, and `rN` fill values must have
+  exactly N/8 bytes.
 - Concurrent writes to the same chunk are not coordinated, as in zarr-python.
 - Attributes written from Go maps have sorted keys.
 - `ZipStore` keeps written values in memory until `Close`.

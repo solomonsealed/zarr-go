@@ -3,6 +3,7 @@ package consistency
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"math"
 	"testing"
@@ -104,6 +105,32 @@ func TestKnownPythonIssues(t *testing.T) {
 				t.Fatalf("go changed the array: %v", got.Data)
 			}
 		}},
+		{"nan_fill_bits", "a Zarr v3 NaN fill_value other than \"NaN\" is written back as \"NaN\", and read without its payload (float16) or quieted (signaling NaNs): zarr-python holds it as a Python float", func(t *testing.T) {
+			for _, c := range []struct{ dt, fill, want string }{{"float32", "0x7fc00001", "0100c07f"}, {"float16", "0x7e01", "017e"}, {"float32", "0x7f800001", "0100807f"}} {
+				a, _ := storedV3(t, c.dt, c.fill)
+				got, _ := a.Get(ctx, zarr.Index(0))
+				doc, _ := a.Metadata().Document()
+				if hex.EncodeToString(got.Data) != c.want || !bytes.Contains(doc, []byte(`"fill_value": "`+c.fill+`"`)) {
+					t.Fatalf("%s %s: go reads % x and writes back\n%s", c.dt, c.fill, got.Data, doc)
+				}
+			}
+		}},
+		{"hex_fill_width", "a Zarr v3 hex fill_value is read by its number of digits (4, 8 or 16: float16, float32 or float64), not by the data type: \"0x3c00\" is 1.0 in a float32 array (TensorStore reads it zero-extended)", func(t *testing.T) {
+			st := zarr.NewMemoryStore()
+			must(t, st.Set(ctx, "a/zarr.json", []byte(storedV3Doc("float32", "0x3c00"))))
+			if _, err := zarr.OpenArray(ctx, st, "a", nil); err == nil {
+				t.Fatal("go accepted 4 hex digits for float32")
+			}
+		}},
+		{"nan_fill_chunks", "any NaN counts as a NaN fill_value: a chunk of NaNs with other bits is not stored, and reads back as the fill (Go does the same, so both store the same chunks)", func(t *testing.T) {
+			a, st := storedV3(t, "float64", "0x7ff00000000007a2")
+			v, _ := zarr.FromSlice([]uint64{2}, []float64{math.NaN(), math.NaN()})
+			must(t, a.Set(ctx, v))
+			got, _ := a.Get(ctx, zarr.Index(0))
+			if _, stored, _ := st.Get(ctx, "a/c/0", zarr.ByteRange{}); stored || hex.EncodeToString(got.Data) != "a20700000000f07f" {
+				t.Fatalf("go stored the chunk (%v) and reads % x", stored, got.Data)
+			}
+		}},
 		{"empty_buffers", "numcodecs LZ4, Zstd and Blosc cannot decode their own output for empty buffers, and Fletcher32 cannot encode one", func(t *testing.T) {
 			for _, spec := range []string{`{"name": "numcodecs.lz4"}`, `{"name": "numcodecs.zstd"}`, `{"name": "numcodecs.blosc"}`, `{"name": "numcodecs.fletcher32"}`} {
 				var cs zarr.CodecSpec
@@ -138,6 +165,22 @@ func TestKnownPythonIssues(t *testing.T) {
 			}
 		})
 	}
+}
+
+// storedV3Doc is a little-endian 1-d Zarr v3 array of two elements, as
+// oracle.py's _stored_v3 stores it.
+func storedV3Doc(dataType, fill string) string {
+	return v3Doc(`[2]`, `"`+dataType+`"`, regular(`[2]`), `"`+fill+`"`, bytesLE, ``)
+}
+
+func storedV3(t *testing.T, dataType, fill string) (*zarr.Array, *zarr.MemoryStore) {
+	t.Helper()
+	ctx := context.Background()
+	st := zarr.NewMemoryStore()
+	must(t, st.Set(ctx, "a/zarr.json", []byte(storedV3Doc(dataType, fill))))
+	a, err := zarr.OpenArray(ctx, st, "a", nil)
+	must(t, err)
+	return a, st
 }
 
 func newArray(t *testing.T, spec zarr.ArraySpec) *zarr.Array {
