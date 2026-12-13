@@ -57,6 +57,8 @@ ZARR_PYTHON=.venv/bin/python go test ./consistency/ -run TestFixtures -zarr.reco
 | `TestStoredDocuments` | Metadata other programs stored, opened by both: the invalid chunk shapes zarr-python 3.4.1 repairs (sizes of 0, `false` and `true`, float edges, "regular" grids listing edges; written by zarr-python 2.18–3.3), v2 data types spelled with a byte order that does not apply (netCDF-C, Zarr.jl, jzarr), `μs` and scaled generic time units, extra fields, the `template` chunk key encoding as zarr-template 0.1 stored it (`"format"`), and documents both must refuse (invalid chunk sizes, compressed shard indexes, indivisible nested shards). Both must write back the same documents and agree after writes, resizes and attribute updates. |
 | `TestTruncatedShards`, `TestGroupExtraFields`, `TestConsolidatedRepairs` | Shards too short for their index are refused on every path; group extra fields are kept, written back and consolidated, or refused; consolidated metadata keeps a document as stored until its repair is stored. |
 | `TestHierarchy` | Groups, implicit parents, attributes and consolidated metadata (v2 and v3), and member listings. |
+| `TestOverwrite` | Creating groups and arrays with overwrite over groups with members, arrays with chunks, files without Zarr metadata and the root: the same files remain. |
+| `TestZipStores` | Zip archives written by zarr-python's `ZipStore` and by Go's `CreateZipStore`: the same entries, listed and read the same by both. |
 | `TestCodecParity` | 201 codec configurations on buffers from 0 bytes to 300 KB: byte-identical output where deterministic, and each side decoding the other's output. |
 | `TestCastValue` | The `cast_value` codec against cast-value-rs, which zarr-python's codec runs: every pair of the integer and float types both support, every rounding mode and `out_of_range` rule, value by value on range limits, halfway points, integers beyond 2^53 and special values, including the values both refuse. |
 | `TestNarrowFloats` | bfloat16, float8, float6 and float4 conversions against ml_dtypes: every bit pattern decoded, and values around every representable number and halfway point encoded. |
@@ -81,6 +83,10 @@ The comparison works around these; Go handles each case correctly.
   `ValueError` (`replace_ellipsis` compares items with `==`).
 - numcodecs' LZ4, Zstd and Blosc cannot decode their own output for an empty
   buffer, and Fletcher32 cannot encode one.
+- Creating a group or array with `overwrite=True` at a path inside an array
+  (such as `a/c`) deletes the array's chunks below that path, then raises
+  `ValueError` because the parent is an array. Go refuses before deleting
+  anything.
 - `cast_value` (cast-value-rs 0.5.1) on x86_64 rounds float64 to float16
   twice, through float32, with `nearest-even` and `nearest-away`: the
   `half` crate's F16C path converts `f as f32` first. A float64 just past a

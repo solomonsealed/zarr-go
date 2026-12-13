@@ -123,8 +123,9 @@ zarr-python does.
 attributes, extra fields of Zarr v3 groups (objects with
 `"must_understand": false`, kept and written back), and consolidated
 metadata in both zarr-python formats (`ConsolidateMetadata`; opening a group
-uses it automatically). Creating a node over an existing one with
-`Overwrite` validates the new node before deleting the old one.
+uses it automatically). Creating a node with `Overwrite` deletes everything
+under its path first, as zarr-python does, but only after validating the new
+node and checking that the path is not inside an array.
 
 **Stores.** `MemoryStore`, `LocalStore` (zarr-python's directory layout,
 atomic writes), `ZipStore`, and `FSStore` for any `io/fs.FS` such as
