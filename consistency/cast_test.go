@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -25,7 +26,7 @@ func TestCastValue(t *testing.T) {
 	srcs := []string{"int8", "uint8", "int32", "int64", "uint64", "float16", "float32", "float64"}
 	dsts := []string{"int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float16", "float32", "float64"}
 	modes := []string{"nearest-even", "towards-zero", "towards-positive", "towards-negative", "nearest-away"}
-	total, refused := 0, 0
+	total, refused, viaFloat32 := 0, 0, 0
 	for _, src := range srcs {
 		dt := zarr.MustDataType(src)
 		vals := castValues(t, rng, dt)
@@ -58,6 +59,10 @@ func TestCastValue(t *testing.T) {
 							t.Errorf("%s: % x: go refuses, cast-value-rs %s", name, in, *w)
 						case w != nil && base64.StdEncoding.EncodeToString(got[i]) != *w:
 							wb, _ := base64.StdEncoding.DecodeString(*w)
+							if roundedViaFloat32(src, dst, mode, in, wb) {
+								viaFloat32++
+								continue
+							}
 							t.Errorf("%s: % x: go % x, cast-value-rs % x", name, in, got[i], wb)
 						}
 						if w == nil {
@@ -70,6 +75,23 @@ func TestCastValue(t *testing.T) {
 		}
 	}
 	t.Logf("%d casts compared, %d refused by both", total, refused)
+	if viaFloat32 > 0 {
+		t.Logf("cast-value-rs rounded %d float64 to float16 casts twice, through float32 (x86_64; see README)", viaFloat32)
+	}
+}
+
+// roundedViaFloat32 reports whether want is what cast-value-rs gives on
+// x86_64 for a float64 cast to float16 with nearest-even rounding: the
+// value rounded to float32 and then to float16, because the half crate's
+// F16C path converts f64 with "f as f32" first. Go rounds once, as the
+// spec requires and as cast-value-rs does on arm64.
+func roundedViaFloat32(src, dst, mode string, in, want []byte) bool {
+	if src != "float64" || dst != "float16" || mode != "nearest-even" {
+		return false
+	}
+	v := math.Float64frombits(binary.LittleEndian.Uint64(in))
+	twice, err := zarr.FromValues([]uint64{1}, zarr.MustDataType("float16"), []float64{float64(float32(v))})
+	return err == nil && bytes.Equal(twice.Data, want)
 }
 
 // castValues returns values of dt that exercise casts: range limits of
