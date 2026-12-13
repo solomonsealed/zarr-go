@@ -43,29 +43,37 @@ func hierarchyCase(c Case, format int) Case {
 	return c
 }
 
-// buildHierarchy creates the test hierarchy with Go (o == nil) or zarr-python.
+// buildHierarchy creates the test hierarchy in dir with Go (o == nil) or
+// zarr-python.
 func buildHierarchy(t *testing.T, o *oracle, dir string, format int) {
 	t.Helper()
-	ctx := context.Background()
-	gs := zarr.NewLocalStore(dir)
+	if o == nil {
+		buildHierarchyIn(t, zarr.NewLocalStore(dir), format)
+		return
+	}
 	for _, g := range hierarchyGroups {
-		if o != nil {
-			if err := o.call("create_group", map[string]any{"store": dir, "path": g.path, "zarr_format": format, "attributes": g.attrs}, nil); err != nil {
-				t.Fatal(err)
-			}
-		} else if _, err := zarr.CreateGroup(ctx, gs, g.path, zarr.GroupSpec{ZarrFormat: format, Attributes: g.attrs}, &zarr.CreateOptions{Overwrite: true}); err != nil {
+		if err := o.call("create_group", map[string]any{"store": dir, "path": g.path, "zarr_format": format, "attributes": g.attrs}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, a := range hierarchyArrays {
-		c := hierarchyCase(a.c, format)
-		if o != nil {
-			if err := o.call("create", map[string]any{"store": dir, "path": a.path, "case": c}, nil); err != nil {
-				t.Fatal(err)
-			}
-			continue
+		if err := o.call("create", map[string]any{"store": dir, "path": a.path, "case": hierarchyCase(a.c, format)}, nil); err != nil {
+			t.Fatal(err)
 		}
-		spec, err := c.goSpec()
+	}
+}
+
+// buildHierarchyIn creates the test hierarchy in a store with Go.
+func buildHierarchyIn(t *testing.T, gs zarr.WritableStore, format int) {
+	t.Helper()
+	ctx := context.Background()
+	for _, g := range hierarchyGroups {
+		if _, err := zarr.CreateGroup(ctx, gs, g.path, zarr.GroupSpec{ZarrFormat: format, Attributes: g.attrs}, &zarr.CreateOptions{Overwrite: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, a := range hierarchyArrays {
+		spec, err := hierarchyCase(a.c, format).goSpec()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +156,13 @@ func pyListing(t *testing.T, o *oracle, dir string, consolidated bool) string {
 // goListing lists a hierarchy with Go.
 func goListing(t *testing.T, dir string, consolidated bool) string {
 	t.Helper()
-	root, err := zarr.OpenGroup(context.Background(), zarr.NewLocalStore(dir), "", nil)
+	return goListingOf(t, zarr.NewLocalStore(dir), consolidated)
+}
+
+// goListingOf lists the hierarchy in a store with Go.
+func goListingOf(t *testing.T, store zarr.Store, consolidated bool) string {
+	t.Helper()
+	root, err := zarr.OpenGroup(context.Background(), store, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

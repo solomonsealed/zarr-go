@@ -1,11 +1,19 @@
 package zarr
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/fstest"
 )
 
 // storeContract exercises the Store interfaces.
@@ -135,4 +143,252 @@ func TestFSAndZipStores(t *testing.T) {
 		os.WriteFile(filepath.Join(dir, "x", k), v, 0o644)
 	}
 	check(NewFSStore(os.DirFS(filepath.Join(dir, "x"))))
+}
+
+func TestZipStoreWriteAndReopen(t *testing.T) {
+	ctx := context.Background()
+	zpath := filepath.Join(t.TempDir(), "s.zip")
+	z, err := CreateZipStore(zpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeContract(t, z)
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Errorf("second Close: %v", err)
+	}
+	zr, err := OpenZipStore(zpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	if keys, err := zr.List(ctx, ""); err != nil || !slices.Equal(keys, []string{"a/zarr.json", "b/x", "zarr.json"}) {
+		t.Errorf("reopened keys = %v, %v", keys, err)
+	}
+	if err := zr.Set(ctx, "k", nil); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("Set on a read archive: %v", err)
+	}
+	if err := zr.Delete(ctx, "zarr.json"); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("Delete on a read archive: %v", err)
+	}
+	if _, err := OpenZipStore(filepath.Join(t.TempDir(), "missing.zip")); err == nil {
+		t.Error("opened a missing archive")
+	}
+	if _, err := NewZipStoreReader(bytes.NewReader([]byte("not a zip")), 9); err == nil {
+		t.Error("read an invalid archive")
+	}
+}
+
+// TestZipStoreEntries reads stored and deflated entries, whole and in
+// ranges, and checks how entry names map to keys.
+func TestZipStoreEntries(t *testing.T) {
+	ctx := context.Background()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range []struct {
+		name   string
+		method uint16
+		data   string
+	}{
+		{"stored", zip.Store, "0123456789"},
+		{"a/deflated", zip.Deflate, "0123456789"},
+		{"dir/", zip.Store, ""},
+		{"/lead", zip.Store, "x"},
+		{"dup", zip.Store, "first"},
+		{"dup", zip.Store, "second"},
+	} {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: e.name, Method: e.method})
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(w, e.data)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	z, err := NewZipStoreReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"stored", "a/deflated"} {
+		for _, tc := range []struct {
+			r    ByteRange
+			want string
+		}{{ByteRange{}, "0123456789"}, {ByteRange{Offset: 3, Length: 4}, "3456"}, {ByteRange{Offset: 7}, "789"}, {ByteRange{Offset: -2}, "89"}, {ByteRange{Offset: 10}, ""}} {
+			got, ok, err := z.Get(ctx, key, tc.r)
+			if err != nil || !ok || string(got) != tc.want {
+				t.Errorf("Get(%s, %v) = %q, %v, %v", key, tc.r, got, ok, err)
+			}
+		}
+		for _, r := range []ByteRange{{Offset: 11}, {Offset: 8, Length: 3}, {Offset: -11}} {
+			if _, ok, err := z.Get(ctx, key, r); err == nil || !ok {
+				t.Errorf("Get(%s, %v): ok=%v err=%v", key, r, ok, err)
+			}
+		}
+	}
+	if got, _, _ := z.Get(ctx, "lead", ByteRange{}); string(got) != "x" {
+		t.Errorf("leading slash: %q", got)
+	}
+	if got, _, _ := z.Get(ctx, "dup", ByteRange{}); string(got) != "second" {
+		t.Errorf("duplicate entry: %q", got)
+	}
+	if _, ok, err := z.Get(ctx, "dir", ByteRange{}); ok || err != nil {
+		t.Errorf("directory entry: ok=%v err=%v", ok, err)
+	}
+	if keys, _ := z.List(ctx, ""); !slices.Equal(keys, []string{"a/deflated", "dup", "lead", "stored"}) {
+		t.Errorf("List = %v", keys)
+	}
+	if names, _ := z.ListDir(ctx, ""); !slices.Equal(names, []string{"a", "dup", "lead", "stored"}) {
+		t.Errorf("ListDir = %v", names)
+	}
+	if names, _ := z.ListDir(ctx, "a/"); !slices.Equal(names, []string{"deflated"}) {
+		t.Errorf("ListDir a/ = %v", names)
+	}
+}
+
+// noReadAt hides io.ReaderAt from an FS's files.
+type noReadAt struct{ fs.FS }
+
+func (f noReadAt) Open(name string) (fs.File, error) {
+	file, err := f.FS.Open(name)
+	return struct{ fs.File }{file}, err
+}
+
+func TestFSStore(t *testing.T) {
+	ctx := context.Background()
+	fsys := fstest.MapFS{
+		"zarr.json":   {Data: []byte("{}")},
+		"a/zarr.json": {Data: []byte("{}")},
+		"a/c/0/1":     {Data: []byte("0123456789")},
+		"b/x":         {Data: []byte{}},
+	}
+	s := NewFSStore(fsys)
+	if keys, err := s.List(ctx, ""); err != nil || !slices.Equal(keys, []string{"a/c/0/1", "a/zarr.json", "b/x", "zarr.json"}) {
+		t.Errorf("List = %v, %v", keys, err)
+	}
+	if keys, err := s.List(ctx, "a/"); err != nil || !slices.Equal(keys, []string{"a/c/0/1", "a/zarr.json"}) {
+		t.Errorf("List a/ = %v, %v", keys, err)
+	}
+	if names, err := s.ListDir(ctx, ""); err != nil || !slices.Equal(names, []string{"a", "b", "zarr.json"}) {
+		t.Errorf("ListDir = %v, %v", names, err)
+	}
+	if names, err := s.ListDir(ctx, "a/c/"); err != nil || !slices.Equal(names, []string{"0"}) {
+		t.Errorf("ListDir a/c/ = %v, %v", names, err)
+	}
+	if names, err := s.ListDir(ctx, "missing/"); err != nil || names != nil {
+		t.Errorf("ListDir missing/ = %v, %v", names, err)
+	}
+	// Ranges with and without io.ReaderAt.
+	for _, st := range []*FSStore{s, NewFSStore(noReadAt{fsys})} {
+		for _, tc := range []struct {
+			r    ByteRange
+			want string
+		}{{ByteRange{}, "0123456789"}, {ByteRange{Offset: 3, Length: 4}, "3456"}, {ByteRange{Offset: -2}, "89"}} {
+			got, ok, err := st.Get(ctx, "a/c/0/1", tc.r)
+			if err != nil || !ok || string(got) != tc.want {
+				t.Errorf("Get(%v) = %q, %v, %v", tc.r, got, ok, err)
+			}
+		}
+		if _, ok, err := st.Get(ctx, "a/c/0/1", ByteRange{Offset: 12}); err == nil || !ok {
+			t.Errorf("out of range: ok=%v err=%v", ok, err)
+		}
+	}
+	for _, key := range []string{"missing", "a", "../x", "/zarr.json", ""} {
+		if _, ok, err := s.Get(ctx, key, ByteRange{}); ok || err != nil {
+			t.Errorf("Get(%q): ok=%v err=%v", key, ok, err)
+		}
+	}
+}
+
+func TestLocalStoreEdges(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s := NewLocalStore(filepath.Join(dir, "root"))
+	if s.Root() != filepath.Join(dir, "root") {
+		t.Errorf("Root = %q", s.Root())
+	}
+	// Nothing written yet: the directory does not exist.
+	if keys, err := s.List(ctx, ""); err != nil || keys != nil {
+		t.Errorf("List before writing = %v, %v", keys, err)
+	}
+	if names, err := s.ListDir(ctx, ""); err != nil || names != nil {
+		t.Errorf("ListDir before writing = %v, %v", names, err)
+	}
+	for _, k := range []string{"a/zarr.json", "a/c/0", "a/c/1", "b"} {
+		if err := s.Set(ctx, k, []byte(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Temporary files from interrupted writes are not keys.
+	os.WriteFile(filepath.Join(s.Root(), "a", ".zarr.json.tmp123"), nil, 0o644)
+	if keys, _ := s.List(ctx, ""); !slices.Equal(keys, []string{"a/c/0", "a/c/1", "a/zarr.json", "b"}) {
+		t.Errorf("List = %v", keys)
+	}
+	if names, _ := s.ListDir(ctx, "a/"); !slices.Equal(names, []string{"c", "zarr.json"}) {
+		t.Errorf("ListDir a/ = %v", names)
+	}
+	if _, ok, err := s.Get(ctx, "a/c", ByteRange{}); ok || err != nil {
+		t.Errorf("Get(directory): ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := s.Get(ctx, "b", ByteRange{Offset: 5}); err == nil || !ok {
+		t.Errorf("out of range: ok=%v err=%v", ok, err)
+	}
+	for _, bad := range []string{"/abs", "a//b", "a/./b", "a/../b", `a\b`} {
+		if err := s.Set(ctx, bad, nil); err == nil {
+			t.Errorf("Set(%q) accepted", bad)
+		}
+		if err := s.Delete(ctx, bad); err == nil {
+			t.Errorf("Delete(%q) accepted", bad)
+		}
+	}
+	// Deleting a directory removes everything below it, as zarr-python does.
+	if err := s.Delete(ctx, "a/c"); err != nil {
+		t.Fatal(err)
+	}
+	if keys, _ := s.List(ctx, ""); !slices.Equal(keys, []string{"a/zarr.json", "b"}) {
+		t.Errorf("after deleting a/c: %v", keys)
+	}
+	if err := NewLocalStoreReadOnly(s.Root()).Delete(ctx, "b"); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("read-only Delete: %v", err)
+	}
+	if _, ok, _ := s.Get(ctx, "b", ByteRange{}); !ok {
+		t.Error("read-only store deleted b")
+	}
+}
+
+func TestByteRange(t *testing.T) {
+	for _, tc := range []struct {
+		r    ByteRange
+		str  string
+		full bool
+		want string // of "0123456789"; "!" for an error
+	}{
+		{ByteRange{}, "all", true, "0123456789"},
+		{ByteRange{Offset: 2}, "bytes 2-", false, "23456789"},
+		{ByteRange{Offset: 2, Length: 3}, "bytes 2-4", false, "234"},
+		{ByteRange{Offset: -3}, "last 3 bytes", false, "789"},
+		{ByteRange{Offset: -3, Length: 1}, "last 3 bytes", false, "789"},
+		{ByteRange{Offset: 10}, "bytes 10-", false, ""},
+		{ByteRange{Offset: 11}, "bytes 11-", false, "!"},
+		{ByteRange{Offset: 8, Length: 3}, "bytes 8-10", false, "!"},
+		{ByteRange{Offset: -11}, "last 11 bytes", false, "!"},
+		{ByteRange{Offset: 1, Length: math.MaxInt64}, fmt.Sprintf("bytes 1-%d", math.MaxInt64), false, "!"},
+	} {
+		if s := tc.r.String(); s != tc.str {
+			t.Errorf("%#v.String() = %q, want %q", tc.r, s, tc.str)
+		}
+		if tc.r.IsFull() != tc.full {
+			t.Errorf("%#v.IsFull() = %v", tc.r, !tc.full)
+		}
+		got, err := tc.r.Slice([]byte("0123456789"))
+		if tc.want == "!" {
+			if err == nil {
+				t.Errorf("%v: no error, got %q", tc.r, got)
+			}
+		} else if err != nil || string(got) != tc.want {
+			t.Errorf("%v: %q, %v", tc.r, got, err)
+		}
+	}
 }

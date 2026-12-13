@@ -181,6 +181,16 @@ def put(arr, sel, value):
 # Operations
 
 
+def store_at(path, mode="r"):
+    """The store at path: a zip archive (zarr-python's ZipStore) if path
+    ends in .zip, else a directory."""
+    if path.endswith(".zip"):
+        from zarr.storage import ZipStore
+
+        return ZipStore(path, mode=mode)
+    return LocalStore(path, read_only=mode == "r")
+
+
 def open_array(req):
     return zarr.open_array(LocalStore(req["store"]), path=req.get("path", ""), mode="r+", config={"write_empty_chunks": bool(req.get("write_empty_chunks", False))})
 
@@ -276,6 +286,7 @@ def op_create(req):
         zarr_format=fmt,
         attributes=c.get("attributes"),
         config={"write_empty_chunks": bool(c.get("write_empty_chunks", False))},
+        overwrite=bool(req.get("overwrite", False)),
         **kw,
     )
     return {}
@@ -299,8 +310,12 @@ def op_read(req):
 
 
 def op_read_all(req):
-    arr = zarr.open_array(LocalStore(req["store"]), path=req.get("path", ""), mode="r")
-    return to_wire(np.asarray(arr[...], dtype=arr.dtype), is_bytes_array(arr))  # 0-d reads are scalars
+    store = store_at(req["store"])
+    try:
+        arr = zarr.open_array(store, path=req.get("path", ""), mode="r")
+        return to_wire(np.asarray(arr[...], dtype=arr.dtype), is_bytes_array(arr))  # 0-d reads are scalars
+    finally:
+        store.close()
 
 
 def op_resize(req):
@@ -366,11 +381,35 @@ def op_update_attributes(req):
 
 
 def op_members(req):
-    g = zarr.open_group(LocalStore(req["store"]), path=req.get("path") or None, mode="r", use_consolidated=req.get("use_consolidated"))
-    out = {}
-    for name, node in g.members(max_depth=None):
-        out[name] = {"type": "array" if isinstance(node, zarr.Array) else "group", "attributes": dict(node.attrs)}
-    return {"attributes": dict(g.attrs), "members": out}
+    store = store_at(req["store"])
+    try:
+        g = zarr.open_group(store, path=req.get("path") or None, mode="r", use_consolidated=req.get("use_consolidated"))
+        out = {}
+        for name, node in g.members(max_depth=None):
+            out[name] = {"type": "array" if isinstance(node, zarr.Array) else "group", "attributes": dict(node.attrs)}
+        return {"attributes": dict(g.attrs), "members": out}
+    finally:
+        store.close()
+
+
+def op_zip_store(req):
+    """Write every file of the store directory src into the zip archive dst
+    through zarr-python's ZipStore."""
+    from zarr.core.buffer import default_buffer_prototype
+    from zarr.core.sync import sync
+
+    src = req["src"]
+    store = store_at(req["dst"], mode="w")
+    try:
+        for dirpath, _, names in sorted(os.walk(src)):
+            for name in sorted(names):
+                p = os.path.join(dirpath, name)
+                with open(p, "rb") as fh:
+                    value = default_buffer_prototype().buffer.from_bytes(fh.read())
+                sync(store.set(os.path.relpath(p, src).replace(os.sep, "/"), value))
+    finally:
+        store.close()
+    return {}
 
 
 def numcodec(c):
@@ -526,6 +565,18 @@ def op_known_issue(req):
             return {"occurs": False}
         except ValueError as e:
             return {"occurs": True, "detail": str(e)}
+    if name == "overwrite_inside_array":
+        # Creating a node with overwrite=True inside an array deletes the
+        # array's chunks below that path before refusing to create it.
+        a = zarr.create_array(store, name="a", shape=(4,), chunks=(2,), dtype="i2", compressors=None)
+        a[:] = np.arange(1, 5, dtype="i2")
+        try:
+            zarr.create_group(store, path="a/c", overwrite=True)
+            refused = "created"
+        except Exception as e:
+            refused = f"{type(e).__name__}: {e}"
+        got = zarr.open_array(store, path="a", mode="r")[:]
+        return {"occurs": got.tolist() != [1, 2, 3, 4], "detail": f"{refused}; the array now reads {got.tolist()}"}
     if name == "empty_buffers":
         failing = []
         for c in [numcodecs.LZ4(), numcodecs.Zstd(), numcodecs.Blosc()]:

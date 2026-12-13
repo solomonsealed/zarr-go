@@ -27,8 +27,11 @@ type Node interface {
 // CreateOptions tunes array and group creation.
 type CreateOptions struct {
 	Options
-	// Overwrite replaces an existing node (deleting its contents);
-	// otherwise creating over an existing node fails with ErrExists.
+	// Overwrite deletes everything under the path first, whether or not a
+	// node is there, as zarr-python does (a store that cannot list loses
+	// only the node's metadata). Without it, creating over an existing
+	// node fails with ErrExists. Either way, a path inside an array is
+	// refused before anything is deleted.
 	Overwrite bool
 }
 
@@ -619,22 +622,16 @@ func setDocs(ctx context.Context, store WritableStore, p string, docs map[string
 }
 
 // prepareNode checks that p is free (or clears it when overwriting) and
-// creates missing parent groups, as zarr-python does.
+// creates missing parent groups, as zarr-python does. Overwriting deletes
+// everything under p, whether or not a node is there, as zarr-python
+// does. Unlike zarr-python (3.4.2), it refuses a p inside an array before
+// deleting anything, so the array's chunks survive.
 func prepareNode(ctx context.Context, store WritableStore, p string, format int, opts *CreateOptions) error {
-	if _, err := readNode(ctx, store, p); err == nil {
-		if opts == nil || !opts.Overwrite {
-			return fmt.Errorf("%w: %q", ErrExists, p)
-		}
-		if err := deleteNode(ctx, store, p); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
+	var parts []string
+	if p != "" {
+		parts = strings.Split(p, "/")
 	}
-	if p == "" {
-		return nil
-	}
-	parts := strings.Split(p, "/")
+	missing := make([]bool, len(parts))
 	for i := range parts {
 		parent := strings.Join(parts[:i], "/")
 		n, err := readNode(ctx, store, parent)
@@ -647,6 +644,22 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 		if !errors.Is(err, ErrNotFound) {
 			return err
 		}
+		missing[i] = true
+	}
+	if opts != nil && opts.Overwrite {
+		if err := deleteNode(ctx, store, p); err != nil {
+			return err
+		}
+	} else if _, err := readNode(ctx, store, p); err == nil {
+		return fmt.Errorf("%w: %q", ErrExists, p)
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	for i := range parts {
+		if !missing[i] {
+			continue
+		}
+		parent := strings.Join(parts[:i], "/")
 		docs, err := groupDocs(format, jsonObject{})
 		if err != nil {
 			return err

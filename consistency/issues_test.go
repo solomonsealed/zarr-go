@@ -90,6 +90,20 @@ func TestKnownPythonIssues(t *testing.T) {
 				t.Fatalf("got %v, %v", got, err)
 			}
 		}},
+		{"overwrite_inside_array", "creating a node with overwrite=True at a path inside an array (\"a/c\") deletes the array's chunks below it, then refuses to create the node", func(t *testing.T) {
+			s := zarr.NewMemoryStore()
+			a, err := zarr.CreateArray(ctx, s, "a", zarr.ArraySpec{Shape: []uint64{4}, ChunkShape: []uint64{2}, DataType: "int16", Compressors: []zarr.CodecSpec{}}, nil)
+			must(t, err)
+			v, _ := zarr.FromSlice([]uint64{4}, []int16{1, 2, 3, 4})
+			must(t, a.Set(ctx, v))
+			if _, err := zarr.CreateGroup(ctx, s, "a/c", zarr.GroupSpec{}, &zarr.CreateOptions{Overwrite: true}); err == nil {
+				t.Fatal("go created a group inside an array")
+			}
+			got, _ := a.ReadAll(ctx)
+			if !bytes.Equal(got.Data, v.Data) {
+				t.Fatalf("go changed the array: %v", got.Data)
+			}
+		}},
 		{"empty_buffers", "numcodecs LZ4, Zstd and Blosc cannot decode their own output for empty buffers, and Fletcher32 cannot encode one", func(t *testing.T) {
 			for _, spec := range []string{`{"name": "numcodecs.lz4"}`, `{"name": "numcodecs.zstd"}`, `{"name": "numcodecs.blosc"}`, `{"name": "numcodecs.fletcher32"}`} {
 				var cs zarr.CodecSpec
