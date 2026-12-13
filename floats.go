@@ -169,12 +169,9 @@ func roundWith(x float64, mode roundingMode) float64 {
 // encode converts v to the format with round-to-nearest-even, as NumPy
 // (float16) and ml_dtypes (the others) do: overflow becomes Inf where the
 // format has one, NaN for the "fn" and "fnuz" formats, and saturates for
-// formats without either. ml_dtypes converts float64 through float32, so
-// values a hair past a halfway point round as the halfway point does.
+// formats without either. Like ml_dtypes since 0.7, it rounds float64
+// once (0.6 and earlier went through float32, rounding twice).
 func (f *floatFormat) encode(v float64) uint64 {
-	if f != halfFormat && !math.IsNaN(v) {
-		v = float64(float32(v))
-	}
 	b, _ := f.encodeMode(v, roundNearestEven, false)
 	return b
 }

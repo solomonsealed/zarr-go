@@ -100,7 +100,7 @@ func TestTemplateArrays(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc, _, _ := s.Get(ctx, "a/zarr.json", ByteRange{})
-	if !strings.Contains(string(doc), "\"chunk_key_encoding\": {\n    \"name\": \"template\",\n    \"configuration\": {\n      \"format\": \"t/{-1}/{*:02}.bin\",\n      \"separator\": \"_\"\n    }\n  }") {
+	if !strings.Contains(string(doc), "\"chunk_key_encoding\": {\n    \"name\": \"template\",\n    \"configuration\": {\n      \"template\": \"t/{-1}/{*:02}.bin\",\n      \"separator\": \"_\"\n    }\n  }") {
 		t.Errorf("metadata:\n%s", doc)
 	}
 	v, _ := FromSlice([]uint64{4, 6, 5}, make([]int16, 120))
@@ -138,16 +138,28 @@ func TestTemplateArrays(t *testing.T) {
 		return []byte(`{"zarr_format": 3, "node_type": "array", "shape": [4], "data_type": "int8", "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}}, "chunk_key_encoding": ` + cke + `, "fill_value": 0, "codecs": [{"name": "bytes"}]}`)
 	}
 	for _, cke := range []string{
-		`{"name": "template", "configuration": {"format": "{0}", "extra": 1}}`,
+		`{"name": "template", "configuration": {"template": "{0}", "extra": 1}}`,
 		`{"name": "template", "configuration": {"separator": "/"}}`,
 		`{"name": "template"}`,
+		`{"name": "template", "configuration": {"template": 3}}`,
 		`{"name": "template", "configuration": {"format": 3}}`,
+		`{"name": "template", "configuration": {"template": "{0}", "format": "{0}"}}`,
 	} {
 		if _, err := ParseMetadata(doc3(cke)); err == nil {
 			t.Errorf("accepted %s", cke)
 		}
 	}
-	if m, err := ParseMetadata(doc3(`{"name": "template", "configuration": {"format": "x{0}", "separator": null}}`)); err != nil || m.ChunkKey([]uint64{3}) != "x3" {
+	if m, err := ParseMetadata(doc3(`{"name": "template", "configuration": {"template": "x{0}", "separator": null}}`)); err != nil || m.ChunkKey([]uint64{3}) != "x3" {
 		t.Errorf("null separator: %v", err)
+	}
+	// zarr-template 0.1 stored the template as "format"; it is read, and
+	// written back as "template", as zarr-template 0.2 does.
+	legacy, err := ParseMetadata(doc3(`{"name": "template", "configuration": {"format": "y{0}"}}`))
+	if err != nil || legacy.ChunkKey([]uint64{3}) != "y3" {
+		t.Fatalf("legacy format: %v", err)
+	}
+	written, err := legacy.Document()
+	if err != nil || !strings.Contains(string(written), `"template": "y{0}"`) || strings.Contains(string(written), `"format"`) {
+		t.Errorf("legacy format written back as %s (%v)", written, err)
 	}
 }

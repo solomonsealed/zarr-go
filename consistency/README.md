@@ -1,7 +1,7 @@
 # Consistency with zarr-python
 
 The tests in this directory check that this package and
-[zarr-python](https://github.com/zarr-developers/zarr-python) (3.4.1, with
+[zarr-python](https://github.com/zarr-developers/zarr-python) (3.4.2, with
 numcodecs 0.17.1; see `requirements.txt`) agree, in both directions, on
 everything they both support. They drive zarr-python through
 `oracle.py`, a small JSON-lines server, apply the same operations with both
@@ -38,7 +38,7 @@ consistency: 506 array cases, 7704 operations, 63767 comparisons (31030 chunks b
 
 Without `ZARR_PYTHON`, the live tests skip and `TestFixtures` and
 `TestHierarchyFixtures` check Go against recordings of zarr-python's stores
-and answers in `testdata/fixtures` (401 arrays and four hierarchies, about
+and answers in `testdata/fixtures` (403 arrays and four hierarchies, about
 2 MB). Re-record them after changing a case:
 
 ```sh
@@ -54,10 +54,11 @@ ZARR_PYTHON=.venv/bin/python go test ./consistency/ -run TestFixtures -zarr.reco
 | `TestSharding` | Morton order of inner chunks, edge shards, `index_location`, custom index codecs, nested sharding, codecs outside sharding, `write_empty_chunks`, and partial shard writes. |
 | `TestGridsAndKeys`, `TestShapes` | Rectilinear grids, chunk key encodings (including the zarr-extensions `template` encoding, through the zarr-template package), 0-d arrays, empty dimensions, chunks larger than the array, dimension names, attributes. |
 | `TestRandomCases` | Random combinations of all of the above. |
-| `TestStoredDocuments` | Metadata other programs stored, opened by both: the invalid chunk shapes zarr-python 3.4.1 repairs (sizes of 0, `false` and `true`, float edges, "regular" grids listing edges; written by zarr-python 2.18–3.3), v2 data types spelled with a byte order that does not apply (netCDF-C, Zarr.jl, jzarr), `μs` and scaled generic time units, extra fields, and documents both must refuse (invalid chunk sizes, compressed shard indexes, indivisible nested shards). Both must write back the same documents and agree after writes, resizes and attribute updates. |
+| `TestStoredDocuments` | Metadata other programs stored, opened by both: the invalid chunk shapes zarr-python 3.4.1 repairs (sizes of 0, `false` and `true`, float edges, "regular" grids listing edges; written by zarr-python 2.18–3.3), v2 data types spelled with a byte order that does not apply (netCDF-C, Zarr.jl, jzarr), `μs` and scaled generic time units, extra fields, the `template` chunk key encoding as zarr-template 0.1 stored it (`"format"`), and documents both must refuse (invalid chunk sizes, compressed shard indexes, indivisible nested shards). Both must write back the same documents and agree after writes, resizes and attribute updates. |
 | `TestTruncatedShards`, `TestGroupExtraFields`, `TestConsolidatedRepairs` | Shards too short for their index are refused on every path; group extra fields are kept, written back and consolidated, or refused; consolidated metadata keeps a document as stored until its repair is stored. |
 | `TestHierarchy` | Groups, implicit parents, attributes and consolidated metadata (v2 and v3), and member listings. |
 | `TestCodecParity` | 201 codec configurations on buffers from 0 bytes to 300 KB: byte-identical output where deterministic, and each side decoding the other's output. |
+| `TestCastValue` | The `cast_value` codec against cast-value-rs, which zarr-python's codec runs: every pair of the integer and float types both support, every rounding mode and `out_of_range` rule, value by value on range limits, halfway points, integers beyond 2^53 and special values, including the values both refuse. |
 | `TestNarrowFloats` | bfloat16, float8, float6 and float4 conversions against ml_dtypes: every bit pattern decoded, and values around every representable number and halfway point encoded. |
 | `TestTensorStore` | The zarr-extensions data types zarr-python lacks (bfloat16, float8, float4, int2, int4), against TensorStore's zarr3 driver. |
 | `TestKnownPythonIssues` | The zarr-python and numcodecs issues below: it reproduces each one, checks Go's behaviour, and fails if an issue is fixed upstream so its workaround can be removed. |
@@ -76,24 +77,21 @@ The comparison works around these; Go handles each case correctly.
   back: the v3 wrapper does not pass the new type to the next codec.
 - `numcodecs.bitround` on Zarr v2 arrays with `order="F"` scrambles the data,
   because `BitRound` copies the array in C order.
-- `zarr.open_array(..., config=...)` ignores `write_empty_chunks`;
-  `Array.with_config` works.
 - An `Ellipsis` after an integer array in an orthogonal selection raises
   `ValueError` (`replace_ellipsis` compares items with `==`).
 - numcodecs' LZ4, Zstd and Blosc cannot decode their own output for an empty
   buffer, and Fletcher32 cannot encode one.
-- `cast_value` (cast-value-rs 0.4.2) treats a float of exactly 2^63 (2^64)
-  as within int64 (uint64) range; Go reports it as out of range unless
-  `out_of_range` is `clamp`. The tests use values away from those limits.
 - Writes with repeated integer indices have no defined winner: zarr-python
   orders them with an unstable `argsort`. The tests write unique indices.
-- zarr-template 0.1.0 accepts a template that does not name every chunk
+- zarr-template (0.1.0 and 0.2.0) accepts a template that does not name every chunk
   coordinate (`"{0}"` on a 2-d array), so several chunks share a key; the
   specification requires an error, which Go gives.
 
 zarr-python 3.4.1 fixed one issue listed for 3.4.0: reading a single
 element of a `variable_length_bytes` array no longer drops trailing NUL
-bytes.
+bytes. zarr-python 3.4.2 fixed another: `zarr.open_array(..., config=...)`
+ignored `write_empty_chunks`. cast-value-rs 0.5 fixed a third: it treated a
+float of exactly 2^63 (2^64) as within int64 (uint64) range.
 
 Two differences are by design: TensorStore orders inner chunks within a shard
 differently from zarr-python (the spec leaves the order open), so sharded

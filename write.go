@@ -404,6 +404,33 @@ func structFieldEqual(dt DataType, fill []byte) func([]byte) bool {
 // ---------------------------------------------------------------------------
 // Resizing
 
+// forEachOutside calls fn with each chunk of oldGrid that lies outside
+// newGrid, once, visiting only those (as zarr-python 3.4.2 does): for
+// each axis that shrinks, the chunks beyond its new end that are inside
+// the new grid along the axes before it. It stops when fn returns false.
+func forEachOutside(oldGrid, newGrid []uint64, fn func(coords []uint64) bool) {
+	for d := range oldGrid {
+		if newGrid[d] >= oldGrid[d] {
+			continue
+		}
+		box := slices.Clone(oldGrid)
+		for j := range d {
+			box[j] = min(box[j], newGrid[j])
+		}
+		box[d] -= newGrid[d]
+		more := true
+		forEachIndex(box, func(_ uint64, c []uint64) bool {
+			coords := slices.Clone(c)
+			coords[d] += newGrid[d]
+			more = fn(coords)
+			return more
+		})
+		if !more {
+			return
+		}
+	}
+}
+
 // Resize changes the array's shape. Chunks that lie wholly outside the
 // new shape are deleted; chunks straddling the new edge keep their data,
 // as in zarr-python. The array must have been opened from a writable
@@ -430,23 +457,11 @@ func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 	if err != nil {
 		return err
 	}
-	shrinks := false
-	for d := range oldGrid {
-		if newGrid[d] < oldGrid[d] {
-			shrinks = true
-		}
-	}
-	if shrinks && w != nil {
+	if w != nil {
 		p := newPool(ctx, a.concurrency)
-		forEachIndex(oldGrid, func(_ uint64, c []uint64) bool {
-			for d := range c {
-				if c[d] >= newGrid[d] {
-					coords := slices.Clone(c)
-					p.do(func() error { return w.DeleteChunk(p.ctx, coords) })
-					break
-				}
-			}
-			return true
+		forEachOutside(oldGrid, newGrid, func(c []uint64) bool {
+			p.do(func() error { return w.DeleteChunk(p.ctx, c) })
+			return p.ctx.Err() == nil // a failed deletion cancels the rest
 		})
 		if err := p.wait(); err != nil {
 			return err

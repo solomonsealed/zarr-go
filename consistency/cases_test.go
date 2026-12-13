@@ -203,10 +203,14 @@ var codecCases = []codecCase{
 	{name: "scale_offset-f32", dtype: `"float32"`, filters: []string{`{"name": "scale_offset", "configuration": {"offset": "NaN"}}`}},
 	{name: "scale_offset-int", dtype: `"int16"`, filters: []string{`{"name": "scale_offset", "configuration": {"offset": 5, "scale": 3}}`}, fill: `5`, safe: true},
 	{name: "scale_offset-identity", dtype: `"uint32"`, filters: []string{`{"name": "scale_offset"}`}},
-	{name: "cast_value-uint8", dtype: `"float32"`, filters: []string{`{"name": "scale_offset", "configuration": {"offset": 1.0, "scale": 10}}`, `{"name": "cast_value", "configuration": {"data_type": "uint8", "out_of_range": "clamp", "scalar_map": {"encode": [["NaN", 255]], "decode": [[255, "NaN"]]}}}`}, fill: `"NaN"`},
+	{name: "cast_value-uint8", dtype: `"float32"`, filters: []string{`{"name": "scale_offset", "configuration": {"offset": 1.0, "scale": 10}}`, `{"name": "cast_value", "configuration": {"data_type": "uint8", "out_of_range": "clamp", "scalar_map": {"encode": [["NaN", 255], ["Infinity", 254], ["-Infinity", 0]], "decode": [[255, "NaN"]]}}}`}, fill: `"NaN"`},
 	{name: "cast_value-f16", dtype: `"float64"`, filters: []string{`{"name": "cast_value", "configuration": {"data_type": "float16", "out_of_range": "clamp"}}`}},
 	{name: "cast_value-int8-wrap", dtype: `"int32"`, filters: []string{`{"name": "cast_value", "configuration": {"data_type": "int8", "out_of_range": "wrap"}}`}},
-	{name: "cast_value-round", dtype: `"float64"`, filters: []string{`{"name": "cast_value", "configuration": {"data_type": "int16", "rounding": "towards-zero", "out_of_range": "clamp", "scalar_map": {"encode": [["NaN", 0], ["Infinity", 32767]]}}}`}},
+	{name: "cast_value-round", dtype: `"float64"`, filters: []string{`{"name": "cast_value", "configuration": {"data_type": "int16", "rounding": "towards-zero", "out_of_range": "clamp", "scalar_map": {"encode": [["NaN", 0], ["Infinity", 32767], ["-Infinity", -32768]]}}}`}},
+	// Integers beyond 2^53 rounded to float64, and a fill value beyond
+	// float32's range (cast-value-rs 0.5).
+	{name: "cast_value-int64-f64", dtype: `"int64"`, filters: []string{`{"name": "cast_value", "configuration": {"data_type": "float64", "rounding": "towards-zero"}}`}},
+	{name: "cast_value-f32-overflow", dtype: `"float64"`, filters: []string{`{"name": "cast_value", "configuration": {"data_type": "float32", "rounding": "towards-negative", "out_of_range": "clamp"}}`}, fill: `1e39`},
 	{name: "cast_value-widen", dtype: `"uint8"`, filters: []string{`{"name": "cast_value", "configuration": {"data_type": "float32"}}`}, serializer: `{"name": "bytes", "configuration": {"endian": "little"}}`},
 }
 
@@ -349,10 +353,10 @@ func gridCases() []Case {
 		{Name: "key-v2-dot", ZarrFormat: 3, Shape: []uint64{5, 5}, Chunks: []uint64{2, 2}, DataType: raw(`"int8"`), ChunkKeyEncoding: raw(`{"name": "v2", "configuration": {"separator": "."}}`), Compressors: none},
 		{Name: "v2-slash", ZarrFormat: 2, Shape: []uint64{5, 5}, Chunks: []uint64{2, 2}, DType: raw(`"<i4"`), ChunkKeyEncoding: raw(`{"name": "v2", "configuration": {"separator": "/"}}`), Compressors: none},
 		// The zarr-extensions template encoding (zarr-python via zarr-template).
-		{Name: "key-template", ZarrFormat: 3, Shape: []uint64{5, 6, 4}, Chunks: []uint64{2, 2, 3}, DataType: raw(`"int16"`), ChunkKeyEncoding: raw(`{"name": "template", "configuration": {"format": "{2}/c{0}_{1:02}.bin"}}`), Compressors: none},
-		{Name: "key-template-catchall", ZarrFormat: 3, Shape: []uint64{5, 6, 7}, Chunks: []uint64{2, 4, 3}, DataType: raw(`"float32"`), ChunkKeyEncoding: raw(`{"name": "template", "configuration": {"format": "data/{-1}/{*:03}", "separator": "."}}`)},
-		{Name: "key-template-braces", ZarrFormat: 3, Shape: []uint64{9}, Chunks: []uint64{2}, DataType: raw(`"uint8"`), ChunkKeyEncoding: raw(`{"name": "template", "configuration": {"format": "a{{b{*}}}c", "separator": "."}}`), Compressors: none},
-		{Name: "key-template-sharded", ZarrFormat: 3, Shape: []uint64{8, 8}, Chunks: []uint64{2, 2}, Shards: []uint64{4, 4}, DataType: raw(`"int32"`), ChunkKeyEncoding: raw(`{"name": "template", "configuration": {"format": "shard-{*}", "separator": "-"}}`), Compressors: none},
+		{Name: "key-template", ZarrFormat: 3, Shape: []uint64{5, 6, 4}, Chunks: []uint64{2, 2, 3}, DataType: raw(`"int16"`), ChunkKeyEncoding: raw(`{"name": "template", "configuration": {"template": "{2}/c{0}_{1:02}.bin"}}`), Compressors: none},
+		{Name: "key-template-catchall", ZarrFormat: 3, Shape: []uint64{5, 6, 7}, Chunks: []uint64{2, 4, 3}, DataType: raw(`"float32"`), ChunkKeyEncoding: raw(`{"name": "template", "configuration": {"template": "data/{-1}/{*:03}", "separator": "."}}`)},
+		{Name: "key-template-braces", ZarrFormat: 3, Shape: []uint64{9}, Chunks: []uint64{2}, DataType: raw(`"uint8"`), ChunkKeyEncoding: raw(`{"name": "template", "configuration": {"template": "a{{b{*}}}c", "separator": "."}}`), Compressors: none},
+		{Name: "key-template-sharded", ZarrFormat: 3, Shape: []uint64{8, 8}, Chunks: []uint64{2, 2}, Shards: []uint64{4, 4}, DataType: raw(`"int32"`), ChunkKeyEncoding: raw(`{"name": "template", "configuration": {"template": "shard-{*}", "separator": "-"}}`), Compressors: none},
 	}
 	return cases
 }

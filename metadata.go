@@ -203,6 +203,11 @@ func parseV3Metadata(doc []byte) (*Metadata, error) {
 	if m.ChunkKeyEncoding, err = parseChunkKeyEncoding(raw.ChunkKeyEncoding, len(m.Shape)); err != nil {
 		return nil, err
 	}
+	if m.ChunkKeyEncoding.Name == "template" {
+		// zarr-template writes its configuration back in its own spelling
+		// ("format" as "template", no null separator).
+		m.doc.set("chunk_key_encoding", m.ChunkKeyEncoding.json())
+	}
 	if len(raw.FillValue) == 0 {
 		return nil, fmt.Errorf("zarr: zarr.json has no fill_value")
 	}
@@ -248,10 +253,17 @@ func parseChunkKeyEncoding(raw json.RawMessage, ndim int) (ChunkKeyEncoding, err
 			return k, fmt.Errorf("zarr: invalid chunk_key_encoding %s", raw)
 		}
 		k.Name = e.Name
+		// "format" is what zarr-template 0.1 wrote; 0.2 reads it as
+		// "template" and refuses documents with both.
+		_, hasTemplate := cfg["template"]
+		_, hasFormat := cfg["format"]
+		if hasTemplate == hasFormat {
+			return k, fmt.Errorf("zarr: template chunk_key_encoding needs exactly one of template and format: %s", raw)
+		}
 		for key, v := range cfg {
 			var err error
 			switch key {
-			case "format":
+			case "template", "format":
 				err = json.Unmarshal(v, &k.Template)
 			case "separator":
 				if string(v) != "null" {
@@ -263,9 +275,6 @@ func parseChunkKeyEncoding(raw json.RawMessage, ndim int) (ChunkKeyEncoding, err
 			if err != nil {
 				return k, fmt.Errorf("zarr: invalid template chunk_key_encoding %s: %v", raw, err)
 			}
-		}
-		if _, ok := cfg["format"]; !ok {
-			return k, fmt.Errorf("zarr: template chunk_key_encoding without a format: %s", raw)
 		}
 	default:
 		return ChunkKeyEncoding{}, fmt.Errorf("%w: chunk key encoding %q", ErrUnsupported, e.Name)

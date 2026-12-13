@@ -182,9 +182,7 @@ def put(arr, sel, value):
 
 
 def open_array(req):
-    arr = zarr.open_array(LocalStore(req["store"]), path=req.get("path", ""), mode="r+")
-    # open_array ignores its config argument in zarr 3.4; with_config works.
-    return arr.with_config({"write_empty_chunks": bool(req.get("write_empty_chunks", False))})
+    return zarr.open_array(LocalStore(req["store"]), path=req.get("path", ""), mode="r+", config={"write_empty_chunks": bool(req.get("write_empty_chunks", False))})
 
 
 def op_versions(req):
@@ -203,6 +201,14 @@ def op_versions(req):
         zt = version("zarr-template")
     except Exception:
         zt = None
+    from importlib.metadata import PackageNotFoundError, version
+
+    installed = {}
+    for name in req.get("packages") or []:
+        try:
+            installed[name] = version(name)
+        except PackageNotFoundError:
+            installed[name] = None
     return {
         "zarr": zarr.__version__,
         "numcodecs": numcodecs.__version__,
@@ -211,6 +217,7 @@ def op_versions(req):
         "cast_value_rs": cv,
         "zarr_template": zt,
         "python": sys.version.split()[0],
+        "packages": installed,
     }
 
 
@@ -390,6 +397,31 @@ def op_codec_decode(req):
     return b64(np.asarray(out).tobytes() if not isinstance(out, (bytes, bytearray)) else out)
 
 
+def op_cast_value(req):
+    """Cast each value with cast-value-rs, which zarr-python's cast_value
+    codec runs (reference); null where it refuses the value."""
+    import cast_value_rs
+
+    vals = np.frombuffer(unb64(req["values"]), dtype=np.dtype(req["src"]).newbyteorder("<"))
+
+    def cast(a):
+        out = cast_value_rs.cast_array(a, target_dtype=req["dst"], rounding_mode=req["rounding"], out_of_range_mode=req.get("out_of_range"))
+        return out.astype(out.dtype.newbyteorder("<"))
+
+    try:
+        whole = cast(vals)
+        return [b64(whole[i : i + 1].tobytes()) for i in range(len(vals))]
+    except Exception:
+        pass
+    res = []
+    for i in range(len(vals)):
+        try:
+            res.append(b64(cast(vals[i : i + 1]).tobytes()))
+        except Exception:
+            res.append(None)
+    return res
+
+
 def op_ml_dtypes(req):
     """Convert float64 values to an ml_dtypes type and back (reference)."""
     import ml_dtypes
@@ -465,7 +497,7 @@ def op_known_issue(req):
     if name == "template_dimensions":
         # A template must name every coordinate once; "{0}" on a 2-d array
         # gives chunks in the same row the same key.
-        a = zarr.create_array(store, name="a", shape=(2, 4), chunks=(1, 2), dtype="i1", compressors=None, chunk_key_encoding={"name": "template", "configuration": {"format": "{0}"}})
+        a = zarr.create_array(store, name="a", shape=(2, 4), chunks=(1, 2), dtype="i1", compressors=None, chunk_key_encoding={"name": "template", "configuration": {"template": "{0}"}})
         try:
             a[:] = np.arange(8, dtype="i1").reshape(2, 4)
         except ValueError:
@@ -487,10 +519,6 @@ def op_known_issue(req):
         x = np.arange(12, dtype="<f4").reshape(4, 3)
         a[:] = x
         return {"occurs": not np.array_equal(a[:], x), "detail": str(a[:].ravel().tolist())}
-    if name == "open_array_config":
-        zarr.create_array(store, name="a", shape=(4,), chunks=(2,), dtype="i1")
-        a = zarr.open_array(store, path="a", config={"write_empty_chunks": True})
-        return {"occurs": not a.config.write_empty_chunks}
     if name == "ellipsis_with_array":
         a = zarr.create_array(store, name="a", shape=(3, 3), chunks=(3, 3), dtype="i1")
         try:

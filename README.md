@@ -6,7 +6,7 @@ zarr-extensions ones, sharding with partial reads and writes, and NumPy-style
 selections. It has no cgo, and builds for `GOOS=js GOARCH=wasm` and
 `wasip1`.
 
-It is checked against zarr-python (3.4.1), both ways: the same operations
+It is checked against zarr-python (3.4.2), both ways: the same operations
 through both implementations produce byte-identical metadata, the same
 stored keys, byte-identical chunks wherever the codecs are deterministic,
 and the same values on read. See [consistency](consistency/README.md).
@@ -105,7 +105,9 @@ outside the new shape.
 grids. The `default` and `v2` chunk key encodings, and the zarr-extensions
 [`template`](https://github.com/zarr-developers/zarr-extensions/tree/main/chunk-key-encodings/template)
 encoding, which builds keys from a template such as `"{-1}/{*:03}.tif"`
-(`ChunkKeyEncoding{Name: "template", Template: ..., Separator: "_"}`).
+(`ChunkKeyEncoding{Name: "template", Template: ..., Separator: "_"}`). Its
+configuration is stored as `"template"`, as zarr-template 0.2 writes it;
+the `"format"` that 0.1 wrote is read and written back as `"template"`.
 
 **Metadata other programs wrote.** Invalid metadata that zarr-python 3.4.1
 reads leniently is read the same way: chunk sizes stored as 0 or `false` (by
@@ -159,11 +161,12 @@ Icechunk repositories.
   byte-identical with zarr-python's.
 - The numcodecs `pcodec` and `zfpy` codecs, and v2 object codecs other than
   `vlen-utf8`/`vlen-bytes` (`json2`, `msgpack2`, `pickle`, `vlen-array`), are
-  not built in; `RegisterCodec` can add them. (numcodecs 0.17.1 refuses to
-  decode `pickle` by default, as it can run arbitrary code.)
+  not built in; `RegisterCodec` can add them. (numcodecs 0.17.1 and
+  zarr-python 3.4.2 refuse to decode `pickle` by default, as it can run
+  arbitrary code.)
 - Zarr v3 metadata is written back as it was stored, with the changes made
-  to it and the normalizations zarr-python 3.4.1 applies to the fill value,
-  `μs` time units and rectilinear grids; zarr-python re-renders all of it,
+  to it and the normalizations zarr-python 3.4.2 applies to the fill value,
+  `μs` time units, rectilinear grids and the `template` chunk key encoding; zarr-python re-renders all of it,
   so documents other programs wrote in another key order or with other codec
   defaults may be rewritten differently. Zarr v2 `.zarray` documents are
   rewritten as zarr-python writes them.

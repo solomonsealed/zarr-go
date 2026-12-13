@@ -19,7 +19,9 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 		if d.Variable() {
 			return fillValue{}, nil
 		}
-		return fillValue{fixed: zeroValue(d)}, nil
+		// Zero bytes, text fields of structs included (zarr-python 3.4.2;
+		// earlier releases gave those NumPy's "0").
+		return fillValue{fixed: make([]byte, d.Size)}, nil
 	}
 	bad := func() (fillValue, error) {
 		return fillValue{}, fmt.Errorf("zarr: invalid fill_value %s for %s", raw, d.Name)
@@ -152,29 +154,6 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 		copy(out, b)
 	}
 	return fillValue{fixed: out}, nil
-}
-
-// zeroValue is NumPy's cast of 0 to d: zero bytes, except that text
-// fields of structs become "0".
-func zeroValue(d DataType) []byte {
-	out := make([]byte, d.Size)
-	if d.Kind == KindStruct {
-		for _, f := range d.Fields {
-			switch f.Type.Kind {
-			case KindStruct:
-				copy(out[f.Offset:], zeroValue(f.Type))
-			case KindFixedString:
-				if f.Type.Size >= 4 {
-					out[f.Offset] = '0'
-				}
-			case KindFixedBytes:
-				if f.Type.Name == "null_terminated_bytes" && f.Type.Size > 0 {
-					out[f.Offset] = '0'
-				}
-			}
-		}
-	}
-	return out
 }
 
 // parseBytesFill accepts base64 strings (zarr-python) and integer lists

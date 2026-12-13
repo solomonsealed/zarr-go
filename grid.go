@@ -267,10 +267,12 @@ type ChunkKeyEncoding struct {
 	// encoding's default. For "template" it joins the coordinates of the
 	// {*} expression, which then requires it.
 	Separator string
-	// Template is the template string of the "template" encoding (stored
-	// as its configuration's "format"): {0} is the first chunk coordinate,
-	// {-1} the last, {*} every one not named elsewhere, ":0N" zero-pads to
-	// N digits ("{0:04}") and "{{" and "}}" are literal braces.
+	// Template is the template string of the "template" encoding, stored
+	// as its configuration's "template" ("format", which zarr-template 0.1
+	// wrote, is read too and written back as "template"). {0} is the first
+	// chunk coordinate, {-1} the last, {*} every one not named elsewhere,
+	// ":0N" zero-pads to N digits ("{0:04}") and "{{" and "}}" are literal
+	// braces.
 	Template string
 }
 
@@ -370,7 +372,7 @@ func (e ChunkKeyEncoding) Parse(key string, ndim int) ([]uint64, bool) {
 // encoding as the zarr-template package for zarr-python writes it).
 func (e ChunkKeyEncoding) json() any {
 	if e.Name == "template" {
-		cfg := jsonObject{{"format", e.Template}}
+		cfg := jsonObject{{"template", e.Template}}
 		if e.Separator != "" {
 			cfg = append(cfg, jsonMember{"separator", e.Separator})
 		}

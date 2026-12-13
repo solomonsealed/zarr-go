@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -848,7 +849,7 @@ func numericEqual(a, b numeric) bool {
 // castOne converts one value with the given rounding and out-of-range rule.
 func castOne(dst []byte, v numeric, to DataType, mode roundingMode, oor string) error {
 	if to.Kind == KindFloat {
-		f := v.float()
+		f := intToFloat64(v, to.Size == 8, mode)
 		var r float64
 		switch ff := to.floatFormat(); {
 		case ff != nil:
@@ -876,8 +877,9 @@ func castOne(dst []byte, v numeric, to DataType, mode roundingMode, oor string) 
 	var inRange, below bool
 	switch {
 	case v.isFloat:
-		if math.IsNaN(v.f) {
-			return fmt.Errorf("zarr: cast_value: NaN cannot be cast to %s without a scalar_map entry", to.Name)
+		if math.IsNaN(v.f) || math.IsInf(v.f, 0) {
+			// Whatever out_of_range says (cast-value-rs 0.5).
+			return fmt.Errorf("zarr: cast_value: %v cannot be cast to %s without a scalar_map entry", v.f, to.Name)
 		}
 		r := roundWith(v.f, mode)
 		// float64(hi) rounds up to 2^63 and 2^64 for int64 and uint64,
@@ -889,9 +891,6 @@ func castOne(dst []byte, v numeric, to DataType, mode roundingMode, oor string) 
 		case inRange:
 			v = numeric{unsigned: true, u: uint64(r)}
 		case oor == "wrap":
-			if math.IsInf(r, 0) {
-				return fmt.Errorf("zarr: cast_value: %v cannot be wrapped into %s", r, to.Name)
-			}
 			// |m| < 2^64 converts exactly; negative values wrap
 			// as two's complement.
 			m := math.Mod(r, math.Ldexp(1, intBitsOf(to)))
@@ -929,8 +928,56 @@ func intBitsOf(dt DataType) int {
 	return 8 * dt.Size
 }
 
-// roundFloat32 converts to float32 with the given rounding.
+// intToFloat64 returns v as a float64 for a cast to a floating-point
+// type. Integers above 2^53 are rounded: with mode for a float64 target,
+// and otherwise to odd (the last kept bit records whether any dropped bit
+// was set), which the narrower target's rounding then turns into exactly
+// what rounding the integer directly would give.
+func intToFloat64(v numeric, toFloat64 bool, mode roundingMode) float64 {
+	if v.isFloat {
+		return v.f
+	}
+	neg, m := !v.unsigned && v.i < 0, v.u
+	if !v.unsigned {
+		m = uint64(v.i)
+		if neg {
+			m = -m
+		}
+	}
+	shift := max(bits.Len64(m)-53, 0)
+	kept, rest := m>>shift, m&(1<<shift-1)
+	if rest != 0 {
+		half := uint64(1) << (shift - 1)
+		var up bool
+		switch {
+		case !toFloat64:
+			kept |= 1
+		case mode == roundNearestEven:
+			up = rest > half || rest == half && kept&1 == 1
+		case mode == roundNearestAway:
+			up = rest >= half
+		case mode == roundTowardsPositive:
+			up = !neg
+		case mode == roundTowardsNegative:
+			up = neg
+		}
+		if up {
+			kept++
+		}
+	}
+	f := math.Ldexp(float64(kept), shift)
+	if neg {
+		f = -f
+	}
+	return f
+}
+
+// roundFloat32 converts to float32 with the given rounding. Overflow is
+// judged on the rounded value: from 2^128 on, every mode overflows.
 func roundFloat32(f float64, mode roundingMode) float32 {
+	if math.Abs(f) >= 0x1p128 {
+		return float32(math.Copysign(math.Inf(1), f))
+	}
 	r := float32(f)
 	if mode == roundNearestEven || math.IsNaN(f) || math.IsInf(f, 0) || float64(r) == f {
 		return r
@@ -953,7 +1000,9 @@ func roundFloat32(f float64, mode roundingMode) float32 {
 	case roundTowardsNegative:
 		return lo
 	case roundNearestAway:
-		dl, dh := f-float64(lo), float64(hi)-f
+		// Past MaxFloat32 the next step is 2^128, which then overflows.
+		fl, fh := max(float64(lo), -0x1p128), min(float64(hi), 0x1p128)
+		dl, dh := f-fl, fh-f
 		if dl < dh {
 			return lo
 		}
