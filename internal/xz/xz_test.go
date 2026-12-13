@@ -362,6 +362,32 @@ func TestMemoryBound(t *testing.T) {
 	}
 }
 
+// TestLZMA2ChunkProps: an LZMA2 chunk whose properties byte has lc+lp > 4
+// is refused, as liblzma refuses it. ulikunitz/xz accepted it before
+// v0.5.18 and allocated a 6 MB probability table for every chunk that
+// reset its state (GHSA-gjv9-vwrp-2v82).
+func TestLZMA2ChunkProps(t *testing.T) {
+	in := bytes.Repeat([]byte("chunk props "), 100)
+	filters := []Filter{lz2(map[string]any{"lc": 3, "lp": 0, "pb": 2})}
+	raw, err := Compress(in, FormatRaw, -1, -1, filters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Control byte, 2 bytes of unpacked size, 2 of packed size, then the
+	// properties: (pb*5+lp)*9+lc.
+	if raw[0]&0xe0 != 0xe0 || raw[5] != 0x5d {
+		t.Fatalf("unexpected first chunk header % x", raw[:6])
+	}
+	raw[5] = (0*5+4)*9 + 8 // lc=8, lp=4
+	var got []byte
+	if n := heapGrowth(func() { got, err = Decompress(raw, FormatRaw, filters) }); n > 4<<20 {
+		t.Errorf("allocated %d bytes", n)
+	}
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("decoded %d bytes, err %v; want ErrCorrupt", len(got), err)
+	}
+}
+
 // TestFarMatchRetry: without a known size, decoding first tries a
 // dictionary of max(64 KiB, 16*len(input)) and must transparently retry with
 // the full one when a match reaches further back. Also checks the .xz index

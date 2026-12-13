@@ -16,7 +16,7 @@ import (
 // joined by the configuration's separator; ":0N" after the index zero-pads
 // to N digits ("{1:04}"). "{{" and "}}" are literal braces.
 //
-//	{"name": "template", "configuration": {"format": "c/{*}.chunk", "separator": "/"}}
+//	{"name": "template", "configuration": {"template": "c/{*}.chunk", "separator": "/"}}
 //
 // The template is checked against the array's dimensionality when its
 // metadata is parsed, so every chunk has a key.

@@ -34,5 +34,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m venv .venv && .venv/bin/pip install -r consistency/requirements.txt
-      - run: ZARR_PYTHON=.venv/bin/python go test ./consistency/ -zarr.cases=300 -v 2>&1 | tail -40
+      # -v for the logs and the summary line; the RUN/PASS lines are dropped
+      # so that the output of a failing test is never cut off.
+      - run: ZARR_PYTHON=.venv/bin/python go test ./consistency/ -zarr.cases=300 -v 2>&1 | grep -v -E '^\s*(=== (RUN|PAUSE|CONT|NAME)|--- (PASS|SKIP))'
         shell: bash

@@ -51,7 +51,7 @@ func TestKnownPythonIssues(t *testing.T) {
 				t.Fatal("go stored a chunk holding only NaT")
 			}
 		}},
-		{"template_dimensions", "zarr-template 0.1.0 accepts a chunk key template that does not name every coordinate (\"{0}\" on a 2-d array), giving several chunks one key", func(t *testing.T) {
+		{"template_dimensions", "zarr-template (0.1.0, 0.2.0) accepts a chunk key template that does not name every coordinate (\"{0}\" on a 2-d array), giving several chunks one key", func(t *testing.T) {
 			_, err := zarr.CreateArray(ctx, zarr.NewMemoryStore(), "a", zarr.ArraySpec{Shape: []uint64{2, 4}, ChunkShape: []uint64{1, 2}, DataType: "int8",
 				ChunkKeyEncoding: zarr.ChunkKeyEncoding{Name: "template", Template: "{0}"}}, nil)
 			if err == nil {
@@ -83,7 +83,6 @@ func TestKnownPythonIssues(t *testing.T) {
 				t.Fatalf("round trip changed the data")
 			}
 		}},
-		{"open_array_config", "zarr.open_array ignores its config argument (write_empty_chunks stays False); Array.with_config works", nil},
 		{"ellipsis_with_array", "an Ellipsis after an integer array in an orthogonal selection raises ValueError (replace_ellipsis compares with ==)", func(t *testing.T) {
 			a := newArray(t, zarr.ArraySpec{Shape: []uint64{3, 3}, DataType: "int8"})
 			got, err := a.Get(ctx, zarr.Indices(0, 2), zarr.Ellipsis)

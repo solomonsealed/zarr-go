@@ -449,3 +449,43 @@ func TestSourceBytesAreNotModified(t *testing.T) {
 		}
 	}
 }
+
+// TestForEachOutside: resizing visits each chunk outside the new grid once
+// and no other.
+func TestForEachOutside(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for range 500 {
+		nd := 1 + rng.Intn(4)
+		oldGrid, newGrid := make([]uint64, nd), make([]uint64, nd)
+		for d := range nd {
+			oldGrid[d], newGrid[d] = uint64(rng.Intn(5)), uint64(rng.Intn(5))
+		}
+		seen := map[string]int{}
+		forEachOutside(oldGrid, newGrid, func(c []uint64) bool {
+			seen[fmt.Sprint(c)]++
+			return true
+		})
+		want := 0
+		forEachIndex(oldGrid, func(_ uint64, c []uint64) bool {
+			outside := false
+			for d := range c {
+				outside = outside || c[d] >= newGrid[d]
+			}
+			if n := seen[fmt.Sprint(c)]; outside && n != 1 || !outside && n != 0 {
+				t.Fatalf("%v -> %v: chunk %v visited %d times", oldGrid, newGrid, c, n)
+			}
+			if outside {
+				want++
+			}
+			return true
+		})
+		if len(seen) != want {
+			t.Fatalf("%v -> %v: visited %d chunks, %d are outside", oldGrid, newGrid, len(seen), want)
+		}
+	}
+	n := 0
+	forEachOutside([]uint64{4, 4}, []uint64{1, 1}, func([]uint64) bool { n++; return n < 3 })
+	if n != 3 {
+		t.Fatalf("did not stop: %d calls", n)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -132,15 +133,32 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// TestOracleVersions records the versions the comparison ran against.
+// TestOracleVersions records the versions the comparison ran against, and
+// warns about packages other than the ones requirements.txt pins, which
+// the fixtures and expectations were made with.
 func TestOracleVersions(t *testing.T) {
 	o := pythonOracle(t)
+	reqs, err := os.ReadFile("requirements.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := map[string]string{}
+	var names []string
+	for _, line := range strings.Split(string(reqs), "\n") {
+		if name, ver, ok := strings.Cut(strings.TrimSpace(line), "=="); ok && !strings.HasPrefix(name, "#") {
+			pins[name] = ver
+			names = append(names, name)
+		}
+	}
 	var v map[string]any
-	if err := o.call("versions", nil, &v); err != nil {
+	if err := o.call("versions", map[string]any{"packages": names}, &v); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("comparing against %v", v)
-	if v["zarr"] != "3.4.0" || v["numcodecs"] != "0.17.0" {
-		t.Logf("warning: the committed expectations were made with zarr 3.4.0 / numcodecs 0.17.0")
+	installed, _ := v["packages"].(map[string]any)
+	for _, name := range names {
+		if got, _ := installed[name].(string); got != pins[name] {
+			t.Logf("warning: %s is %q; the committed expectations were made with %s", name, got, pins[name])
+		}
 	}
 }

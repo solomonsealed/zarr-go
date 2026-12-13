@@ -45,6 +45,11 @@ func regular(shape string) string {
 	return `{"name": "regular", "configuration": {"chunk_shape": ` + shape + `}}`
 }
 
+// withKeys replaces a v3Doc's default chunk_key_encoding.
+func withKeys(doc, encoding string) string {
+	return strings.Replace(doc, `{"name": "default", "configuration": {"separator": "/"}}`, encoding, 1)
+}
+
 func rectilinear(shapes string) string {
 	return `{"name": "rectilinear", "configuration": {"kind": "inline", "chunk_shapes": ` + shapes + `}}`
 }
@@ -138,6 +143,11 @@ func storedCases() []storedCase {
 		v3("v3-extra-field", v3Doc(`[5]`, `"int8"`, regular(`[2]`), `0`, `[{"name": "bytes"}]`, `, "ext": {"must_understand": false, "x": [1, 2]}`)),
 		refused(v3("v3-extra-field-not-object", v3Doc(`[5]`, `"int8"`, regular(`[2]`), `0`, `[{"name": "bytes"}]`, `, "ext": 1`))),
 		refused(v3("v3-extra-field-must-understand", v3Doc(`[5]`, `"int8"`, regular(`[2]`), `0`, `[{"name": "bytes"}]`, `, "ext": {"must_understand": true}`))),
+		// The template chunk key encoding as zarr-template 0.1 stored it
+		// ("format"), and configurations zarr-template 0.2 refuses.
+		v3("v3-template-format", withKeys(v3Doc(`[4, 6]`, `"int8"`, regular(`[2, 3]`), `0`, `[{"name": "bytes"}]`, ``), `{"name": "template", "configuration": {"format": "c{1}.{0}", "separator": null}}`)),
+		refused(v3("v3-template-both", withKeys(v3Doc(`[4, 6]`, `"int8"`, regular(`[2, 3]`), `0`, `[{"name": "bytes"}]`, ``), `{"name": "template", "configuration": {"template": "c{1}.{0}", "format": "c{1}.{0}"}}`))),
+		refused(v3("v3-template-none", withKeys(v3Doc(`[4, 6]`, `"int8"`, regular(`[2, 3]`), `0`, `[{"name": "bytes"}]`, ``), `{"name": "template", "configuration": {"separator": "/"}}`))),
 	}
 }
 

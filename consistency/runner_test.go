@@ -162,13 +162,13 @@ func (c Case) goSpec() (zarr.ArraySpec, error) {
 			Name          string `json:"name"`
 			Configuration struct {
 				Separator string `json:"separator"`
-				Format    string `json:"format"`
+				Template  string `json:"template"`
 			} `json:"configuration"`
 		}
 		if err := json.Unmarshal(c.ChunkKeyEncoding, &e); err != nil {
 			return s, err
 		}
-		s.ChunkKeyEncoding = zarr.ChunkKeyEncoding{Name: e.Name, Separator: e.Configuration.Separator, Template: e.Configuration.Format}
+		s.ChunkKeyEncoding = zarr.ChunkKeyEncoding{Name: e.Name, Separator: e.Configuration.Separator, Template: e.Configuration.Template}
 	}
 	return s, nil
 }

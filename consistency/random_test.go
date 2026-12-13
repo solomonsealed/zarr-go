@@ -171,7 +171,7 @@ func randomTemplate(rng *rand.Rand, nd int) string {
 		b.WriteString(e)
 	}
 	b.WriteString(pick(rng, "", ".bin", "_end"))
-	cfg["format"] = b.String()
+	cfg["template"] = b.String()
 	out, _ := json.Marshal(map[string]any{"name": "template", "configuration": cfg})
 	return string(out)
 }
