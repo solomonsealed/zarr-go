@@ -81,12 +81,13 @@ func TestCastValue(t *testing.T) {
 }
 
 // roundedViaFloat32 reports whether want is what cast-value-rs gives on
-// x86_64 for a float64 cast to float16 with nearest-even rounding: the
-// value rounded to float32 and then to float16, because the half crate's
-// F16C path converts f64 with "f as f32" first. Go rounds once, as the
-// spec requires and as cast-value-rs does on arm64.
+// x86_64 for a float64 cast to float16 with nearest-even or nearest-away
+// rounding: the value rounded to float32 and then to float16, because the
+// half crate's F16C path converts f64 with "f as f32" first (nearest-away
+// starts from that result and changes it only on an exact tie). Go rounds
+// once, as the spec requires and as cast-value-rs does on arm64.
 func roundedViaFloat32(src, dst, mode string, in, want []byte) bool {
-	if src != "float64" || dst != "float16" || mode != "nearest-even" {
+	if src != "float64" || dst != "float16" || mode != "nearest-even" && mode != "nearest-away" {
 		return false
 	}
 	v := math.Float64frombits(binary.LittleEndian.Uint64(in))

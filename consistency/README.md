@@ -82,11 +82,11 @@ The comparison works around these; Go handles each case correctly.
 - numcodecs' LZ4, Zstd and Blosc cannot decode their own output for an empty
   buffer, and Fletcher32 cannot encode one.
 - `cast_value` (cast-value-rs 0.5.1) on x86_64 rounds float64 to float16
-  twice, through float32, with `nearest-even`: the `half` crate's F16C path
-  converts `f as f32` first. A float64 just past a float16 halfway point,
-  such as 1 + 2^-11 + 2^-40, then rounds the wrong way. Go rounds once, as
-  the specification requires and as cast-value-rs does on arm64;
-  `TestCastValue` logs these casts instead of failing.
+  twice, through float32, with `nearest-even` and `nearest-away`: the
+  `half` crate's F16C path converts `f as f32` first. A float64 just past a
+  float16 halfway point, such as 1 + 2^-11 + 2^-40, then rounds the wrong
+  way. Go rounds once, as the specification requires and as cast-value-rs
+  does on arm64; `TestCastValue` logs these casts instead of failing.
 - Writes with repeated integer indices have no defined winner: zarr-python
   orders them with an unstable `argsort`. The tests write unique indices.
 - zarr-template (0.1.0 and 0.2.0) accepts a template that does not name every chunk
