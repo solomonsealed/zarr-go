@@ -506,6 +506,18 @@ def op_ts_read(req):
     return {"shape": list(a.shape), "data": b64(a.tobytes())}
 
 
+def _stored_v3(store, path, dt, fill):
+    """Opens a little-endian 1-d Zarr v3 array of two elements, stored with
+    the given fill value."""
+    os.makedirs(os.path.join(store, path))
+    doc = {"shape": [2], "data_type": dt, "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+           "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": fill,
+           "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "attributes": {}, "zarr_format": 3, "node_type": "array"}
+    with open(os.path.join(store, path, "zarr.json"), "w") as f:
+        json.dump(doc, f)
+    return zarr.open_array(LocalStore(store), path=path, mode="r+")
+
+
 def op_known_issue(req):
     """Reproduce a zarr-python/numcodecs issue; returns whether it still occurs."""
     from zarr.core.dtype import VariableLengthBytes
@@ -577,6 +589,30 @@ def op_known_issue(req):
             refused = f"{type(e).__name__}: {e}"
         got = zarr.open_array(store, path="a", mode="r")[:]
         return {"occurs": got.tolist() != [1, 2, 3, 4], "detail": f"{refused}; the array now reads {got.tolist()}"}
+    if name == "nan_fill_bits":
+        # A NaN fill other than "NaN" goes through a Python float: written
+        # back as "NaN", and read without a float16 payload or with a
+        # signaling NaN quieted.
+        from zarr.core.buffer import default_buffer_prototype
+
+        lost = []
+        for dt, fill, u in [("float32", "0x7fc00001", "<u4"), ("float16", "0x7e01", "<u2"), ("float32", "0x7f800001", "<u4")]:
+            a = _stored_v3(req["store"], fill, dt, fill)
+            read = int(a[:1].view(u)[0])
+            written = json.loads(a.metadata.to_buffer_dict(default_buffer_prototype())["zarr.json"].to_bytes())["fill_value"]
+            if read != int(fill, 16) or written != fill:
+                lost.append(f"{dt} {fill} reads as {read:#x}, is written back as {written!r}")
+        return {"occurs": bool(lost), "detail": "; ".join(lost)}
+    if name == "hex_fill_width":
+        # The digits, not the data type, choose float16, float32 or float64.
+        a = _stored_v3(req["store"], "a", "float32", "0x3c00")
+        return {"occurs": bool(a.metadata.fill_value == 1.0), "detail": f"fill value {a.metadata.fill_value!r}"}
+    if name == "nan_fill_chunks":
+        # Any NaN counts as a NaN fill: a chunk of other NaNs is not stored.
+        a = _stored_v3(req["store"], "a", "float64", "0x7ff00000000007a2")
+        a[:] = np.full(2, np.nan)
+        stored = os.path.exists(os.path.join(req["store"], "a", "c", "0"))
+        return {"occurs": not stored, "detail": f"reads back as {int(a[:1].view('<u8')[0]):#x}"}
     if name == "empty_buffers":
         failing = []
         for c in [numcodecs.LZ4(), numcodecs.Zstd(), numcodecs.Blosc()]:

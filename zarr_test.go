@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"math/bits"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
@@ -246,11 +248,80 @@ func TestMortonOrder(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("2x3x2 = %v", got)
 	}
-	// The sparse path (sorting codes) agrees with the dense one.
-	for _, g := range [][]uint64{{100, 1}, {1, 9}, {33}, {5, 7, 3}} {
-		o := mortonOrder(g)
-		if uint64(len(o)) != numElements(g) {
-			t.Errorf("%v: %d coordinates", g, len(o))
+	// Both paths (enumerating codes, and sorting coordinates by code when
+	// the grid fills little of its power-of-two box) give zarr-python's
+	// order: decode z = 0, 1, 2, ... and keep the coordinates in the grid.
+	sparse := 0
+	rng := rand.New(rand.NewPCG(1, 2))
+	grids := [][]uint64{{100, 1}, {1, 9}, {33}, {5, 7, 3}, {3, 3, 3, 3, 3}, {9, 9, 9}, {5, 1, 7, 1, 3}, {17, 2, 3}, {1}, {}}
+	for range 200 {
+		g := make([]uint64, 1+rng.IntN(5))
+		pow2 := rng.IntN(2) == 0 // sizes just past a power of two waste most codes
+		for d := range g {
+			if g[d] = 1 + rng.Uint64N(9); pow2 {
+				g[d] = 1<<rng.IntN(5) + 1
+			}
+		}
+		grids = append(grids, g)
+	}
+	for _, g := range grids {
+		got, want := mortonOrder(g), mortonReference(g)
+		if len(got) != len(want) {
+			t.Errorf("%v: %d coordinates, want %d", g, len(got), len(want))
+			continue
+		}
+		for i := range want {
+			if !slices.Equal(got[i], want[i]) {
+				t.Errorf("%v: coordinate %d is %v, want %v", g, i, got[i], want[i])
+				break
+			}
+		}
+		total := 0
+		for _, n := range g {
+			if n > 1 {
+				total += bits.Len64(n - 1)
+			}
+		}
+		if uint64(1)<<total > 4*numElements(g) {
+			sparse++
 		}
 	}
+	if sparse < 20 {
+		t.Errorf("only %d grids took the sparse path", sparse)
+	}
+}
+
+// mortonReference is zarr-python's morton_order_iter: decode z = 0, 1, 2,
+// ... (bits interleaved, dimension 0 least significant, dimensions dropping
+// out once their coordinates have no more bits) and keep those in the grid.
+func mortonReference(grid []uint64) [][]uint64 {
+	nbits := make([]int, len(grid))
+	maxBits := 0
+	for d, n := range grid {
+		for 1<<nbits[d] < n {
+			nbits[d]++
+		}
+		maxBits = max(maxBits, nbits[d])
+	}
+	var out [][]uint64
+	for z := uint64(0); uint64(len(out)) < numElements(grid); z++ {
+		c := make([]uint64, len(grid))
+		in := 0
+		for b := 0; b < maxBits; b++ {
+			for d := range grid {
+				if b < nbits[d] {
+					c[d] |= (z >> in & 1) << b
+					in++
+				}
+			}
+		}
+		inside := true
+		for d := range c {
+			inside = inside && c[d] < grid[d]
+		}
+		if inside {
+			out = append(out, c)
+		}
+	}
+	return out
 }

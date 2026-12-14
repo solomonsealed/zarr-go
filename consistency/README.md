@@ -51,11 +51,11 @@ ZARR_PYTHON=.venv/bin/python go test ./consistency/ -run TestFixtures -zarr.reco
 |---|---|
 | `TestDataTypesV3`, `TestDataTypesV2` | Every data type, with interesting fill values (NaN, -0.0, ±Infinity, int64 and uint64 extremes, NaT, non-ASCII strings, structs); v2 also in Fortran order, big-endian and with `null` fill values. |
 | `TestCodecsV3`, `TestCodecsV2` | Every codec as zarr-python's `create_array` takes it: `bytes` (both endians, structs, UTF-32), `transpose`, `gzip`, `zstd`, `crc32c`, `blosc` (all compressors and shuffles), the `numcodecs.*` compressors, checksums and filters, `scale_offset` and `cast_value`; in v2, numcodecs filters and compressors including `categorize`. |
-| `TestSharding` | Morton order of inner chunks, edge shards, `index_location`, custom index codecs, nested sharding, codecs outside sharding, `write_empty_chunks`, and partial shard writes. |
+| `TestSharding` | Morton order of inner chunks (including grids that fill under a quarter of their Morton codes, which Go orders by sorting), edge shards, `index_location`, custom index codecs, nested sharding, codecs outside sharding, `write_empty_chunks`, and partial shard writes. |
 | `TestGridsAndKeys`, `TestShapes` | Rectilinear grids, chunk key encodings (including the zarr-extensions `template` encoding, through the zarr-template package), 0-d arrays, empty dimensions, chunks larger than the array, dimension names, attributes. |
 | `TestRandomCases` | Random combinations of all of the above. |
-| `TestStoredDocuments` | Metadata other programs stored, opened by both: the invalid chunk shapes zarr-python 3.4.1 repairs (sizes of 0, `false` and `true`, float edges, "regular" grids listing edges; written by zarr-python 2.18–3.3), v2 data types spelled with a byte order that does not apply (netCDF-C, Zarr.jl, jzarr), `μs` and scaled generic time units, extra fields, the `template` chunk key encoding as zarr-template 0.1 stored it (`"format"`), and documents both must refuse (invalid chunk sizes, compressed shard indexes, indivisible nested shards). Both must write back the same documents and agree after writes, resizes and attribute updates. |
-| `TestTruncatedShards`, `TestGroupExtraFields`, `TestConsolidatedRepairs` | Shards too short for their index are refused on every path; group extra fields are kept, written back and consolidated, or refused; consolidated metadata keeps a document as stored until its repair is stored. |
+| `TestStoredDocuments` | Metadata other programs stored, opened by both: the invalid chunk shapes zarr-python 3.4.1 repairs (sizes of 0, `false` and `true`, float edges, "regular" grids listing edges; written by zarr-python 2.18–3.3), v2 data types spelled with a byte order that does not apply (netCDF-C, Zarr.jl, jzarr), `μs` and scaled generic time units, extra fields, the `template` chunk key encoding as zarr-template 0.1 stored it (`"format"`), float fill values as hex bit patterns (NaNs with payloads and signs, -0.0, infinities, complex components), NaN and ±Infinity attributes, and documents both must refuse (invalid chunk sizes, compressed shard indexes, indivisible nested shards, hex fills for integers, of the wrong width or in v2). Both must write back the same documents and agree after writes, resizes and attribute updates. |
+| `TestTruncatedShards`, `TestStoredGroups`, `TestConsolidatedRepairs` | Shards too short for their index are refused on every path; group extra fields are kept, written back and consolidated, or refused, and NaN and ±Infinity attributes (bare in JSON, as Python writes them) are kept; consolidated metadata keeps a document as stored until its repair is stored. |
 | `TestHierarchy` | Groups, implicit parents, attributes and consolidated metadata (v2 and v3), and member listings. |
 | `TestOverwrite` | Creating groups and arrays with overwrite over groups with members, arrays with chunks, files without Zarr metadata and the root: the same files remain. |
 | `TestZipStores` | Zip archives written by zarr-python's `ZipStore` and by Go's `CreateZipStore`: the same entries, listed and read the same by both. |
@@ -98,6 +98,19 @@ The comparison works around these; Go handles each case correctly.
 - zarr-template (0.1.0 and 0.2.0) accepts a template that does not name every chunk
   coordinate (`"{0}"` on a 2-d array), so several chunks share a key; the
   specification requires an error, which Go gives.
+- A Zarr v3 NaN fill value other than `"NaN"` is held as a Python float:
+  it is written back as `"NaN"`, losing its payload and sign; float16 NaNs
+  lose their payload when read, and signaling NaNs are quieted. Go keeps
+  the bits and writes the hex pattern back. Arrays with such fill values
+  are compared after putting it back in zarr-python's documents.
+- A Zarr v3 hex fill value is read by its number of digits (4, 8 or 16 as
+  float16, float32 or float64), not by the data type: `"0x3c00"` is 1.0 in
+  a float32 array, where TensorStore reads it zero-extended. Go refuses hex
+  of the wrong width.
+
+One rule is shared rather than worked around: any NaN counts as a NaN fill
+value, so a chunk of NaNs with other bits is not stored and reads back as
+the fill. Go does the same so that both store the same chunks.
 
 zarr-python 3.4.1 fixed one issue listed for 3.4.0: reading a single
 element of a `variable_length_bytes` array no longer drops trailing NUL

@@ -312,6 +312,9 @@ func shardingCases() []Case {
 		{Name: "index-start", Shape: []uint64{10, 9}, Chunks: []uint64{2, 3}, Shards: []uint64{4, 6}, IndexLocation: "start", DataType: raw(`"uint8"`), Compressors: none},
 		{Name: "morton-3d", Shape: []uint64{6, 4, 10}, Chunks: []uint64{2, 2, 2}, Shards: []uint64{6, 4, 10}, DataType: raw(`"int32"`), Compressors: none},
 		{Name: "morton-1d", Shape: []uint64{30}, Chunks: []uint64{1}, Shards: []uint64{12}, DataType: raw(`"float64"`), Compressors: none},
+		// 3^5 inner chunks fill under a quarter of the 2^10 Morton codes, so
+		// the order comes from sorting codes rather than enumerating them.
+		{Name: "morton-sparse", Shape: []uint64{3, 3, 3, 3, 3}, Chunks: []uint64{1, 1, 1, 1, 1}, Shards: []uint64{3, 3, 3, 3, 3}, DataType: raw(`"int8"`), Compressors: none},
 		{Name: "smaller-than-shard", Shape: []uint64{3, 5}, Chunks: []uint64{2, 2}, Shards: []uint64{8, 8}, DataType: raw(`"float32"`), FillValue: raw(`-1.0`), Compressors: none},
 		{Name: "strings", Shape: []uint64{7, 6}, Chunks: []uint64{2, 2}, Shards: []uint64{4, 4}, DataType: raw(`"string"`), Compressors: none},
 		{Name: "transpose-big-endian", Shape: []uint64{8, 8, 3}, Chunks: []uint64{2, 4, 3}, Shards: []uint64{4, 8, 3}, DataType: raw(`"float64"`),

@@ -314,8 +314,9 @@ func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data
 // isFill reports whether every element equals the fill value, by
 // zarr-python's rules: a float fill of ±0 compares bit patterns (so -0.0
 // differs from 0.0), other float and complex fills compare numerically
-// with every NaN equal to a NaN fill, structs compare field values with
-// NaN never equal, and everything else compares bytes.
+// with every NaN equal to a NaN fill whatever its payload or sign (so a
+// chunk of other NaNs reads back as the fill), structs compare field
+// values with NaN never equal, and everything else compares bytes.
 func isFill(n *NDArray, fill fillValue) bool {
 	if n.Strings != nil || n.DataType.Variable() {
 		for _, s := range n.Strings {

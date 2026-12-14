@@ -43,12 +43,10 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 	case KindInt, KindUint, KindDatetime, KindTimedelta:
 		var s string
 		if json.Unmarshal(raw, &s) == nil {
+			// Integers are JSON numbers; hex strings are only for floats
+			// (as zarr-python and TensorStore agree).
 			if s == "NaT" && (d.Kind == KindDatetime || d.Kind == KindTimedelta) {
 				putInt(out, math.MinInt64)
-				break
-			}
-			if bits, ok := parseHexBits(s, d.Size); ok {
-				putUint(out, bits)
 				break
 			}
 			return bad()
@@ -101,8 +99,10 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 			putUint(out[i*h:(i+1)*h], bits)
 		}
 	case KindRaw, KindFixedBytes:
+		// Raw types take exactly their size (the spec's integer list, or
+		// TensorStore's base64); fixed bytes may be shorter (NUL padded).
 		b, ok := parseBytesFill(raw)
-		if !ok || len(b) > len(out) {
+		if !ok || len(b) > len(out) || d.Kind == KindRaw && len(b) != len(out) {
 			return bad()
 		}
 		copy(out, b)
@@ -181,8 +181,13 @@ func parseBytesFill(raw json.RawMessage) ([]byte, bool) {
 	return b, true
 }
 
+// parseHexBits parses a float's "0x..." bit pattern, two digits per byte
+// as in the spec's "0xYYYYYYYY". Other widths are refused: TensorStore
+// zero-extends shorter ones, while zarr-python 3.4.2 reads 4, 8 and 16
+// digits as float16, float32 and float64 whatever the data type ("0x3c00"
+// is 1.0 in a float32 array), so the two read them differently.
 func parseHexBits(s string, size int) (uint64, bool) {
-	if !strings.HasPrefix(s, "0x") || len(s) <= 2 || len(s) > 2+2*size {
+	if !strings.HasPrefix(s, "0x") || len(s) != 2+2*size {
 		return 0, false
 	}
 	u, err := strconv.ParseUint(s[2:], 16, 64)
@@ -233,10 +238,20 @@ func parseFloatFill(raw json.RawMessage, d DataType) (uint64, bool) {
 // ---------------------------------------------------------------------------
 // Rendering
 
-// floatFillJSON renders a float component as zarr-python does.
-func floatFillJSON(f float64) any {
+// floatFillJSON renders the float component in b as zarr-python does,
+// except that in Zarr v3 a NaN other than the type's "NaN" (one with a
+// payload or the sign bit, such as R's NA) is written as its bit pattern:
+// the spec's only spelling for it, which TensorStore also writes.
+// zarr-python 3.4.2 writes "NaN", changing the fill value. Zarr v2 has no
+// such spelling.
+func floatFillJSON(d DataType, b []byte, format int) any {
+	f := floatAt(d, b)
 	switch {
 	case math.IsNaN(f):
+		size := d.componentSize()
+		if bits := getUint(b, size); format == 3 && bits != canonicalNaN(d) {
+			return fmt.Sprintf("0x%0*x", 2*size, bits)
+		}
 		return "NaN"
 	case math.IsInf(f, 1):
 		return "Infinity"
@@ -257,10 +272,10 @@ func fillJSON(d DataType, f fillValue, format int) any {
 	case KindUint:
 		return uintAt(f.fixed, d.Size, d.Bits)
 	case KindFloat:
-		return floatFillJSON(floatAt(d, f.fixed))
+		return floatFillJSON(d, f.fixed, format)
 	case KindComplex:
 		h := d.Size / 2
-		return []any{floatFillJSON(floatAt(d, f.fixed)), floatFillJSON(floatAt(d, f.fixed[h:]))}
+		return []any{floatFillJSON(d, f.fixed, format), floatFillJSON(d, f.fixed[h:], format)}
 	case KindRaw:
 		out := make([]any, len(f.fixed))
 		for i, b := range f.fixed {
