@@ -221,7 +221,12 @@ func parseFloatFill(raw json.RawMessage, d DataType) (uint64, bool) {
 		case "-Infinity":
 			f = math.Inf(-1)
 		default:
-			return parseHexBits(s, size)
+			// Sub-byte types: the bits of one element, no more.
+			bits, ok := parseHexBits(s, size)
+			if d.Bits != 0 && bits>>d.Bits != 0 {
+				return 0, false
+			}
+			return bits, ok
 		}
 	} else if json.Unmarshal(raw, &f) != nil {
 		return 0, false
