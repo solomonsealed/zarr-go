@@ -334,3 +334,96 @@ func TestOverwrite(t *testing.T) {
 		})
 	}
 }
+
+// mixedTree builds a hierarchy whose root has Zarr format f, with members
+// of format f, nodes of the other format (an array, and a group holding
+// one of each format), and at "both" an array of each format.
+func mixedTree(t *testing.T, s WritableStore, f int) {
+	t.Helper()
+	ctx := context.Background()
+	o := 5 - f
+	arr := func(format int, shape ...uint64) ArraySpec {
+		return ArraySpec{ZarrFormat: format, Shape: shape, DataType: int16Type(format), Attributes: map[string]any{"format": format}}
+	}
+	steps := []func() error{
+		func() error { _, err := CreateGroup(ctx, s, "", GroupSpec{ZarrFormat: f}, nil); return err },
+		func() error { _, err := CreateArray(ctx, s, "same_a", arr(f, 2), nil); return err },
+		func() error { _, err := CreateArray(ctx, s, "same_g/x", arr(f, 2), nil); return err },
+		func() error { _, err := CreateArray(ctx, s, "other_a", arr(o, 2), nil); return err },
+		func() error { _, err := CreateArray(ctx, s, "other_g/y", arr(o, 2), nil); return err },
+		func() error { _, err := CreateArray(ctx, s, "other_g/z", arr(f, 2), nil); return err },
+		func() error { _, err := CreateArray(ctx, s, "both", arr(f, 2), nil); return err },
+		func() error {
+			docs, err := arr(o, 3).Documents()
+			for name, doc := range docs {
+				if err == nil {
+					err = s.Set(ctx, "both/"+name, doc)
+				}
+			}
+			return err
+		},
+	}
+	for _, step := range steps {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A group's members are the nodes of its Zarr format, as in zarr-python
+// (3.4.2): a Zarr v3 group does not see Zarr v2 nodes below it, nor the
+// reverse. Consolidating a Zarr v3 group with a Zarr v2 array used to
+// write metadata that could not be read back.
+func TestMixedFormats(t *testing.T) {
+	ctx := context.Background()
+	for _, f := range []int{3, 2} {
+		t.Run(fmt.Sprintf("v%d", f), func(t *testing.T) {
+			s := NewMemoryStore()
+			mixedTree(t, s, f)
+			walk := func(consolidated bool) {
+				t.Helper()
+				root, err := OpenGroup(ctx, s, "", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if root.Consolidated() != consolidated {
+					t.Fatalf("consolidated = %v", root.Consolidated())
+				}
+				var seen []string
+				err = root.Walk(ctx, func(rel string, n Node) error {
+					seen = append(seen, fmt.Sprintf("%s v%d %v", rel, n.ZarrFormat(), n.Attributes()["format"]))
+					return nil
+				})
+				want := fmt.Sprintf("[both v%[1]d %[1]d same_a v%[1]d %[1]d same_g v%[1]d <nil> same_g/x v%[1]d %[1]d]", f)
+				if err != nil || fmt.Sprint(seen) != want {
+					t.Errorf("Walk = %v, %v\nwant %s", seen, err, want)
+				}
+				for _, name := range []string{"other_a", "other_g", "other_g/y"} {
+					if n, err := root.Member(ctx, name); !errors.Is(err, ErrNotFound) {
+						t.Errorf("Member(%s) = %v, %v", name, n, err)
+					}
+				}
+				// A path below the group is read in its format, whatever
+				// lies between, but consolidating did not go through
+				// other_g.
+				if n, err := root.Member(ctx, "other_g/z"); consolidated != errors.Is(err, ErrNotFound) || err == nil && n.ZarrFormat() != f {
+					t.Errorf("Member(other_g/z) = %v, %v", n, err)
+				}
+				if a, err := root.OpenArray(ctx, "both"); err != nil || a.ZarrFormat() != f {
+					t.Errorf("OpenArray(both) = %v, %v", a, err)
+				}
+			}
+			walk(false)
+			// Open finds either format; Zarr v3 wins.
+			for name, format := range map[string]int{"other_a": 5 - f, "other_g/y": 5 - f, "other_g/z": f, "both": 3} {
+				if n, err := Open(ctx, s, name, nil); err != nil || n.ZarrFormat() != format {
+					t.Errorf("Open(%s) = %v, %v", name, n, err)
+				}
+			}
+			if _, err := ConsolidateMetadata(ctx, s, ""); err != nil {
+				t.Fatal(err)
+			}
+			walk(true)
+		})
+	}
+}

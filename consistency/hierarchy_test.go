@@ -109,6 +109,72 @@ func TestHierarchy(t *testing.T) {
 	}
 }
 
+// buildMixedTree builds with Go a hierarchy whose root has Zarr format f,
+// with members of format f, nodes of the other format (an array, and a
+// group holding one of each format) and, at "both", an array of each
+// format. zarr-python cannot build it: it would add documents of the
+// other format to the root.
+func buildMixedTree(t *testing.T, s zarr.WritableStore, f int) {
+	t.Helper()
+	ctx := context.Background()
+	o := 5 - f
+	arr := func(format int, shape ...uint64) zarr.ArraySpec {
+		spec, err := hierarchyCase(Case{Shape: shape, Chunks: shape, Attributes: map[string]any{"format": format}}, format).goSpec()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return spec
+	}
+	if _, err := zarr.CreateGroup(ctx, s, "", zarr.GroupSpec{ZarrFormat: f, Attributes: map[string]any{"root": true}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []struct {
+		path string
+		spec zarr.ArraySpec
+	}{
+		{"same_a", arr(f, 2)}, {"same_g/x", arr(f, 2)}, {"other_a", arr(o, 2)},
+		{"other_g/y", arr(o, 2)}, {"other_g/z", arr(f, 2)}, {"both", arr(f, 2)},
+	} {
+		if _, err := zarr.CreateArray(ctx, s, a.path, a.spec, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	docs, err := arr(o, 3).Documents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, doc := range docs {
+		if err := s.Set(ctx, "both/"+name, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestMixedFormats lists and consolidates hierarchies mixing Zarr formats
+// with both implementations: a group's members are the nodes of its
+// format.
+func TestMixedFormats(t *testing.T) {
+	for _, format := range []int{3, 2} {
+		t.Run(fmt.Sprintf("v%d", format), func(t *testing.T) {
+			o := pythonOracle(t)
+			py, gd := t.TempDir(), t.TempDir()
+			buildMixedTree(t, zarr.NewLocalStore(gd), format)
+			if err := os.CopyFS(py, os.DirFS(gd)); err != nil {
+				t.Fatal(err)
+			}
+			compareMembers(t, o, py, gd, false)
+			if err := o.call("consolidate", map[string]any{"store": py}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := zarr.ConsolidateMetadata(context.Background(), zarr.NewLocalStore(gd), ""); err != nil {
+				t.Fatal(err)
+			}
+			compareDirs(t, py, gd, "consolidated")
+			compareMembers(t, o, py, gd, true)
+		})
+	}
+}
+
 func compareDirs(t *testing.T, a, b, when string) {
 	t.Helper()
 	fa, fb := files(t, a), files(t, b)

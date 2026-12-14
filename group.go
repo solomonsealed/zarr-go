@@ -71,8 +71,7 @@ func (g *Group) Consolidated() bool { return g.consolidated != nil }
 // ---------------------------------------------------------------------------
 // Reading metadata
 
-// nodeDocs reads the metadata of the node at p: v3 zarr.json wins over v2
-// documents, as in zarr-python.
+// nodeDocs is the metadata of a node.
 type nodeDocs struct {
 	format   int
 	nodeType string
@@ -80,20 +79,29 @@ type nodeDocs struct {
 	attrs    []byte // v2 .zattrs
 }
 
-func readNode(ctx context.Context, store Store, p string) (*nodeDocs, error) {
-	doc, ok, err := store.Get(ctx, joinKey(p, "zarr.json"), ByteRange{})
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		var probe struct {
-			ZarrFormat int    `json:"zarr_format"`
-			NodeType   string `json:"node_type"`
+// readNode reads the metadata of the node at p. With format 0, Zarr v3
+// zarr.json wins over Zarr v2 documents, as in zarr-python's zarr.open;
+// with 3 or 2, only that format's documents count, as for the members of
+// a group in zarr-python.
+func readNode(ctx context.Context, store Store, p string, format int) (*nodeDocs, error) {
+	if format != 2 {
+		doc, ok, err := store.Get(ctx, joinKey(p, "zarr.json"), ByteRange{})
+		if err != nil {
+			return nil, err
 		}
-		if err := json.Unmarshal(pyCompat(doc), &probe); err != nil {
-			return nil, fmt.Errorf("zarr: invalid %s: %w", joinKey(p, "zarr.json"), err)
+		if ok {
+			var probe struct {
+				ZarrFormat int    `json:"zarr_format"`
+				NodeType   string `json:"node_type"`
+			}
+			if err := json.Unmarshal(pyCompat(doc), &probe); err != nil {
+				return nil, fmt.Errorf("zarr: invalid %s: %w", joinKey(p, "zarr.json"), err)
+			}
+			return &nodeDocs{format: 3, nodeType: probe.NodeType, doc: doc}, nil
 		}
-		return &nodeDocs{format: 3, nodeType: probe.NodeType, doc: doc}, nil
+		if format == 3 {
+			return nil, fmt.Errorf("%w: no Zarr v3 node at %q", ErrNotFound, p)
+		}
 	}
 	n := &nodeDocs{format: 2}
 	attrs, ok, err := store.Get(ctx, joinKey(p, ".zattrs"), ByteRange{})
@@ -103,13 +111,13 @@ func readNode(ctx context.Context, store Store, p string) (*nodeDocs, error) {
 	if ok {
 		n.attrs = attrs
 	}
-	if doc, ok, err = store.Get(ctx, joinKey(p, ".zarray"), ByteRange{}); err != nil {
+	if doc, ok, err := store.Get(ctx, joinKey(p, ".zarray"), ByteRange{}); err != nil {
 		return nil, err
 	} else if ok {
 		n.nodeType, n.doc = "array", doc
 		return n, nil
 	}
-	if doc, ok, err = store.Get(ctx, joinKey(p, ".zgroup"), ByteRange{}); err != nil {
+	if doc, ok, err := store.Get(ctx, joinKey(p, ".zgroup"), ByteRange{}); err != nil {
 		return nil, err
 	} else if ok {
 		n.nodeType, n.doc = "group", doc
@@ -124,7 +132,7 @@ func Open(ctx context.Context, store Store, p string, opts *Options) (Node, erro
 	if err != nil {
 		return nil, err
 	}
-	n, err := readNode(ctx, store, p)
+	n, err := readNode(ctx, store, p, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -272,8 +280,9 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 // Members
 
 // Member opens a member (a child, or a descendant with a "/"-separated
-// relative path). With consolidated metadata, only nodes it lists are
-// found (as in zarr-python).
+// relative path). As in zarr-python, members are nodes of the group's
+// Zarr format (Open finds either), and with consolidated metadata, only
+// nodes it lists are found.
 func (g *Group) Member(ctx context.Context, name string) (Node, error) {
 	name, err := normalizePath(name)
 	if err != nil || name == "" {
@@ -301,7 +310,11 @@ func (g *Group) Member(ctx context.Context, name string) (Node, error) {
 		}
 		return node, err
 	}
-	return Open(ctx, g.store, full, g.opts)
+	n, err := readNode(ctx, g.store, full, g.format)
+	if err != nil {
+		return nil, err
+	}
+	return openNode(ctx, g.store, full, n, g.opts)
 }
 
 // OpenArray opens a member array.
@@ -332,7 +345,8 @@ func (g *Group) OpenGroup(ctx context.Context, name string) (*Group, error) {
 
 // MemberNames returns the names of the group's children, sorted. Without
 // consolidated metadata the store must be listable; entries without Zarr
-// metadata (implicit groups) are skipped, as in zarr-python.
+// metadata of the group's format (implicit groups, nodes of the other
+// format) are skipped, as in zarr-python.
 func (g *Group) MemberNames(ctx context.Context) ([]string, error) {
 	if g.consolidated != nil {
 		var out []string
@@ -362,7 +376,7 @@ func (g *Group) MemberNames(ctx context.Context) ([]string, error) {
 		case "zarr.json", ".zattrs", ".zgroup", ".zarray", ".zmetadata":
 			continue
 		}
-		if _, err := readNode(ctx, g.store, joinKey(g.path, n)); err == nil {
+		if _, err := readNode(ctx, g.store, joinKey(g.path, n), g.format); err == nil {
 			out = append(out, n)
 		} else if !errors.Is(err, ErrNotFound) {
 			return nil, err
@@ -644,7 +658,7 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 	missing := make([]bool, len(parts))
 	for i := range parts {
 		parent := strings.Join(parts[:i], "/")
-		n, err := readNode(ctx, store, parent)
+		n, err := readNode(ctx, store, parent, 0)
 		if err == nil {
 			if n.nodeType == "array" {
 				return fmt.Errorf("zarr: cannot create %q inside array %q", p, parent)
@@ -660,7 +674,7 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 		if err := deleteNode(ctx, store, p); err != nil {
 			return err
 		}
-	} else if _, err := readNode(ctx, store, p); err == nil {
+	} else if _, err := readNode(ctx, store, p, 0); err == nil {
 		return fmt.Errorf("%w: %q", ErrExists, p)
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
@@ -721,7 +735,7 @@ func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*G
 	if err != nil {
 		return nil, err
 	}
-	n, err := readNode(ctx, store, p)
+	n, err := readNode(ctx, store, p, 0)
 	if err != nil {
 		return nil, err
 	}
