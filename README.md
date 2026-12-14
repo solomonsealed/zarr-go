@@ -179,7 +179,36 @@ Icechunk repositories.
   exactly N/8 bytes.
 - Concurrent writes to the same chunk are not coordinated, as in zarr-python.
 - Attributes written from Go maps have sorted keys.
+- A JSON string escape of a lone surrogate (`"\ud800"`, which Python
+  keeps) is read as U+FFFD, so attributes holding one are written back
+  changed.
 - `ZipStore` keeps written values in memory until `Close`.
+
+## Testing
+
+`go test ./...` runs the unit tests, replays the recorded zarr-python
+fixtures and runs every fuzz target on its seeds. The live comparison with
+zarr-python is described in [consistency](consistency/README.md).
+
+Fuzz targets cover selections, chunk decoding, metadata and fill value
+parsing, Python-compatible JSON, zip archives, chunk key templates and the
+ported compressors. To fuzz one locally (one target per run):
+
+```sh
+go test -run '^$' -fuzz '^FuzzParseMetadata$' -fuzztime 5m .
+go test -run '^$' -fuzz '^FuzzDecompress$' -fuzztime 5m ./internal/xz
+```
+
+The [fuzz workflow](.github/workflows/fuzz.yml) fuzzes every target for 10
+minutes each night, continuing from the inputs earlier runs found, and can
+be started by hand with another duration; pull requests that change it run
+it for a minute per target. When a target fails, the run's
+log shows the failure and the input is uploaded as the artifact
+`fuzz-<id>`. To reproduce it, unzip the artifact into the repository (it
+keeps the `<package>/testdata/fuzz/<target>/` path) and run
+`go test -run '<target>/<file>' <package>`. Once it is fixed, give the file
+a descriptive name and commit it: it then runs as a seed with every
+`go test`.
 
 ## License
 

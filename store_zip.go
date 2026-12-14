@@ -3,6 +3,7 @@ package zarr
 import (
 	"archive/zip"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -16,6 +17,7 @@ import (
 // ZipStore writes it, or builds one (CreateZipStore).
 type ZipStore struct {
 	ra     io.ReaderAt
+	size   int64 // of the archive
 	closer io.Closer
 	files  map[string]*zip.File
 
@@ -51,7 +53,7 @@ func NewZipStoreReader(r io.ReaderAt, size int64) (*ZipStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &ZipStore{ra: r, files: map[string]*zip.File{}}
+	s := &ZipStore{ra: r, size: size, files: map[string]*zip.File{}}
 	for _, f := range zr.File {
 		if !strings.HasSuffix(f.Name, "/") {
 			s.files[strings.TrimPrefix(f.Name, "/")] = f // later duplicates win
@@ -84,12 +86,21 @@ func (s *ZipStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bo
 		if err != nil {
 			return nil, true, err
 		}
-		start, end, err := r.resolve(int64(f.UncompressedSize64))
+		// What reading the whole entry checks, but its checksum: the
+		// entry lies in the archive, and its sizes agree.
+		size := f.UncompressedSize64
+		if f.CompressedSize64 != size || size > uint64(s.size) || off > s.size-int64(size) {
+			return nil, true, fmt.Errorf("zarr: zip entry %q: %w", key, zip.ErrFormat)
+		}
+		start, end, err := r.resolve(int64(size))
 		if err != nil {
 			return nil, true, err
 		}
 		buf := make([]byte, end-start)
-		if _, err := s.ra.ReadAt(buf, off+start); err != nil && err != io.EOF {
+		if n, err := s.ra.ReadAt(buf, off+start); n < len(buf) {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
 			return nil, true, err
 		}
 		return buf, true, nil

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"strconv"
@@ -262,7 +263,12 @@ func writePython(buf *bytes.Buffer, v any, indent, depth int) error {
 			}
 			buf.WriteString(pythonFloat(f))
 		} else {
-			buf.WriteString(strings.TrimPrefix(s, "+"))
+			// As Python's int: "-0" is 0.
+			n, ok := new(big.Int).SetString(s, 10)
+			if !ok {
+				return fmt.Errorf("zarr: invalid JSON number %q", s)
+			}
+			buf.WriteString(n.String())
 		}
 		return nil
 	case float64:
@@ -414,11 +420,7 @@ func writePythonString(buf *bytes.Buffer, s string) {
 			buf.WriteString(`\b`)
 		case r == '\f':
 			buf.WriteString(`\f`)
-		case r < 0x20 || (r >= 0x7f && r < 0x10000):
-			if r == 0x7f {
-				buf.WriteByte(0x7f) // DEL is ASCII; Python leaves it as is
-				continue
-			}
+		case r < 0x20 || (r >= 0x7f && r < 0x10000): // ensure_ascii: all but " " to "~"
 			fmt.Fprintf(buf, `\u%04x`, r)
 		case r >= 0x10000:
 			r -= 0x10000

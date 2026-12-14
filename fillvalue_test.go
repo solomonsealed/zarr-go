@@ -39,6 +39,10 @@ func TestFillValueSpec(t *testing.T) {
 		{"float32", `"0xffc00000"`, "0000c0ff", `"0xffc00000"`, `"NaN"`},
 		{"float32", `"0x7f800001"`, "0100807f", `"0x7f800001"`, `"NaN"`}, // signaling
 		{"float16", `"0x7c01"`, "017c", `"0x7c01"`, ``},
+		// Sub-byte types: two digits, holding only the element's bits.
+		{"float4_e2m1fn", `"0x0f"`, "0f", `-6.0`, ``},
+		{"float4_e2m1fn", `"0x10"`, "", ``, ``},
+		{"float6_e2m3fn", `"0x40"`, "", ``, ``},
 		{"float64", `"0x7ff00000000007a2"`, "a20700000000f07f", `"0x7ff00000000007a2"`, `"NaN"`}, // R's NA
 		{"float16", `"0x7e01"`, "017e", `"0x7e01"`, ``},
 		{"bfloat16", `"0x7fc1"`, "c17f", `"0x7fc1"`, ``},

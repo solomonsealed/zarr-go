@@ -1,0 +1,75 @@
+name: fuzz
+
+# Fuzzes every target for a while each night, starting from the inputs
+# earlier runs found (kept in the Actions cache, per target). The ci
+# workflow only replays the seeds: f.Add calls and testdata/fuzz.
+# Pull requests that change this file run it for a minute per target.
+# TestFuzzWorkflow checks that the matrix lists every fuzz target.
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  pull_request:
+    paths: [.github/workflows/fuzz.yml]
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: Time per target (a Go duration, at most 100m)
+        default: 10m
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target.id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { id: selection, pkg: ., name: FuzzSelection }
+          - { id: decode-chunk, pkg: ., name: FuzzDecodeChunk }
+          - { id: parse-metadata, pkg: ., name: FuzzParseMetadata }
+          - { id: chunk-key-template, pkg: ., name: FuzzChunkKeyTemplate }
+          - { id: fill-value, pkg: ., name: FuzzFillValue }
+          - { id: python-json, pkg: ., name: FuzzPythonJSON }
+          - { id: zip-store, pkg: ., name: FuzzZipStore }
+          - { id: blosc-decompress, pkg: ./internal/blosc, name: FuzzDecompress }
+          - { id: blosc-round-trip, pkg: ./internal/blosc, name: FuzzRoundTrip }
+          - { id: lz4-decompress, pkg: ./internal/lz4, name: FuzzDecompress }
+          - { id: lz4-compress, pkg: ./internal/lz4, name: FuzzCompress }
+          - { id: bzip2-compress, pkg: ./internal/bzip2, name: FuzzCompress }
+          - { id: xz-decompress, pkg: ./internal/xz, name: FuzzDecompress }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          # The build cache would also restore GOCACHE/fuzz, which is
+          # cached below for each target separately.
+          cache: false
+      - id: corpus
+        run: echo "dir=$(go env GOCACHE)/fuzz/$(go list ${{ matrix.target.pkg }})/${{ matrix.target.name }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.corpus.outputs.dir }}
+          key: fuzz-${{ matrix.target.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-${{ matrix.target.id }}-
+      - name: Fuzz
+        run: go test -run '^$' -fuzz '^${{ matrix.target.name }}$' -fuzztime "$FUZZTIME" ${{ matrix.target.pkg }}
+        env:
+          FUZZTIME: ${{ inputs.fuzztime || (github.event_name == 'pull_request' && '1m') || '10m' }}
+      # A failing input is written to <pkg>/testdata/fuzz/<target>/; see
+      # "Fuzzing" in README.md for reproducing it.
+      - name: Collect the failing input
+        if: failure()
+        run: |
+          mkdir -p failing
+          git ls-files -z --others --exclude-standard -- '*testdata/fuzz/*' | xargs -0 -r cp --parents -t failing
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target.id }}
+          path: failing/
+          if-no-files-found: ignore
