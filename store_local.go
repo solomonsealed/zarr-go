@@ -64,15 +64,8 @@ func (s *LocalStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bo
 	if fi.IsDir() {
 		return nil, false, nil
 	}
-	start, end, err := r.resolve(fi.Size())
-	if err != nil {
-		return nil, true, err
-	}
-	buf := make([]byte, end-start)
-	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
-		return nil, true, err
-	}
-	return buf, true, nil
+	b, err := readRange(f, 0, fi.Size(), r)
+	return b, true, err
 }
 
 func (s *LocalStore) Set(_ context.Context, key string, value []byte) error {
@@ -221,15 +214,8 @@ func (s *FSStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bool,
 		return nil, false, nil
 	}
 	if ra, ok := f.(io.ReaderAt); ok && !r.IsFull() {
-		start, end, err := r.resolve(fi.Size())
-		if err != nil {
-			return nil, true, err
-		}
-		buf := make([]byte, end-start)
-		if _, err := ra.ReadAt(buf, start); err != nil && err != io.EOF {
-			return nil, true, err
-		}
-		return buf, true, nil
+		b, err := readRange(ra, 0, fi.Size(), r)
+		return b, true, err
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {

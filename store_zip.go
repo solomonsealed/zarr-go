@@ -92,18 +92,8 @@ func (s *ZipStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bo
 		if f.CompressedSize64 != size || size > uint64(s.size) || off > s.size-int64(size) {
 			return nil, true, fmt.Errorf("zarr: zip entry %q: %w", key, zip.ErrFormat)
 		}
-		start, end, err := r.resolve(int64(size))
-		if err != nil {
-			return nil, true, err
-		}
-		buf := make([]byte, end-start)
-		if n, err := s.ra.ReadAt(buf, off+start); n < len(buf) {
-			if err == nil || err == io.EOF {
-				err = io.ErrUnexpectedEOF
-			}
-			return nil, true, err
-		}
-		return buf, true, nil
+		b, err := readRange(s.ra, off, int64(size), r)
+		return b, true, err
 	}
 	rc, err := f.Open()
 	if err != nil {
@@ -158,27 +148,32 @@ func (s *ZipStore) ListDir(ctx context.Context, prefix string) ([]string, error)
 // the file.
 func (s *ZipStore) Close() error {
 	if s.mem != nil && s.out != nil {
-		zw := zip.NewWriter(s.out)
-		keys, _ := s.mem.List(context.Background(), "")
-		for _, k := range keys {
-			v, _, _ := s.mem.Get(context.Background(), k, ByteRange{})
-			w, err := zw.CreateHeader(&zip.FileHeader{Name: k, Method: zip.Store})
-			if err != nil {
-				return err
-			}
-			if _, err := w.Write(v); err != nil {
-				return err
-			}
-		}
-		if err := zw.Close(); err != nil {
-			return err
-		}
-		err := s.out.Close()
+		out := s.out
 		s.out = nil
+		err := s.writeArchive(out)
+		if cerr := out.Close(); err == nil { // closed even if writing failed
+			err = cerr
+		}
 		return err
 	}
 	if s.closer != nil {
 		return s.closer.Close()
 	}
 	return nil
+}
+
+func (s *ZipStore) writeArchive(out io.Writer) error {
+	zw := zip.NewWriter(out)
+	keys, _ := s.mem.List(context.Background(), "")
+	for _, k := range keys {
+		v, _, _ := s.mem.Get(context.Background(), k, ByteRange{})
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: k, Method: zip.Store})
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(v); err != nil {
+			return err
+		}
+	}
+	return zw.Close()
 }

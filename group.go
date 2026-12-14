@@ -1,6 +1,7 @@
 package zarr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -607,12 +608,21 @@ func writeMetadata(ctx context.Context, store WritableStore, p string, m *Metada
 	return setDocs(ctx, store, p, docs)
 }
 
+// setDocs stores a node's documents, the one that makes it a node
+// (zarr.json, .zarray or .zgroup) last: a creation that fails part way
+// leaves no node, and can be retried.
 func setDocs(ctx context.Context, store WritableStore, p string, docs map[string][]byte) error {
 	names := make([]string, 0, len(docs))
 	for n := range docs {
 		names = append(names, n)
 	}
-	slices.Sort(names)
+	rank := func(n string) int {
+		if n == "zarr.json" || n == ".zarray" || n == ".zgroup" {
+			return 1
+		}
+		return 0
+	}
+	slices.SortFunc(names, func(a, b string) int { return cmp.Or(cmp.Compare(rank(a), rank(b)), strings.Compare(a, b)) })
 	for _, n := range names {
 		if err := store.Set(ctx, joinKey(p, n), docs[n]); err != nil {
 			return err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -63,6 +64,24 @@ func (r ByteRange) Slice(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return data[s:e], nil
+}
+
+// readRange reads r of the size bytes at off in ra. Fewer bytes than
+// that (a file truncated since its size was read) is an error, not
+// zero padding.
+func readRange(ra io.ReaderAt, off, size int64, r ByteRange) ([]byte, error) {
+	start, end, err := r.resolve(size)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, end-start)
+	if n, err := ra.ReadAt(buf, off+start); n < len(buf) {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return buf, nil
 }
 
 // Store holds a Zarr hierarchy as keys and values. Keys are "/"-separated

@@ -190,6 +190,13 @@ Icechunk repositories.
 fixtures and runs every fuzz target on its seeds. The live comparison with
 zarr-python is described in [consistency](consistency/README.md).
 
+`TestStoreFaults` runs each array and group operation once for every store
+call it makes, with that call failing or the context canceled there. The
+error must reach the caller, no failure may pass for success, and running
+the operation again must give what it gives without failures. The stores'
+own error paths (file permissions, broken archives, HTTP and S3 failures)
+have tests of their own.
+
 Fuzz targets cover selections, chunk decoding, metadata and fill value
 parsing, Python-compatible JSON, zip archives, chunk key templates and the
 ported compressors. To fuzz one locally (one target per run):
