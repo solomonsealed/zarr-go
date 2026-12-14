@@ -201,14 +201,14 @@ func hmacSHA256(key []byte, data string) []byte {
 	return h.Sum(nil)
 }
 
-func (s *S3) do(ctx context.Context, r *s3Request) (int, []byte, error) {
+func (s *S3) do(ctx context.Context, r *s3Request) (int, http.Header, []byte, error) {
 	var body io.Reader
 	if r.body != nil {
 		body = bytes.NewReader(r.body)
 	}
 	req, err := http.NewRequestWithContext(ctx, r.method, r.url, body)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	for k, v := range r.header {
 		req.Header.Set(k, v)
@@ -218,11 +218,11 @@ func (s *S3) do(ctx context.Context, r *s3Request) (int, []byte, error) {
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, data, err
+	return resp.StatusCode, resp.Header, data, err
 }
 
 func s3Error(op, key string, status int, body []byte) error {
@@ -248,7 +248,7 @@ func (s *S3) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, boo
 	if err != nil {
 		return nil, false, err
 	}
-	status, body, err := s.do(ctx, req)
+	status, header, body, err := s.do(ctx, req)
 	if err != nil {
 		return nil, false, err
 	}
@@ -257,6 +257,9 @@ func (s *S3) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, boo
 		b, err := r.Slice(body) // the server ignored the range
 		return b, true, err
 	case http.StatusPartialContent:
+		if err := checkRange(r, header.Get("Content-Range"), len(body)); err != nil {
+			return nil, true, fmt.Errorf("httpstore: S3 GET %s: %w", key, err)
+		}
 		return body, true, nil
 	case http.StatusNotFound:
 		return nil, false, nil
@@ -272,7 +275,7 @@ func (s *S3) Set(ctx context.Context, key string, value []byte) error {
 	if err != nil {
 		return err
 	}
-	status, body, err := s.do(ctx, req)
+	status, _, body, err := s.do(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -287,7 +290,7 @@ func (s *S3) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	status, body, err := s.do(ctx, req)
+	status, _, body, err := s.do(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -325,7 +328,7 @@ func (s *S3) list(ctx context.Context, prefix, delimiter string) (keys, prefixes
 		if err != nil {
 			return nil, nil, err
 		}
-		status, body, err := s.do(ctx, req)
+		status, _, body, err := s.do(ctx, req)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -358,8 +361,12 @@ func (s *S3) list(ctx context.Context, prefix, delimiter string) (keys, prefixes
 		for _, p := range res.CommonPrefixes {
 			prefixes = append(prefixes, strip(p.Prefix))
 		}
-		if !res.IsTruncated || res.NextContinuationToken == "" {
+		if !res.IsTruncated {
 			break
+		}
+		if res.NextContinuationToken == "" {
+			// Stopping would pass part of the listing for all of it.
+			return nil, nil, fmt.Errorf("httpstore: S3 list of %q truncated without a continuation token", prefix)
 		}
 		token = res.NextContinuationToken
 	}

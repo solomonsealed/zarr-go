@@ -533,6 +533,7 @@ func (a *Array) blockOffset(d int, i, nc, dimLen int64) int64 {
 // pool runs tasks with bounded concurrency and remembers the first error.
 // The first failure cancels the pool's context, stopping pending tasks.
 type pool struct {
+	parent context.Context
 	ctx    context.Context
 	cancel context.CancelFunc
 	sem    chan struct{}
@@ -541,9 +542,9 @@ type pool struct {
 	err    error
 }
 
-func newPool(ctx context.Context, n int) *pool {
-	ctx, cancel := context.WithCancel(ctx)
-	return &pool{ctx: ctx, cancel: cancel, sem: make(chan struct{}, max(n, 1))}
+func newPool(parent context.Context, n int) *pool {
+	ctx, cancel := context.WithCancel(parent)
+	return &pool{parent: parent, ctx: ctx, cancel: cancel, sem: make(chan struct{}, max(n, 1))}
 }
 
 func (p *pool) do(task func() error) {
@@ -579,8 +580,13 @@ func (p *pool) fail(err error) {
 	})
 }
 
+// wait returns the first error, or the caller's context's: once that is
+// done, tasks are skipped, and callers stop adding them.
 func (p *pool) wait() error {
 	p.wg.Wait()
 	p.cancel()
+	if p.err == nil {
+		return p.parent.Err()
+	}
 	return p.err
 }

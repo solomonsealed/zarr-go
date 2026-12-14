@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -94,10 +95,68 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		return b, true, err
 	case http.StatusPartialContent:
 		data, err := io.ReadAll(resp.Body)
-		return data, true, err
+		if err != nil {
+			return nil, true, err
+		}
+		if err := checkRange(r, resp.Header.Get("Content-Range"), len(data)); err != nil {
+			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
+		}
+		return data, true, nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	return nil, false, &HTTPError{URL: req.URL.String(), Status: resp.StatusCode, Body: string(bytes.TrimSpace(body))}
+}
+
+// checkRange checks that a 206 response of n bytes with the given
+// Content-Range holds exactly r. Servers shorten ranges that run past the
+// end of a value, where other stores fail.
+func checkRange(r zarr.ByteRange, contentRange string, n int) error {
+	want := int64(-1) // the length, if r says
+	switch {
+	case r.Offset < 0:
+		want = -r.Offset
+	case r.Length > 0:
+		want = r.Length
+	}
+	if contentRange == "" {
+		if want >= 0 && int64(n) != want {
+			return fmt.Errorf("%d bytes for %v", n, r)
+		}
+		return nil
+	}
+	first, last, size, ok := parseContentRange(contentRange)
+	ok = ok && last-first+1 == int64(n) && (want < 0 || int64(n) == want)
+	switch {
+	case r.Offset < 0:
+		ok = ok && (size < 0 || last == size-1)
+	case r.Length > 0:
+		ok = ok && first == r.Offset
+	default:
+		ok = ok && first == r.Offset && (size < 0 || last == size-1)
+	}
+	if !ok {
+		return fmt.Errorf("Content-Range %q with %d bytes for %v", contentRange, n, r)
+	}
+	return nil
+}
+
+// parseContentRange parses "bytes first-last/size", where size may be
+// "*" (returned as -1).
+func parseContentRange(s string) (first, last, size int64, ok bool) {
+	spec, ok := strings.CutPrefix(s, "bytes ")
+	rng, total, ok2 := strings.Cut(spec, "/")
+	a, b, ok3 := strings.Cut(rng, "-")
+	if !ok || !ok2 || !ok3 {
+		return 0, 0, 0, false
+	}
+	var err1, err2, err3 error
+	first, err1 = strconv.ParseInt(a, 10, 64)
+	last, err2 = strconv.ParseInt(b, 10, 64)
+	size = -1
+	if total != "*" {
+		size, err3 = strconv.ParseInt(total, 10, 64)
+	}
+	return first, last, size, err1 == nil && err2 == nil && err3 == nil && first >= 0 && first <= last
 }
 
 // HTTPError is an unexpected HTTP response.
