@@ -666,6 +666,12 @@ func (m *Metadata) ChunkBounds(coords []uint64) (start, shape []uint64) {
 	return start, shape
 }
 
+// chunkSpec describes a chunk of the nominal chunk shape as it enters the
+// codecs.
+func (m *Metadata) chunkSpec() ChunkSpec {
+	return ChunkSpec{Shape: m.nominalChunkShape(), DataType: m.DataType, FillValue: m.fill.ndarray(m.DataType), bigEndian: m.BigEndian}
+}
+
 // nominalChunkShape is the shape of chunk 0, standing in for the chunk
 // shape of rectilinear grids when codecs are set up.
 func (m *Metadata) nominalChunkShape() []uint64 {

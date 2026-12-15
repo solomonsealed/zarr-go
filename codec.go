@@ -395,6 +395,27 @@ func (p *pipeline) encodedSize(in ChunkSpec) (int, bool) {
 	return n, true
 }
 
+// checkEncoders encodes an empty input with each bytes-to-bytes codec that
+// can encode, here and in the pipelines of sharding codecs, to surface
+// options checked only when encoding. Codecs that only decode are left
+// for writes to refuse.
+func (p *pipeline) checkEncoders() error {
+	for _, c := range p.bb {
+		if e, ok := c.(BytesEncoder); ok {
+			if _, err := e.Encode(nil); err != nil {
+				return fmt.Errorf("codecs %s: %w", p, err)
+			}
+		}
+	}
+	if sc, ok := p.ab.(*shardingCodec); ok {
+		if err := sc.innerPipe.checkEncoders(); err != nil {
+			return err
+		}
+		return sc.indexPipe.checkEncoders()
+	}
+	return nil
+}
+
 // sharding returns the sharding codec if it is the pipeline's only codec,
 // in which case shards can be read and written partially.
 func (p *pipeline) sharding() *shardingCodec {

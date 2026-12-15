@@ -57,7 +57,7 @@ func NewArrayFromMetadata(meta *Metadata, src ChunkSource, opts *Options) (*Arra
 		}
 		a.writeEmpty = opts.WriteEmptyChunks
 	}
-	a.elem = ChunkSpec{Shape: meta.nominalChunkShape(), DataType: meta.DataType, FillValue: meta.fill.ndarray(meta.DataType), bigEndian: meta.BigEndian}
+	a.elem = meta.chunkSpec()
 	var err error
 	if a.pipe, err = chunkPipeline(meta, a.elem); err != nil {
 		return nil, err
