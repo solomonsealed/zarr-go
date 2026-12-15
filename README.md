@@ -99,7 +99,8 @@ NumPy broadcasting of written values work as in zarr-python.
 **Writes** follow zarr-python: partly covered chunks are read, merged and
 rewritten; chunks that end up holding only the fill value are deleted (or
 kept, with `Options.WriteEmptyChunks`); `Resize` and `Append` delete chunks
-outside the new shape.
+outside the new shape. `Append` checks its data before the array grows; if
+writing fails after that, the array keeps its new length.
 
 **Chunk grids and keys.** Regular and rectilinear (variable chunk sizes)
 grids. The `default` and `v2` chunk key encodings, and the zarr-extensions
@@ -126,7 +127,7 @@ metadata in both zarr-python formats (`ConsolidateMetadata`; opening a group
 uses it automatically). As in zarr-python, a group's members are the nodes
 of its Zarr format; `Open` finds either. Creating a node with `Overwrite` deletes everything
 under its path first, as zarr-python does, but only after validating the new
-node and checking that the path is not inside an array.
+node and checking that the path is not inside an array of either Zarr format.
 
 **Stores.** `MemoryStore`, `LocalStore` (zarr-python's directory layout,
 atomic writes), `ZipStore`, and `FSStore` for any `io/fs.FS` such as
@@ -194,7 +195,11 @@ zarr-python is described in [consistency](consistency/README.md).
 `TestStoreFaults` runs each array and group operation once for every store
 call it makes, with that call failing or the context canceled there. The
 error must reach the caller, no failure may pass for success, and running
-the operation again must give what it gives without failures. The stores'
+the operation again must give what it gives without failures (except for
+`Append`, which keeps its new length when writing fails after it has grown
+the array). `TestRejectedOperations` checks that operations refused by
+validation, or started with a canceled context, leave every key and value
+as it was. The stores'
 own error paths (file permissions, broken archives, HTTP and S3 failures)
 have tests of their own.
 

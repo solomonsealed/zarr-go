@@ -61,6 +61,8 @@ func TestPartialShardIO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	encodes.Store(0) // creating the array checks the codec with an empty encode
+	decodes.Store(0)
 	vals := make([]float32, 64*64)
 	for i := range vals {
 		vals[i] = float32(i)

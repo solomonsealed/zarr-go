@@ -442,6 +442,9 @@ func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 	if len(shape) != a.NDim() {
 		return fmt.Errorf("zarr: cannot resize %d dimensions to %v", a.NDim(), shape)
 	}
+	if err := checkShape(shape); err != nil {
+		return err
+	}
 	ws, ok := a.store.(WritableStore)
 	if !ok {
 		return fmt.Errorf("%w: resizing needs a writable store", ErrReadOnly)
@@ -477,8 +480,15 @@ func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 }
 
 // Append grows the array along axis and writes data at the end, as
-// zarr-python's Array.append does.
+// zarr-python's Array.append does. Data that cannot be written (another
+// data type, an incompatible shape, a length past the largest shape) is
+// refused before the array grows. If writing fails once it has grown, the
+// array keeps its new length, with fill values where data was not
+// written: reopen it and check its shape before appending again.
 func (a *Array) Append(ctx context.Context, data *NDArray, axis int) error {
+	if data == nil {
+		return fmt.Errorf("zarr: no data to write")
+	}
 	shape := a.Shape()
 	if axis < 0 {
 		axis += len(shape)
@@ -491,9 +501,15 @@ func (a *Array) Append(ctx context.Context, data *NDArray, axis int) error {
 			return fmt.Errorf("zarr: shape of data to append %v is not compatible with the array's %v", data.Shape, shape)
 		}
 	}
+	if _, err := a.prepareData(data, data.Shape, data.Shape); err != nil {
+		return err
+	}
 	start := make([]uint64, len(shape))
 	start[axis] = shape[axis]
 	shape[axis] += data.Shape[axis]
+	if shape[axis] < start[axis] {
+		return fmt.Errorf("zarr: appending %d elements to length %d overflows", data.Shape[axis], start[axis])
+	}
 	if err := a.Resize(ctx, shape); err != nil {
 		return err
 	}

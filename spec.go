@@ -239,12 +239,9 @@ func (s ArraySpec) Documents() (map[string][]byte, error) {
 
 // build renders the metadata and parses it back.
 func (s ArraySpec) build() (*Metadata, error) {
-	format := s.ZarrFormat
-	if format == 0 {
-		format = 3
-	}
-	if format != 2 && format != 3 {
-		return nil, fmt.Errorf("zarr: invalid zarr format %d", format)
+	format, err := specFormat(s.ZarrFormat)
+	if err != nil {
+		return nil, err
 	}
 	dt, big, err := s.resolveType(format)
 	if err != nil {
@@ -370,10 +367,37 @@ func (s ArraySpec) build() (*Metadata, error) {
 	if err != nil {
 		return nil, fmt.Errorf("zarr: invalid array spec: %w", err)
 	}
-	if _, err := chunkPipeline(m, ChunkSpec{Shape: m.nominalChunkShape(), DataType: m.DataType, FillValue: m.fill.ndarray(m.DataType)}); err != nil {
-		return nil, fmt.Errorf("zarr: invalid array spec: %w", err)
+	if err := checkWritable(m); err != nil {
+		return nil, err
 	}
 	return m, nil
+}
+
+// specFormat is the Zarr format a spec asks for: 3 by default, or 2.
+func specFormat(format int) (int, error) {
+	switch format {
+	case 0:
+		return 3, nil
+	case 2, 3:
+		return format, nil
+	}
+	return 0, fmt.Errorf("zarr: invalid zarr format %d", format)
+}
+
+// checkWritable builds the chunk pipeline of new metadata and checks the
+// options its codecs check only when encoding (numcodecs.lzma's format,
+// for one), so that a spec whose chunks could never be written is refused
+// before anything is stored. Stored metadata is not checked this way:
+// arrays that cannot be written can still be read.
+func checkWritable(m *Metadata) error {
+	p, err := chunkPipeline(m, m.chunkSpec())
+	if err == nil {
+		err = p.checkEncoders()
+	}
+	if err != nil {
+		return fmt.Errorf("zarr: invalid array spec: %w", err)
+	}
+	return nil
 }
 
 func (s ArraySpec) buildV2(dt DataType, big bool, shape, chunks []uint64, fill fillValue, attrs any) (*Metadata, error) {
@@ -450,8 +474,8 @@ func (s ArraySpec) buildV2(dt DataType, big bool, shape, chunks []uint64, fill f
 	if err != nil {
 		return nil, fmt.Errorf("zarr: invalid array spec: %w", err)
 	}
-	if _, err := chunkPipeline(m, ChunkSpec{Shape: m.ChunkShape, DataType: m.DataType, FillValue: m.fill.ndarray(m.DataType), bigEndian: m.BigEndian}); err != nil {
-		return nil, fmt.Errorf("zarr: invalid array spec: %w", err)
+	if err := checkWritable(m); err != nil {
+		return nil, err
 	}
 	return m, nil
 }

@@ -208,6 +208,7 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 			return nil, fmt.Errorf("zarr: group %q: %w", p, err)
 		}
 		var raw struct {
+			ZarrFormat   int             `json:"zarr_format"`
 			Attributes   json.RawMessage `json:"attributes"`
 			Consolidated *struct {
 				Kind     string                     `json:"kind"`
@@ -216,6 +217,9 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 		}
 		if err := json.Unmarshal(pyCompat(n.doc), &raw); err != nil {
 			return nil, fmt.Errorf("zarr: group %q: %w", p, err)
+		}
+		if raw.ZarrFormat != 3 {
+			return nil, fmt.Errorf("zarr: group %q: %w: zarr_format %d", p, ErrUnsupported, raw.ZarrFormat)
 		}
 		if g.attrs, err = decodeAttributes(raw.Attributes); err != nil {
 			return nil, err
@@ -232,6 +236,15 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 			}
 		}
 		return g, nil
+	}
+	var zg struct {
+		ZarrFormat int `json:"zarr_format"`
+	}
+	if err := json.Unmarshal(pyCompat(n.doc), &zg); err != nil {
+		return nil, fmt.Errorf("zarr: group %q: invalid .zgroup: %w", p, err)
+	}
+	if zg.ZarrFormat != 2 {
+		return nil, fmt.Errorf("zarr: group %q: .zgroup has zarr_format %d", p, zg.ZarrFormat)
 	}
 	if n.attrs != nil {
 		if g.attrs, err = decodeAttributes(pyCompat(n.attrs)); err != nil {
@@ -284,11 +297,10 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 // Zarr format (Open finds either), and with consolidated metadata, only
 // nodes it lists are found.
 func (g *Group) Member(ctx context.Context, name string) (Node, error) {
-	name, err := normalizePath(name)
-	if err != nil || name == "" {
-		return nil, fmt.Errorf("zarr: invalid member name %q", name)
+	name, full, err := g.memberPath(name)
+	if err != nil {
+		return nil, err
 	}
-	full := joinKey(g.path, name)
 	if g.consolidated != nil {
 		e, ok := g.consolidated[name]
 		if !ok || e.doc == nil {
@@ -315,6 +327,17 @@ func (g *Group) Member(ctx context.Context, name string) (Node, error) {
 		return nil, err
 	}
 	return openNode(ctx, g.store, full, n, g.opts)
+}
+
+// memberPath checks a member's relative path, which must name a node
+// below the group (not "", "/" or one with empty, "." or ".." parts), and
+// returns it cleaned and joined to the group's path.
+func (g *Group) memberPath(name string) (rel, full string, err error) {
+	rel, err = normalizePath(name)
+	if err != nil || rel == "" {
+		return "", "", fmt.Errorf("zarr: invalid member name %q", name)
+	}
+	return rel, joinKey(g.path, rel), nil
 }
 
 // OpenArray opens a member array.
@@ -492,9 +515,9 @@ func CreateGroup(ctx context.Context, store WritableStore, p string, spec GroupS
 	if err != nil {
 		return nil, err
 	}
-	format := spec.ZarrFormat
-	if format == 0 {
-		format = 3
+	format, err := specFormat(spec.ZarrFormat)
+	if err != nil {
+		return nil, err
 	}
 	// Rendered before anything is deleted, so a group that cannot be
 	// stored leaves an existing node intact (as zarr-python 3.4.1 does).
@@ -544,10 +567,14 @@ func (g *Group) CreateGroup(ctx context.Context, name string, spec GroupSpec, op
 	if !ok {
 		return nil, ErrReadOnly
 	}
+	_, full, err := g.memberPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if spec.ZarrFormat == 0 {
 		spec.ZarrFormat = g.format
 	}
-	return CreateGroup(ctx, ws, joinKey(g.path, name), spec, opts)
+	return CreateGroup(ctx, ws, full, spec, opts)
 }
 
 // CreateArray creates a member array.
@@ -556,10 +583,14 @@ func (g *Group) CreateArray(ctx context.Context, name string, spec ArraySpec, op
 	if !ok {
 		return nil, ErrReadOnly
 	}
+	_, full, err := g.memberPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if spec.ZarrFormat == 0 {
 		spec.ZarrFormat = g.format
 	}
-	return CreateArray(ctx, ws, joinKey(g.path, name), spec, opts)
+	return CreateArray(ctx, ws, full, spec, opts)
 }
 
 // SetAttributes replaces the group's attributes.
@@ -624,7 +655,8 @@ func writeMetadata(ctx context.Context, store WritableStore, p string, m *Metada
 
 // setDocs stores a node's documents, the one that makes it a node
 // (zarr.json, .zarray or .zgroup) last: a creation that fails part way
-// leaves no node, and can be retried.
+// leaves no node, and can be retried. It stops at the first document once
+// ctx is done, whether or not the store looks at ctx.
 func setDocs(ctx context.Context, store WritableStore, p string, docs map[string][]byte) error {
 	names := make([]string, 0, len(docs))
 	for n := range docs {
@@ -638,6 +670,9 @@ func setDocs(ctx context.Context, store WritableStore, p string, docs map[string
 	}
 	slices.SortFunc(names, func(a, b string) int { return cmp.Or(cmp.Compare(rank(a), rank(b)), strings.Compare(a, b)) })
 	for _, n := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := store.Set(ctx, joinKey(p, n), docs[n]); err != nil {
 			return err
 		}
@@ -649,8 +684,13 @@ func setDocs(ctx context.Context, store WritableStore, p string, docs map[string
 // creates missing parent groups, as zarr-python does. Overwriting deletes
 // everything under p, whether or not a node is there, as zarr-python
 // does. Unlike zarr-python (3.4.2), it refuses a p inside an array before
-// deleting anything, so the array's chunks survive.
+// deleting anything, so the array's chunks survive: a parent is an array
+// if either format's documents say so, even where a document of the other
+// format would win when opening it.
 func prepareNode(ctx context.Context, store WritableStore, p string, format int, opts *CreateOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var parts []string
 	if p != "" {
 		parts = strings.Split(p, "/")
@@ -658,17 +698,20 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 	missing := make([]bool, len(parts))
 	for i := range parts {
 		parent := strings.Join(parts[:i], "/")
-		n, err := readNode(ctx, store, parent, 0)
-		if err == nil {
+		missing[i] = true
+		for _, f := range []int{3, 2} {
+			n, err := readNode(ctx, store, parent, f)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
 			if n.nodeType == "array" {
 				return fmt.Errorf("zarr: cannot create %q inside array %q", p, parent)
 			}
-			continue
+			missing[i] = false
 		}
-		if !errors.Is(err, ErrNotFound) {
-			return err
-		}
-		missing[i] = true
 	}
 	if opts != nil && opts.Overwrite {
 		if err := deleteNode(ctx, store, p); err != nil {
@@ -698,6 +741,9 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 // deleteNode removes a node's metadata and, if the store can list, everything below it.
 func deleteNode(ctx context.Context, store WritableStore, p string) error {
 	for _, k := range []string{"zarr.json", ".zarray", ".zgroup", ".zattrs", ".zmetadata"} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := store.Delete(ctx, joinKey(p, k)); err != nil {
 			return err
 		}
@@ -715,6 +761,9 @@ func deleteNode(ctx context.Context, store WritableStore, p string) error {
 		return err
 	}
 	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := store.Delete(ctx, k); err != nil {
 			return err
 		}
@@ -791,7 +840,7 @@ func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*G
 		if err != nil {
 			return nil, err
 		}
-		if err := store.Set(ctx, joinKey(p, "zarr.json"), b); err != nil {
+		if err := setDocs(ctx, store, p, map[string][]byte{"zarr.json": b}); err != nil {
 			return nil, err
 		}
 	} else {
