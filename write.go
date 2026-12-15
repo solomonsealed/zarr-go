@@ -308,6 +308,11 @@ func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data
 	if err != nil {
 		return fmt.Errorf("zarr: encoding chunk %v: %w", t.coords, err)
 	}
+	if enc == nil {
+		// A shard whose inner chunks all hold the fill value once encoded
+		// (codecs before sharding can make them so).
+		return w.DeleteChunk(ctx, t.coords)
+	}
 	return w.SetChunk(ctx, t.coords, enc)
 }
 
