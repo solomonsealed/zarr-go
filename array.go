@@ -62,7 +62,7 @@ func NewArrayFromMetadata(meta *Metadata, src ChunkSource, opts *Options) (*Arra
 	if a.pipe, err = chunkPipeline(meta, a.elem); err != nil {
 		return nil, err
 	}
-	if sc := a.pipe.sharding(); sc != nil {
+	if sc := a.pipe.shard(); sc != nil {
 		sc.setWriteEmpty(a.writeEmpty)
 	}
 	return a, nil
@@ -91,9 +91,12 @@ func chunkPipeline(meta *Metadata, elem ChunkSpec) (*pipeline, error) {
 	return buildPipeline(specs, elem, true)
 }
 
+// setWriteEmpty passes Options.WriteEmptyChunks to the sharding codec and
+// to those nested in it, wherever other codecs stand around them, so that
+// with the option inner chunks holding only the fill value are kept.
 func (s *shardingCodec) setWriteEmpty(v bool) {
 	s.writeEmpty = v
-	if n := s.innerPipe.sharding(); n != nil {
+	if n := s.innerPipe.shard(); n != nil {
 		n.setWriteEmpty(v)
 	}
 }

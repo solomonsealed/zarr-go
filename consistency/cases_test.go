@@ -331,6 +331,14 @@ func shardingCases() []Case {
 		{Name: "inner-compressors", Shape: []uint64{10, 10}, Chunks: []uint64{5, 2}, Shards: []uint64{10, 4}, DataType: raw(`"float64"`), Compressors: compressors(`{"name": "numcodecs.bz2", "configuration": {"level": 1}}`, `{"name": "crc32c"}`)},
 		{Name: "outer-compressor", Shape: []uint64{8, 8}, Chunks: []uint64{4, 4}, DataType: raw(`"int16"`), Compressors: compressors(`{"name": "crc32c"}`),
 			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
+		// write_empty_chunks reaches sharding codecs that other codecs surround.
+		{Name: "outer-compressor-write-empty", Shape: []uint64{8, 8}, Chunks: []uint64{4, 4}, DataType: raw(`"int16"`), Compressors: compressors(`{"name": "crc32c"}`), WriteEmptyChunks: true,
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
+		{Name: "transpose-outside-write-empty", Shape: []uint64{8, 6}, Chunks: []uint64{4, 6}, DataType: raw(`"int16"`), Compressors: none, WriteEmptyChunks: true,
+			Filters:    rawList(`{"name": "transpose", "configuration": {"order": [1, 0]}}`),
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
+		{Name: "nested-checksum-write-empty", Shape: []uint64{8, 8}, Chunks: []uint64{4, 4}, DataType: raw(`"uint16"`), Compressors: none, WriteEmptyChunks: true,
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 4], "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}, {"name": "crc32c"}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "start"}}`)},
 	}
 	for i := range cases {
 		cases[i].ZarrFormat = 3

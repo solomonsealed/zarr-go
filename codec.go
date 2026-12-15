@@ -355,6 +355,11 @@ func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte
 	if err != nil {
 		return nil, err
 	}
+	if out == nil && p.shard() != nil {
+		// A shard without inner chunks is no chunk at all (zarr-python's
+		// None), not one for the codecs after it to encode.
+		return nil, nil
+	}
 	for i, c := range p.bb {
 		enc, ok := c.(BytesEncoder)
 		if !ok {
@@ -416,11 +421,19 @@ func (p *pipeline) checkEncoders() error {
 	return nil
 }
 
+// shard returns the pipeline's sharding codec, if it has one, whatever
+// codecs come before or after it.
+func (p *pipeline) shard() *shardingCodec {
+	sc, _ := p.ab.(*shardingCodec)
+	return sc
+}
+
 // sharding returns the sharding codec if it is the pipeline's only codec,
-// in which case shards can be read and written partially.
+// in which case shards can be read and written partially, and the array's
+// chunks are the inner chunks (as zarr-python reports them).
 func (p *pipeline) sharding() *shardingCodec {
-	if sc, ok := p.ab.(*shardingCodec); ok && len(p.aa) == 0 && len(p.bb) == 0 {
-		return sc
+	if len(p.aa) == 0 && len(p.bb) == 0 {
+		return p.shard()
 	}
 	return nil
 }
