@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // LocalStore stores keys as files below a directory, the layout
@@ -17,7 +18,8 @@ import (
 // then renamed, so readers never see partial values. Temporary files are
 // named ".zarr-go-tmp-" and a random suffix, so no part of a key may start
 // with ".zarr-go-tmp-"; List and ListDir leave out the files an
-// interrupted write leaves behind, and nothing else.
+// interrupted write leaves behind, and nothing else. A key below a file
+// (such as "README.txt/zarr.json") is missing, as in zarr-python.
 type LocalStore struct {
 	root     string
 	readOnly bool
@@ -57,7 +59,7 @@ func (s *LocalStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bo
 	}
 	f, err := os.Open(name)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) {
+		if missingPath(err) || errors.Is(err, fs.ErrInvalid) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -171,13 +173,21 @@ const tempPrefix = ".zarr-go-tmp-"
 
 func isTempName(name string) bool { return strings.HasPrefix(name, tempPrefix) }
 
+// missingPath reports whether err says nothing is at a path: it does not
+// exist, or it runs through a file (ENOTDIR), which has nothing below it.
+// zarr-python's LocalStore reads both as missing. Other errors, such as a
+// permission denied, are not.
+func missingPath(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
 func (s *LocalStore) ListDir(_ context.Context, prefix string) ([]string, error) {
 	dir, err := s.file(strings.TrimSuffix(prefix, "/"))
 	if err != nil {
 		return nil, err
 	}
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
+	if missingPath(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -197,7 +207,8 @@ func (s *LocalStore) ListDir(_ context.Context, prefix string) ([]string, error)
 // FSStore
 
 // FSStore is a read-only store over an io/fs.FS, such as os.DirFS or an
-// embed.FS holding a Zarr hierarchy.
+// embed.FS holding a Zarr hierarchy. As in LocalStore, a key below a file
+// is missing.
 type FSStore struct{ fsys fs.FS }
 
 // NewFSStore returns a store reading from fsys.
@@ -209,7 +220,7 @@ func (s *FSStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bool,
 	}
 	f, err := s.fsys.Open(key)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if missingPath(err) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -255,7 +266,7 @@ func (s *FSStore) ListDir(_ context.Context, prefix string) ([]string, error) {
 		dir = "."
 	}
 	entries, err := fs.ReadDir(s.fsys, dir)
-	if errors.Is(err, fs.ErrNotExist) {
+	if missingPath(err) {
 		return nil, nil
 	}
 	if err != nil {

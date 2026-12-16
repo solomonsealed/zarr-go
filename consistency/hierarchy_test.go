@@ -84,8 +84,9 @@ func buildHierarchyIn(t *testing.T, gs zarr.WritableStore, format int) {
 }
 
 // TestHierarchy builds the same hierarchy with both implementations
-// (groups, nested arrays, implicit parents, attributes), consolidates its
-// metadata, and compares every file and both views of its members.
+// (groups, nested arrays, implicit parents, attributes), adds text files
+// beside its nodes, consolidates its metadata, and compares every file and
+// both views of its members.
 func TestHierarchy(t *testing.T) {
 	for _, format := range []int{3, 2} {
 		t.Run(fmt.Sprintf("v%d", format), func(t *testing.T) {
@@ -94,6 +95,14 @@ func TestHierarchy(t *testing.T) {
 			py, gd := t.TempDir(), t.TempDir()
 			buildHierarchy(t, o, py, format)
 			buildHierarchy(t, nil, gd, format)
+			// Files without Zarr metadata are not members.
+			for _, dir := range []string{py, gd} {
+				for _, f := range []string{"README.txt", "A/notes.txt"} {
+					if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(f)), []byte("text"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			compareDirs(t, py, gd, "hierarchy")
 			compareMembers(t, o, py, gd, false)
 

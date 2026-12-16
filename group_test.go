@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -545,3 +547,109 @@ type unlistableDirStore struct{ *dirStore }
 
 func (unlistableDirStore) List()    {}
 func (unlistableDirStore) ListDir() {}
+
+// A file beside a group's nodes, such as a README.txt, has no Zarr
+// metadata: listing members skips it, opening it finds no node, and
+// consolidating leaves it out, in every store and both formats. In a
+// directory, looking for documents below the file fails with "not a
+// directory", which means no node is there.
+func TestSiblingFiles(t *testing.T) {
+	ctx := context.Background()
+	files := []string{"README.txt", "g/notes.txt"}
+	check := func(t *testing.T, name string, s Store, consolidated bool) {
+		t.Helper()
+		root, err := OpenGroup(ctx, s, "", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var keys []string
+		for k, e := range root.consolidated {
+			if e.doc != nil {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		var want []string
+		if consolidated {
+			want = []string{"g", "g/a"}
+		}
+		if (root.consolidated != nil) != consolidated || !slices.Equal(keys, want) {
+			t.Errorf("%s: consolidated metadata %v listing %v, want %v", name, root.consolidated != nil, keys, want)
+		}
+		if names, err := root.MemberNames(ctx); err != nil || !slices.Equal(names, []string{"g"}) {
+			t.Errorf("%s: members %v, %v", name, names, err)
+		}
+		if members, err := root.Members(ctx); err != nil || len(members) != 1 {
+			t.Errorf("%s: opened members %v, %v", name, members, err)
+		}
+		g, err := OpenGroup(ctx, s, "g", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if names, err := g.MemberNames(ctx); err != nil || !slices.Equal(names, []string{"a"}) {
+			t.Errorf("%s: members of g %v, %v", name, names, err)
+		}
+		for _, p := range append(files, "README.txt/x") {
+			if _, err := Open(ctx, s, p, nil); !errors.Is(err, ErrNotFound) {
+				t.Errorf("%s: opening %s: %v", name, p, err)
+			}
+		}
+	}
+	for _, format := range []int{3, 2} {
+		t.Run(fmt.Sprintf("v%d", format), func(t *testing.T) {
+			dir := t.TempDir()
+			local := NewLocalStore(dir)
+			_, err := CreateGroup(ctx, local, "", GroupSpec{ZarrFormat: format}, nil)
+			must(t, err)
+			_, err = CreateArray(ctx, local, "g/a", ArraySpec{ZarrFormat: format, Shape: []uint64{2}, DataType: "int8"}, nil)
+			must(t, err)
+			for _, f := range files {
+				must(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(f)), []byte("text"), 0o644))
+			}
+			// The same keys in a memory store and in zip archives, one to
+			// read and one to consolidate.
+			mem := NewMemoryStore()
+			zpaths := []string{filepath.Join(t.TempDir(), "read.zip"), filepath.Join(t.TempDir(), "consolidated.zip")}
+			var zips []*ZipStore
+			for _, zpath := range zpaths {
+				z, err := CreateZipStore(zpath)
+				must(t, err)
+				zips = append(zips, z)
+			}
+			for _, k := range storeKeys(t, local) {
+				v, _, err := local.Get(ctx, k, ByteRange{})
+				must(t, err)
+				for _, s := range []WritableStore{mem, zips[0], zips[1]} {
+					must(t, s.Set(ctx, k, v))
+				}
+			}
+			must(t, zips[0].Close())
+			openZip := func(zpath string) *ZipStore {
+				z, err := OpenZipStore(zpath)
+				must(t, err)
+				t.Cleanup(func() { z.Close() })
+				return z
+			}
+			check(t, "local", local, false)
+			check(t, "fs", NewFSStore(os.DirFS(dir)), false)
+			check(t, "memory", mem, false)
+			check(t, "zip", openZip(zpaths[0]), false)
+
+			for name, s := range map[string]WritableStore{"local": local, "memory": mem, "zip": zips[1]} {
+				if _, err := ConsolidateMetadata(ctx, s, ""); err != nil {
+					t.Errorf("%s: consolidating: %v", name, err)
+				}
+			}
+			must(t, zips[1].Close())
+			check(t, "local consolidated", local, true)
+			check(t, "fs consolidated", NewFSStore(os.DirFS(dir)), true)
+			check(t, "memory consolidated", mem, true)
+			check(t, "zip consolidated", openZip(zpaths[1]), true)
+			for _, f := range files {
+				if b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(f))); err != nil || string(b) != "text" {
+					t.Errorf("%s after consolidating: %q, %v", f, b, err)
+				}
+			}
+		})
+	}
+}

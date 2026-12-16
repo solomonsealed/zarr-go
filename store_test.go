@@ -45,6 +45,7 @@ func storeContract(t *testing.T, s Store) {
 	if got, ok, err := s.Get(ctx, "b/x", ByteRange{}); !ok || err != nil || len(got) != 0 {
 		t.Errorf("empty value: %q %v %v", got, ok, err)
 	}
+	checkBelowValue(t, s, "a/c/0/1")
 	if ls, ok := s.(ListableStore); ok {
 		keys, err := ls.List(ctx, "a/")
 		if err != nil || !slices.Equal(keys, []string{"a/c/0/1", "a/zarr.json"}) {
@@ -70,11 +71,32 @@ func storeContract(t *testing.T, s Store) {
 	}
 }
 
+// checkBelowValue checks that nothing is below the value at key: keys
+// through it are missing and listing it gives nothing, without errors
+// (a file system reports "not a directory").
+func checkBelowValue(t *testing.T, s Store, key string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, k := range []string{key + "/zarr.json", key + "/c/0"} {
+		if _, ok, err := s.Get(ctx, k, ByteRange{}); ok || err != nil {
+			t.Errorf("Get(%q) below a value: ok=%v err=%v", k, ok, err)
+		}
+	}
+	if ls, ok := s.(ListableStore); ok {
+		for _, p := range []string{key + "/", key + "/c/"} {
+			if names, err := ls.ListDir(ctx, p); err != nil || len(names) != 0 {
+				t.Errorf("ListDir(%q) below a value = %v, %v", p, names, err)
+			}
+		}
+	}
+}
+
 func TestMemoryStore(t *testing.T) { storeContract(t, NewMemoryStore()) }
 
 func TestLocalStore(t *testing.T) {
 	dir := t.TempDir()
 	storeContract(t, NewLocalStore(dir))
+	checkBelowValue(t, NewFSStore(os.DirFS(dir)), "b/x")
 	s := NewLocalStore(dir)
 	if _, _, err := s.Get(context.Background(), "../x", ByteRange{}); err == nil {
 		t.Error("escaping key accepted")
@@ -168,6 +190,7 @@ func TestZipStoreWriteAndReopen(t *testing.T) {
 	if keys, err := zr.List(ctx, ""); err != nil || !slices.Equal(keys, []string{"a/zarr.json", "b/x", "zarr.json"}) {
 		t.Errorf("reopened keys = %v, %v", keys, err)
 	}
+	checkBelowValue(t, zr, "b/x")
 	if err := zr.Set(ctx, "k", nil); !errors.Is(err, ErrReadOnly) {
 		t.Errorf("Set on a read archive: %v", err)
 	}
