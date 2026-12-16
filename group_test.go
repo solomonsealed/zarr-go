@@ -146,6 +146,10 @@ func TestReadOnlyGroup(t *testing.T) {
 	if err := x.SetAttributes(ctx, map[string]any{"a": 1}); !errors.Is(err, ErrReadOnly) {
 		t.Errorf("array SetAttributes: %v", err)
 	}
+	v, _ := FromSlice([]uint64{2}, []int16{1, 2})
+	if err := x.Set(ctx, v); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("array Set: %v", err)
+	}
 	if _, err := g.MemberNames(ctx); err == nil || !strings.Contains(err.Error(), "listable") {
 		t.Errorf("MemberNames without listing: %v", err)
 	}

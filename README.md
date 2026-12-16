@@ -109,6 +109,12 @@ encoding, which builds keys from a template such as `"{-1}/{*:03}.tif"`
 (`ChunkKeyEncoding{Name: "template", Template: ..., Separator: "_"}`). Its
 configuration is stored as `"template"`, as zarr-template 0.2 writes it;
 the `"format"` that 0.1 wrote is read and written back as `"template"`.
+Every chunk needs its own key, so new arrays need a non-digit between each
+coordinate and the next, including in the separator when `{*}` takes more
+than one: `"{0}{1}"` gives chunks (1, 11) and (11, 1) the key `111`, and
+padding (`"{0:02}{1:02}"`) is only a minimum width. zarr-python creates
+such arrays; Go opens them read-only, with writes, appends and resizes
+failing with `ErrReadOnly`.
 
 **Metadata other programs wrote.** Invalid metadata that zarr-python 3.4.1
 reads leniently is read the same way: chunk sizes stored as 0 or `false` (by
@@ -179,6 +185,9 @@ Icechunk repositories.
   `"NaN"`. Hex fill values need two digits per byte (`"0x7fc00001"`) and
   are refused for integers and in Zarr v2, and `rN` fill values must have
   exactly N/8 bytes.
+- Arrays whose chunk key template gives several chunks the same key
+  (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
+  refuses to create them.
 - Concurrent writes to the same chunk are not coordinated, as in zarr-python.
 - Attributes written from Go maps have sorted keys.
 - A JSON string escape of a lone surrogate (`"\ud800"`, which Python

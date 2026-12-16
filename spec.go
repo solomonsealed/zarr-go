@@ -337,6 +337,9 @@ func (s ArraySpec) build() (*Metadata, error) {
 	if err := kenc.check(len(shape)); err != nil {
 		return nil, err
 	}
+	if err := kenc.uniqueKeys(len(shape)); err != nil {
+		return nil, err
+	}
 	doc := jsonObject{
 		{"shape", shape},
 		{"data_type", dt.v3JSON()},

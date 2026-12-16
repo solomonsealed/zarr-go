@@ -272,7 +272,9 @@ type ChunkKeyEncoding struct {
 	// wrote, is read too and written back as "template"). {0} is the first
 	// chunk coordinate, {-1} the last, {*} every one not named elsewhere,
 	// ":0N" zero-pads to N digits ("{0:04}") and "{{" and "}}" are literal
-	// braces.
+	// braces. New arrays need a non-digit between each coordinate and the
+	// next ("{0}_{1}", not "{0}{1}"), so that every chunk has its own key;
+	// arrays stored without one can be read but not written.
 	Template string
 }
 
@@ -304,6 +306,28 @@ func (e ChunkKeyEncoding) check(ndim int) error {
 		return err
 	}
 	return fmt.Errorf("%w: chunk key encoding %q", ErrUnsupported, e.Name)
+}
+
+// uniqueKeys returns an error if two chunks of an array of ndim
+// dimensions can have the same key, so that writing one would overwrite
+// the other. Only templates allow it; zarr-python creates and writes such
+// arrays.
+func (e ChunkKeyEncoding) uniqueKeys(ndim int) error {
+	if e.Name != "template" {
+		return nil
+	}
+	t, err := parseKeyTemplate(e.Template)
+	if err != nil {
+		return err
+	}
+	_, rest, err := t.layout(ndim, e.Separator)
+	if err != nil {
+		return err
+	}
+	if why := t.clash(len(rest), e.Separator); why != "" {
+		return fmt.Errorf("zarr: chunk key template %q gives some chunks the same key: %s", e.Template, why)
+	}
+	return nil
 }
 
 // Key returns the key of the chunk at coords, relative to the array. For

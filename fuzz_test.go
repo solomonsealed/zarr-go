@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 // fuzzInput turns fuzzer bytes into choices; it returns zeros once the
@@ -853,12 +854,16 @@ func FuzzParseMetadata(f *testing.F) {
 
 // FuzzChunkKeyTemplate checks template chunk key encodings: parsing any
 // template fails cleanly or gives keys for every chunk of the arrays it
-// suits, which parse back to their coordinates.
+// suits. A key parses back to coordinates with that key, and, if the
+// template gives each chunk its own key, to the chunk's.
 func FuzzChunkKeyTemplate(f *testing.F) {
 	for _, ex := range templateExamples {
 		f.Add(ex.template, ex.separator, uint64(11), uint64(22), uint64(33))
 	}
 	f.Add("{1:020}-{0}_{*:05}", "/", uint64(0), uint64(1<<63), uint64(7))
+	f.Add("{0}{1}", "", uint64(1), uint64(11), uint64(0))
+	f.Add("{0}-{*}", "1", uint64(11), uint64(1), uint64(0))
+	f.Add("x{*:03}1", "1", uint64(1001), uint64(0), uint64(0))
 	f.Fuzz(func(t *testing.T, template, sep string, a, b, c uint64) {
 		coords := []uint64{a, b, c}
 		for nd := 0; nd <= len(coords); nd++ {
@@ -870,8 +875,16 @@ func FuzzChunkKeyTemplate(f *testing.F) {
 			if key == "" {
 				t.Fatalf("%q (%q): no key for %v", template, sep, coords[:nd])
 			}
-			if got, ok := e.Parse(key, nd); ok && e.Key(got) != key {
+			got, ok := e.Parse(key, nd)
+			if ok && e.Key(got) != key {
 				t.Fatalf("%q: %q parsed as %v", template, key, got)
+			}
+			// Metadata is JSON, which holds only valid UTF-8 (CreateArray
+			// stores other bytes as U+FFFD), and Parse matches keys with a
+			// regular expression, which needs it.
+			valid := utf8.ValidString(template) && utf8.ValidString(sep)
+			if valid && e.uniqueKeys(nd) == nil && (!ok || !slices.Equal(got, coords[:nd])) {
+				t.Fatalf("%q (%q): key %q of %v parsed as %v %v", template, sep, key, coords[:nd], got, ok)
 			}
 		}
 	})

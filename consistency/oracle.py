@@ -555,6 +555,14 @@ def op_known_issue(req):
             return {"occurs": False}
         got = a[:]
         return {"occurs": True, "detail": str(got.ravel().tolist())}
+    if name == "template_ambiguous":
+        # "{0}{1}" gives chunks (1, 11) and (11, 1) the key "111": writing
+        # one overwrites the other.
+        a = zarr.create_array(store, name="a", shape=(12, 12), chunks=(1, 1), dtype="u1", compressors=None, chunk_key_encoding={"name": "template", "configuration": {"template": "{0}{1}"}})
+        a[1, 11] = 7
+        a[11, 1] = 9
+        got = [int(a[1, 11]), int(a[11, 1])]
+        return {"occurs": got != [7, 9], "detail": f"(1, 11) and (11, 1) read {got}"}
     if name == "quantize_astype":
         from zarr.codecs.numcodecs import Quantize
 

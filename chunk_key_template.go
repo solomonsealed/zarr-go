@@ -19,7 +19,10 @@ import (
 //	{"name": "template", "configuration": {"template": "c/{*}.chunk", "separator": "/"}}
 //
 // The template is checked against the array's dimensionality when its
-// metadata is parsed, so every chunk has a key.
+// metadata is parsed, so every chunk has a key. New arrays also need each
+// chunk to have its own key (see keyTemplate.clash): "{0}{1}" gives chunks
+// (1, 11) and (11, 1) the key "111", so it is refused when creating an
+// array, and arrays stored with such a template are read-only.
 
 // keyTemplate is a parsed template string.
 type keyTemplate struct {
@@ -31,8 +34,9 @@ type keyTemplate struct {
 type templatePart struct {
 	literal string
 	expr    bool
-	all     bool // {*}
-	index   int  // for index expressions
+	text    string // the expression as written, "{1:02}"
+	all     bool   // {*}
+	index   int    // for index expressions
 	pad     int
 }
 
@@ -114,7 +118,7 @@ func parseKeyTemplateUncached(s string) (*keyTemplate, error) {
 			if m == nil || strings.HasPrefix(m[1], "-") && strings.TrimLeft(m[1][1:], "0") == "" {
 				return nil, bad("invalid expression {%s}", s[i+1:i+end])
 			}
-			p := templatePart{expr: true}
+			p := templatePart{expr: true, text: s[i : i+end+1]}
 			if m[2] != "" {
 				pad, err := strconv.Atoi(m[2])
 				if err != nil || pad > maxKeyPad {
@@ -198,6 +202,34 @@ func (t *keyTemplate) layout(ndim int, separator string) (pos, rest []int, err e
 	return pos, rest, nil
 }
 
+// clash describes how two chunks of an array whose {*} takes spread
+// coordinates can get the same key, or returns "" if every chunk has its
+// own key. A key is the template's literals with a decimal number for each
+// coordinate. The numbers can be read back from the key, one way only, if
+// a non-digit stands between each number and the next: every digit before
+// that non-digit, less the literal's own digits, then belongs to the
+// number. Padding does not help, since it is only a minimum width
+// ("{0:02}{1:02}" gives (101, 0) and (10, 100) the key "10100").
+func (t *keyTemplate) clash(spread int, separator string) string {
+	notDigit := func(r rune) bool { return r < '0' || r > '9' }
+	var last string // the expression before, if only digits follow it
+	for _, p := range t.parts {
+		switch {
+		case !p.expr:
+			if strings.ContainsFunc(p.literal, notDigit) {
+				last = ""
+			}
+		case last != "":
+			return "nothing but digits separates " + last + " from " + p.text
+		case p.all && spread > 1 && !strings.ContainsFunc(separator, notDigit):
+			return fmt.Sprintf("its separator %q, between the coordinates of %s, has no non-digit", separator, p.text)
+		default:
+			last = p.text
+		}
+	}
+	return ""
+}
+
 func padded(v uint64, pad int) string {
 	s := strconv.FormatUint(v, 10)
 	if len(s) < pad {
@@ -232,9 +264,8 @@ func (t *keyTemplate) key(coords []uint64, separator string) (string, bool) {
 	return b.String(), true
 }
 
-// parse returns the coordinates whose key is key. For templates whose
-// expressions are not separated by literals, keys can be ambiguous; parse
-// then returns one of the coordinates that have the key.
+// parse returns the coordinates whose key is key. For templates that give
+// several chunks the same key (see clash), it returns one of them or none.
 func (t *keyTemplate) parse(key string, ndim int, separator string) ([]uint64, bool) {
 	pos, rest, err := t.layout(ndim, separator)
 	if err != nil {
@@ -269,7 +300,9 @@ func (t *keyTemplate) parse(key string, ndim int, separator string) ([]uint64, b
 		}
 		vals, dims := []string{m[g]}, []int{pos[i]}
 		if p.all {
-			vals, dims = strings.Split(m[g], separator), rest
+			// At most len(rest) parts: one coordinate is not split, even
+			// if the separator is made of digits.
+			vals, dims = strings.SplitN(m[g], separator, len(rest)), rest
 		}
 		g++
 		if len(vals) != len(dims) {
