@@ -14,7 +14,10 @@ import (
 
 // LocalStore stores keys as files below a directory, the layout
 // zarr-python's LocalStore uses. Writes go to a temporary file that is
-// then renamed, so readers never see partial values.
+// then renamed, so readers never see partial values. Temporary files are
+// named ".zarr-go-tmp-" and a random suffix, so no part of a key may start
+// with ".zarr-go-tmp-"; List and ListDir leave out the files an
+// interrupted write leaves behind, and nothing else.
 type LocalStore struct {
 	root     string
 	readOnly bool
@@ -39,6 +42,9 @@ func (s *LocalStore) file(key string) (string, error) {
 	for _, part := range strings.Split(key, "/") {
 		if part == "" || part == "." || part == ".." {
 			return "", fmt.Errorf("zarr: invalid key %q", key)
+		}
+		if isTempName(part) {
+			return "", fmt.Errorf("zarr: invalid key %q: names starting with %q are LocalStore's temporary files", key, tempPrefix)
 		}
 	}
 	return filepath.Join(s.root, filepath.FromSlash(key)), nil
@@ -79,7 +85,7 @@ func (s *LocalStore) Set(_ context.Context, key string, value []byte) error {
 	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(name), "."+filepath.Base(name)+".tmp*")
+	tmp, err := os.CreateTemp(filepath.Dir(name), tempPrefix+"*")
 	if err != nil {
 		return err
 	}
@@ -158,9 +164,12 @@ func (s *LocalStore) List(_ context.Context, prefix string) ([]string, error) {
 	return out, err
 }
 
-func isTempName(name string) bool {
-	return strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp")
-}
+// tempPrefix starts the names of the files Set writes before renaming
+// them into place. No key may use it, so leaving these names out of
+// listings never hides a key.
+const tempPrefix = ".zarr-go-tmp-"
+
+func isTempName(name string) bool { return strings.HasPrefix(name, tempPrefix) }
 
 func (s *LocalStore) ListDir(_ context.Context, prefix string) ([]string, error) {
 	dir, err := s.file(strings.TrimSuffix(prefix, "/"))

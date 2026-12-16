@@ -131,12 +131,19 @@ attributes, extra fields of Zarr v3 groups (objects with
 `"must_understand": false`, kept and written back), and consolidated
 metadata in both zarr-python formats (`ConsolidateMetadata`; opening a group
 uses it automatically). As in zarr-python, a group's members are the nodes
-of its Zarr format; `Open` finds either. Creating a node with `Overwrite` deletes everything
-under its path first, as zarr-python does, but only after validating the new
-node and checking that the path is not inside an array of either Zarr format.
+of its Zarr format; `Open` finds either. Creating a node with `Overwrite`
+deletes everything under its path first, as zarr-python does, but only after
+validating the new node and checking that the path is not inside an array of
+either Zarr format. A store with neither `List` nor its own `DeleteDir` (see
+Stores) cannot show what is under the path, so creating over a node there
+fails with `ErrExists` even with `Overwrite`, before anything is deleted.
+Wrapping a store in a struct that embeds `WritableStore` hides its `List`;
+forward `List` and `ListDir` to keep `Overwrite` working. (zarr-python
+refuses `overwrite` on such stores even where no node is.)
 
 **Stores.** `MemoryStore`, `LocalStore` (zarr-python's directory layout,
-atomic writes), `ZipStore`, and `FSStore` for any `io/fs.FS` such as
+atomic writes through temporary files named `.zarr-go-tmp-…`, a prefix no
+key may use), `ZipStore`, and `FSStore` for any `io/fs.FS` such as
 `embed.FS`; in the `httpstore` package, `httpstore.NewS3` (AWS, R2, MinIO,
 GCS interoperability; SigV4; read, write and list) and `httpstore.New`
 (plain HTTP, read-only, with Range requests). They are separate so that

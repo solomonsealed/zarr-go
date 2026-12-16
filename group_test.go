@@ -325,14 +325,32 @@ func TestOverwrite(t *testing.T) {
 					t.Errorf("store holds %v", got)
 				}
 			})
-			// Without listing, only the node's metadata can be deleted.
+			// A store that cannot list shows only a node's metadata, so
+			// creating over a node fails before anything is deleted; deleting
+			// the metadata alone would leave the chunks to the new node.
+			// Where no node is, Overwrite creates as without it.
 			t.Run("unlistable", func(t *testing.T) {
 				st := setup()
-				if _, err := CreateGroup(ctx, unlistableStore{st}, "g", GroupSpec{ZarrFormat: format}, ow); err != nil {
+				st.Set(ctx, "bad/zarr.json", []byte("{not json"))
+				before := storeKeys(t, st)
+				u := unlistableStore{st}
+				if _, err := CreateGroup(ctx, u, "g", GroupSpec{ZarrFormat: format}, ow); !errors.Is(err, ErrExists) {
+					t.Errorf("group over group: %v", err)
+				}
+				if _, err := CreateArray(ctx, u, "g/x", ArraySpec{ZarrFormat: format, Shape: []uint64{4}, ChunkShape: []uint64{2}, DataType: dt}, ow); !errors.Is(err, ErrExists) {
+					t.Errorf("array over array: %v", err)
+				}
+				if _, err := CreateGroup(ctx, u, "bad", GroupSpec{ZarrFormat: format}, ow); err == nil || errors.Is(err, ErrExists) {
+					t.Errorf("group over unreadable metadata: %v", err)
+				}
+				if !slices.Equal(storeKeys(t, st), before) || !slices.Equal(readAll(st, "g/x"), []int16{1, 2, 3, 4}) {
+					t.Errorf("store changed: %v", storeKeys(t, st))
+				}
+				if _, err := CreateArray(ctx, u, "g/y", ArraySpec{ZarrFormat: format, Shape: []uint64{4}, ChunkShape: []uint64{2}, DataType: dt}, ow); err != nil {
 					t.Fatal(err)
 				}
-				if got := under(st, "g/x/"); !slices.Contains(got, "g/x/"+chunk) {
-					t.Errorf("g/x/ holds %v", got)
+				if got := under(st, "g/y/"); !slices.Equal(got, prefixed("g/y", arrayDocs)) {
+					t.Errorf("g/y/ holds %v", got)
 				}
 			})
 		})
@@ -503,6 +521,16 @@ func TestOverwriteDeleteDir(t *testing.T) {
 		t.Errorf("refused creations called DeleteDir(%q)", st.dirs)
 	}
 
+	// A store with DeleteDir need not list: DeleteDir clears the path.
+	st.dirs = nil
+	if _, err := CreateArray(ctx, unlistableDirStore{st}, "arr", spec, ow); err != nil {
+		t.Errorf("overwriting arr without listing: %v", err)
+	}
+	if !slices.Equal(st.dirs, []string{"arr"}) {
+		t.Errorf("overwriting arr without listing: DeleteDir(%q)", st.dirs)
+	}
+
+	st.dirs = nil
 	if _, err := CreateArray(ctx, st, "", spec, ow); err != nil {
 		t.Fatal(err)
 	}
@@ -510,3 +538,10 @@ func TestOverwriteDeleteDir(t *testing.T) {
 		t.Errorf("overwriting the root: DeleteDir(%q), want DeleteDir(\"\")", st.dirs)
 	}
 }
+
+// unlistableDirStore hides List and ListDir, whose methods here have
+// other signatures and shadow the dirStore's, but keeps DeleteDir.
+type unlistableDirStore struct{ *dirStore }
+
+func (unlistableDirStore) List()    {}
+func (unlistableDirStore) ListDir() {}
