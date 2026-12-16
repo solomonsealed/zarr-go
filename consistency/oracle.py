@@ -461,6 +461,39 @@ def op_cast_value(req):
     return res
 
 
+def op_datetimes(req):
+    """NumPy's casts of times (seconds and nanoseconds from 1970) to
+    datetime64 counts in each unit ("NaT" where the cast gives NaT, null
+    where NumPy raises OverflowError), and of counts in each unit to
+    nanoseconds, or seconds where nanoseconds overflow (null if both do).
+    Years and months go to seconds only: NumPy converts them to nanoseconds
+    without checking for overflow (677470 years is 1941)."""
+    nat = int(np.iinfo(np.int64).min)
+    counts = []
+    for sec, nsec, unit in req["times"]:
+        ns = sec * 1_000_000_000 + nsec
+        t = np.datetime64(ns, "ns") if nat < ns < -nat else np.datetime64(sec, "s")
+        try:
+            c = int(t.astype(f"M8[{unit}]").astype(np.int64))
+            counts.append("NaT" if c == nat else c)
+        except OverflowError:
+            counts.append(None)
+    times = []
+    for count, unit in req["counts"]:
+        res = None
+        calendar = unit.lstrip("0123456789") in ("Y", "M")
+        for to in ("s",) if calendar else ("ns", "s"):
+            try:
+                v = int(np.datetime64(count, unit).astype(f"M8[{to}]").astype(np.int64))
+            except OverflowError:
+                continue
+            if v != nat:
+                res = [to, v]
+                break
+        times.append(res)
+    return {"counts": counts, "times": times}
+
+
 def op_ml_dtypes(req):
     """Convert float64 values to an ml_dtypes type and back (reference)."""
     import ml_dtypes

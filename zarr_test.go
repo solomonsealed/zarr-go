@@ -3,6 +3,7 @@ package zarr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -326,6 +327,143 @@ func TestAttributesSnapshot(t *testing.T) {
 			must(t, err)
 			check(t, "group reopened", groupAttrs(g), g.Attributes())
 		})
+	}
+}
+
+// Datetimes convert as NumPy 2.5.5 casts them between units: rounded
+// down (before 1970 too, and with scale factors), with counts beyond int64,
+// or equal to NaT's, refused instead of wrapped.
+func TestTimeConversions(t *testing.T) {
+	at := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	ns, ps := Datetime64("ns", 1), Datetime64("ps", 1)
+	// From times to counts.
+	for _, c := range []struct {
+		time   string
+		dt     DataType
+		count  int64
+		refuse string // part of the error, if refused
+	}{
+		{"1969-12-31T23:59:59Z", Datetime64("s", 2), -1, ""},
+		{"1969-12-31T23:59:59.5Z", Datetime64("s", 1), -1, ""},
+		{"1969-12-31T23:59:59.999999999Z", Datetime64("ms", 3), -1, ""},
+		{"1969-12-31T23:59:59.999999999Z", Datetime64("ps", 3), -334, ""},
+		{"1969-06-15T00:00:00Z", Datetime64("Y", 1), -1, ""},
+		{"1969-06-15T00:00:00Z", Datetime64("Y", 2), -1, ""},
+		{"1969-06-15T00:00:00Z", Datetime64("M", 5), -2, ""},
+		{"1969-12-31T00:00:00Z", Datetime64("W", 2), -1, ""},
+		{"1970-01-01T00:00:00.000000001Z", Datetime64("ps", 1000), 1, ""},
+		{"3000-01-01T00:00:00Z", Datetime64("ns", 1e9), 32503680000, ""},
+		{"2262-04-11T23:47:16.854775807Z", ns, math.MaxInt64, ""},
+		{"1677-09-21T00:12:43.145224193Z", ns, -math.MaxInt64, ""},
+		{"2262-04-11T23:47:16.854775808Z", ns, 0, "too far"},
+		{"2025-01-01T00:00:00Z", ps, 0, "too far"},
+		{"1677-09-21T00:12:43.145224192Z", ns, 0, "NaT"},
+	} {
+		n, err := FromValues([]uint64{1}, c.dt, []time.Time{at(c.time)})
+		name := c.time + " in " + timeUnitName(c.dt)
+		if c.refuse != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refuse) {
+				t.Errorf("%s: %v, want an error saying %q", name, err, c.refuse)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if v, _ := n.Values(); v.([]int64)[0] != c.count {
+			t.Errorf("%s = %d, want %d", name, v.([]int64)[0], c.count)
+		}
+	}
+	// From counts to times.
+	for _, c := range []struct {
+		count int64
+		dt    DataType
+		time  time.Time // zero if refused
+	}{
+		{-1, ps, at("1969-12-31T23:59:59.999999999Z")},
+		{-1001, ps, at("1969-12-31T23:59:59.999999998Z")},
+		{-1, Datetime64("s", 2), at("1969-12-31T23:59:58Z")},
+		{-2, Datetime64("M", 5), at("1969-03-01T00:00:00Z")},
+		{-1, Datetime64("Y", 2), at("1968-01-01T00:00:00Z")},
+		{1 << 40, Datetime64("ns", 1e9), time.Unix(1<<40, 0).UTC()},
+		{math.MaxInt64, Datetime64("as", 1), at("1970-01-01T00:00:09.223372036Z")},
+		// NumPy overflows converting this one to nanoseconds.
+		{-math.MaxInt64, Datetime64("as", 1), at("1969-12-31T23:59:50.776627963Z")},
+		{1 << 62, Datetime64("W", 1), time.Time{}},
+		{1 << 61, Datetime64("D", 7), time.Time{}},
+		{math.MaxInt64, Datetime64("Y", 1), time.Time{}},
+		{-math.MaxInt64, Datetime64("M", 3), time.Time{}},
+		{math.MaxInt64, Datetime64("ns", 1e9), time.Time{}},
+	} {
+		n, err := FromValues([]uint64{1}, c.dt, []int64{c.count})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := n.Times()
+		name := fmt.Sprintf("%d %s", c.count, timeUnitName(c.dt))
+		switch {
+		case c.time.IsZero():
+			if err == nil {
+				t.Errorf("%s = %v, want an error", name, got[0])
+			}
+		case err != nil:
+			t.Errorf("%s: %v", name, err)
+		case !got[0].Equal(c.time):
+			t.Errorf("%s = %v, want %v", name, got[0], c.time)
+		}
+	}
+	// Generic units have no length.
+	generic := Datetime64("generic", 1)
+	if _, err := FromValues([]uint64{1}, generic, []time.Time{at("2020-01-01T00:00:00Z")}); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("time in generic units: %v", err)
+	}
+	if n, err := FromValues([]uint64{1}, generic, []int64{5}); err != nil {
+		t.Error(err)
+	} else if _, err := n.Times(); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("Times in generic units: %v", err)
+	}
+	// From durations to counts, which must be exact.
+	for _, c := range []struct {
+		d      time.Duration
+		dt     DataType
+		count  int64
+		refuse string
+	}{
+		{time.Nanosecond, Timedelta64("ps", 1), 1000, ""},
+		{3 * time.Nanosecond, Timedelta64("ps", 3), 1000, ""},
+		{time.Millisecond, Timedelta64("as", 1), 1e15, ""},
+		{-2 * time.Second, Timedelta64("s", 2), -1, ""},
+		{0, Timedelta64("W", 1<<40), 0, ""},
+		{time.Nanosecond, Timedelta64("ps", 3), 0, "not a multiple"},
+		{-time.Second, Timedelta64("s", 2), 0, "not a multiple"},
+		{time.Hour, Timedelta64("W", 1<<40), 0, "not a multiple"},
+		{math.MaxInt64, Timedelta64("W", 1<<40), 0, "not a multiple"},
+		{-math.MaxInt64, Timedelta64("W", 1<<40), 0, "not a multiple"},
+		{1 << 62, Timedelta64("ps", 1), 0, "too long"},
+		{math.MinInt64, Timedelta64("ns", 1), 0, "NaT"},
+	} {
+		n, err := FromValues([]uint64{1}, c.dt, []time.Duration{c.d})
+		name := fmt.Sprintf("%v in %s", c.d, timeUnitName(c.dt))
+		if c.refuse != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refuse) {
+				t.Errorf("%s: %v, want an error saying %q", name, err, c.refuse)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if v, _ := n.Values(); v.([]int64)[0] != c.count {
+			t.Errorf("%s = %d, want %d", name, v.([]int64)[0], c.count)
+		}
 	}
 }
 
