@@ -219,7 +219,11 @@ Icechunk repositories.
 - A JSON string escape of a lone surrogate (`"\ud800"`, which Python
   keeps) is read as U+FFFD, so attributes holding one are written back
   changed.
-- `ZipStore` keeps written values in memory until `Close`.
+- `ZipStore` keeps written values in memory until `Close`, which writes the
+  archive to a temporary file beside its path and then renames it into
+  place, so a file already at the path is unchanged until then. After
+  `Close` every call fails with `fs.ErrClosed` (zarr-python reopens the
+  archive and keeps later writes).
 
 ## Testing
 

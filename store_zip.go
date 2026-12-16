@@ -5,27 +5,43 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 )
 
 // ---------------------------------------------------------------------------
 // ZipStore
 
 // ZipStore reads a Zarr hierarchy from a zip archive, as zarr-python's
-// ZipStore writes it, or builds one (CreateZipStore).
+// ZipStore writes it, or builds one (CreateZipStore). After Close, every
+// method fails with an error wrapping fs.ErrClosed.
 type ZipStore struct {
+	// mu is held to read the fields below, and to use them for reading
+	// or writing; Close holds it exclusively, so it waits for calls in
+	// progress and later calls see closed.
+	mu       sync.RWMutex
+	closed   bool
+	closeErr error // what Close returned
+
 	ra     io.ReaderAt
 	size   int64 // of the archive
 	closer io.Closer
 	files  map[string]*zip.File
 
 	// Writing: values are kept in memory and the archive is written on
-	// Close.
-	mem *MemoryStore
-	out io.WriteCloser
+	// Close, to the temporary file tmp, which then replaces path.
+	mem       *MemoryStore
+	out       io.WriteCloser
+	tmp, path string
 }
+
+// errZipClosed is returned by every method of a closed ZipStore.
+var errZipClosed = fmt.Errorf("zarr: ZipStore: %w", fs.ErrClosed)
 
 // OpenZipStore opens a zip archive for reading.
 func OpenZipStore(path string) (*ZipStore, error) {
@@ -64,16 +80,27 @@ func NewZipStoreReader(r io.ReaderAt, size int64) (*ZipStore, error) {
 
 // CreateZipStore returns a writable store that writes a zip archive
 // (entries stored uncompressed, like zarr-python's default) to path when
-// closed.
+// closed. The archive is written to a temporary file beside path (named
+// like LocalStore's, ".zarr-go-tmp-" and a random suffix), which replaces
+// path only once it is complete: until then a file at path is unchanged.
+// A store never closed leaves the temporary file behind.
 func CreateZipStore(path string) (*ZipStore, error) {
-	f, err := os.Create(path)
+	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		return nil, &fs.PathError{Op: "create", Path: path, Err: syscall.EISDIR}
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), tempPrefix+"*")
 	if err != nil {
 		return nil, err
 	}
-	return &ZipStore{mem: NewMemoryStore(), out: f}, nil
+	return &ZipStore{mem: NewMemoryStore(), out: f, tmp: f.Name(), path: path}, nil
 }
 
 func (s *ZipStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, false, errZipClosed
+	}
 	if s.mem != nil {
 		return s.mem.Get(ctx, key, r)
 	}
@@ -109,20 +136,40 @@ func (s *ZipStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bo
 }
 
 func (s *ZipStore) Set(ctx context.Context, key string, value []byte) error {
-	if s.mem == nil {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	switch {
+	case s.closed:
+		return errZipClosed
+	case s.mem == nil:
 		return ErrReadOnly
 	}
 	return s.mem.Set(ctx, key, value)
 }
 
 func (s *ZipStore) Delete(ctx context.Context, key string) error {
-	if s.mem == nil {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	switch {
+	case s.closed:
+		return errZipClosed
+	case s.mem == nil:
 		return ErrReadOnly
 	}
 	return s.mem.Delete(ctx, key)
 }
 
 func (s *ZipStore) List(ctx context.Context, prefix string) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.list(ctx, prefix)
+}
+
+// list is List, for callers holding mu.
+func (s *ZipStore) list(ctx context.Context, prefix string) ([]string, error) {
+	if s.closed {
+		return nil, errZipClosed
+	}
 	if s.mem != nil {
 		return s.mem.List(ctx, prefix)
 	}
@@ -137,7 +184,9 @@ func (s *ZipStore) List(ctx context.Context, prefix string) ([]string, error) {
 }
 
 func (s *ZipStore) ListDir(ctx context.Context, prefix string) ([]string, error) {
-	keys, err := s.List(ctx, prefix)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	keys, err := s.list(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -145,21 +194,47 @@ func (s *ZipStore) ListDir(ctx context.Context, prefix string) ([]string, error)
 }
 
 // Close writes the archive (for stores from CreateZipStore) and releases
-// the file.
+// the file and the values written. It waits for calls in progress; every
+// call after it fails with an error wrapping fs.ErrClosed. Calling Close
+// again returns what the first call returned.
 func (s *ZipStore) Close() error {
-	if s.mem != nil && s.out != nil {
-		out := s.out
-		s.out = nil
-		err := s.writeArchive(out)
-		if cerr := out.Close(); err == nil { // closed even if writing failed
-			err = cerr
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return s.closeErr
+	}
+	s.closed = true
+	s.closeErr = s.release()
+	s.ra, s.closer, s.files, s.mem, s.out = nil, nil, nil, nil, nil
+	return s.closeErr
+}
+
+// release writes the archive, if the store was created to write one, and
+// closes the file.
+func (s *ZipStore) release() error {
+	if s.out == nil {
+		if s.closer != nil {
+			return s.closer.Close()
 		}
+		return nil
+	}
+	err := s.writeArchive(s.out)
+	if cerr := s.out.Close(); err == nil { // closed even if writing failed
+		err = cerr
+	}
+	if s.tmp == "" {
 		return err
 	}
-	if s.closer != nil {
-		return s.closer.Close()
+	if err == nil {
+		err = os.Chmod(s.tmp, 0o644)
 	}
-	return nil
+	if err == nil {
+		err = os.Rename(s.tmp, s.path)
+	}
+	if err != nil {
+		os.Remove(s.tmp)
+	}
+	return err
 }
 
 func (s *ZipStore) writeArchive(out io.Writer) error {
