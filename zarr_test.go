@@ -141,6 +141,18 @@ func TestAttributeNumbers(t *testing.T) {
 type celsius float32
 
 func TestFromValues(t *testing.T) {
+	// Element counts that overflow uint64 are not 0.
+	for _, shape := range [][]uint64{{1 << 32, 1 << 32}, {1 << 63, 2, 0x7}} {
+		if n, err := FromSlice(shape, []uint8{}); err == nil {
+			t.Errorf("FromSlice(%v, none) = %v", shape, n.Shape)
+		}
+		if n, err := FromStrings(shape, nil); err == nil {
+			t.Errorf("FromStrings(%v, none) = %v", shape, n.Shape)
+		}
+	}
+	if n, err := FromSlice([]uint64{1 << 32, 0, 1 << 32}, []uint8{}); err != nil || n.Len() != 0 {
+		t.Errorf("FromSlice with a zero length: %v, %v", n, err)
+	}
 	// Named types.
 	n, err := FromSlice([]uint64{2}, []celsius{1.5, -2})
 	if err != nil || n.DataType.Name != "float32" {

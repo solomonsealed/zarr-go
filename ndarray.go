@@ -33,6 +33,25 @@ func numElements(shape []uint64) uint64 {
 	return n
 }
 
+// countElements is numElements for shapes not yet checked: ok is false if
+// the count overflows uint64. A zero length makes it 0 whatever the others.
+func countElements(shape []uint64) (n uint64, ok bool) {
+	n = 1
+	for _, s := range shape {
+		if s == 0 {
+			return 0, true
+		}
+	}
+	for _, s := range shape {
+		hi, lo := bits.Mul64(n, s)
+		if hi != 0 {
+			return 0, false
+		}
+		n = lo
+	}
+	return n, true
+}
+
 // fitsInMemory reports whether an array of the given shape and type has
 // a byte size that fits in an int, so that numElements and the sizes
 // derived from it cannot overflow.
@@ -133,7 +152,9 @@ func (n *NDArray) Clone() *NDArray {
 // Reshape returns the array viewed with another shape of the same size
 // (the data is shared).
 func (n *NDArray) Reshape(shape []uint64) (*NDArray, error) {
-	if numElements(shape) != numElements(n.Shape) {
+	have, ok1 := countElements(n.Shape)
+	want, ok2 := countElements(shape)
+	if !ok1 || !ok2 || have != want {
 		return nil, fmt.Errorf("zarr: cannot reshape %v to %v", n.Shape, shape)
 	}
 	return &NDArray{Shape: append([]uint64{}, shape...), DataType: n.DataType, Data: n.Data, Strings: n.Strings}, nil
@@ -620,7 +641,7 @@ func FromValues(shape []uint64, dt DataType, values any) (*NDArray, error) {
 		return nil, fmt.Errorf("zarr: FromValues needs a slice, got %T", values)
 	}
 	cnt := rv.Len()
-	if uint64(cnt) != numElements(shape) {
+	if want, ok := countElements(shape); !ok || uint64(cnt) != want {
 		return nil, fmt.Errorf("zarr: %d values for shape %v", cnt, shape)
 	}
 	out := &NDArray{Shape: append([]uint64{}, shape...), DataType: dt}

@@ -600,10 +600,11 @@ func (m *Metadata) setAttributes(attrs map[string]any) error {
 	return nil
 }
 
-// setShape changes the shape (resizing).
+// setShape changes the shape (resizing). A scalar's shape is stored as
+// [], not null, which zarr-python refuses.
 func (m *Metadata) setShape(shape []uint64) {
 	old := m.Shape
-	m.Shape = slices.Clone(shape)
+	m.Shape = append([]uint64{}, shape...)
 	m.grid = m.grid.resized(old, shape)
 	m.doc.set("shape", m.Shape)
 	if _, ok := m.grid.(*rectilinearGrid); ok {
@@ -704,6 +705,33 @@ func (m *Metadata) largestChunk() []uint64 {
 		}
 	}
 	return out
+}
+
+// checkResized refuses a resized grid the array could not be opened
+// with. Besides the shape, which checkShape checks, a resize changes only
+// rectilinear grids: growing one adds a chunk reaching the new end, which
+// may be too large, or one edge more than parsing accepts.
+func (m *Metadata) checkResized() error {
+	g, ok := m.grid.(*rectilinearGrid)
+	if !ok {
+		return nil
+	}
+	edges := 0
+	for _, st := range g.starts {
+		edges += max(len(st)-1, 0)
+	}
+	if edges > maxRectilinearEdges {
+		return fmt.Errorf("%w: rectilinear grid with more than %d chunk edges", ErrUnsupported, maxRectilinearEdges)
+	}
+	return m.checkChunkSize()
+}
+
+// checkChunkSize refuses chunks (shards) too large to hold in memory.
+func (m *Metadata) checkChunkSize() error {
+	if c := m.largestChunk(); !fitsInMemory(c, m.DataType) {
+		return fmt.Errorf("zarr: chunks of shape %v are too large", c)
+	}
+	return nil
 }
 
 // checkShape refuses lengths beyond int64's range, which NumPy and the

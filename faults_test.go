@@ -109,10 +109,12 @@ func (s *faultStore) snapshot() map[string]string {
 }
 
 // faultTree is the hierarchy the operations work on: a Zarr v3 group g
-// with a chunked and a sharded array (half its shards absent), and a
+// with a chunked and a sharded array (half its shards absent), a
 // consolidated Zarr v2 group, to which an array whose metadata needs a
-// repair (stored before its first write) was added later. The groups do
-// not mix formats: a Zarr v3 group consolidates only Zarr v3 members.
+// repair (stored before its first write) was added later, and at huge a
+// 2^32 × 2^32 uint8 array of unit chunks holding 7 at (0, 0) and 8 at
+// (5, 7). The groups do not mix formats: a Zarr v3 group consolidates
+// only Zarr v3 members.
 func faultTree(t *testing.T) map[string]string {
 	t.Helper()
 	ctx := context.Background()
@@ -142,6 +144,15 @@ func faultTree(t *testing.T) map[string]string {
 	_, err = ConsolidateMetadata(ctx, s, "v2")
 	check(err)
 	check(s.Set(ctx, "v2/r/.zarray", []byte(v2ArrayDoc(`[6]`, `[0]`))))
+	huge, err := CreateArray(ctx, s, "huge", ArraySpec{Shape: []uint64{1 << 32, 1 << 32}, ChunkShape: []uint64{1, 1}, DataType: "uint8"}, nil)
+	check(err)
+	for _, v := range []struct {
+		i, j int64
+		x    uint8
+	}{{0, 0, 7}, {5, 7, 8}} {
+		x, _ := FromSlice([]uint64{}, []uint8{v.x})
+		check(huge.Set(ctx, x, Index(v.i), Index(v.j)))
+	}
 	return (&faultStore{MemoryStore: s}).snapshot()
 }
 
@@ -277,6 +288,11 @@ var faultCases = []faultCase{
 	})},
 	{name: "Resize/sharded", open: openArrayAt("g/s"), op: onArray(func(ctx context.Context, a *Array) error {
 		return a.Resize(ctx, []uint64{2, 9})
+	})},
+	// More chunk positions than Resize visits one by one: the stored
+	// chunks outside are found by listing.
+	{name: "Resize/huge sparse", open: openArrayAt("huge"), op: onArray(func(ctx context.Context, a *Array) error {
+		return a.Resize(ctx, []uint64{3, 1 << 32})
 	})},
 	{name: "Append", open: openArrayAt("g/a"), once: true, op: onArray(func(ctx context.Context, a *Array) error {
 		return a.Append(ctx, seqInt32(6, 1), 1)

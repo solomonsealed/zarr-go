@@ -14,8 +14,9 @@ import (
 // rejectTree is faultTree plus a Zarr v2 array at m (holding 7, with "/"
 // between chunk coordinates) under a Zarr v3 group document at the same
 // path, which wins when m is opened, an empty array whose second axis is
-// 2^62 long, and at k the clashArray, whose chunks (1, 11) and (11, 1)
-// share the key k/111 (holding 9).
+// 2^62 long, at k the clashArray, whose chunks (1, 11) and (11, 1) share
+// the key k/111 (holding 9), and at rect an int64 array of 20 elements
+// in rectilinear chunks of 10.
 func rejectTree(t *testing.T) map[string]string {
 	t.Helper()
 	ctx := context.Background()
@@ -36,6 +37,9 @@ func rejectTree(t *testing.T) map[string]string {
 		t.Fatal(err)
 	}
 	s.data["k/zarr.json"], s.data["k/111"] = []byte(clashArray), []byte{9}
+	if _, err := CreateArray(ctx, s, "rect", ArraySpec{Shape: []uint64{20}, ChunkEdges: [][]uint64{{10, 10}}, DataType: "int64"}, nil); err != nil {
+		t.Fatal(err)
+	}
 	return (&faultStore{MemoryStore: s}).snapshot()
 }
 
@@ -101,6 +105,16 @@ func TestRejectedOperations(t *testing.T) {
 		}},
 		{name: "Resize/too long", op: func(ctx context.Context, s *MemoryStore) error {
 			return arrayAt(s, "g/a").Resize(ctx, []uint64{1 << 63, 4})
+		}},
+		// Growing a rectilinear grid adds a chunk reaching the new end,
+		// here of 2^62 - 20 int64 elements, which could not be read.
+		{name: "Resize/rectilinear chunk too large", op: func(ctx context.Context, s *MemoryStore) error {
+			return arrayAt(s, "rect").Resize(ctx, []uint64{1 << 62})
+		}},
+		// Without listing, the 2^64 chunk positions outside the new shape
+		// would each have to be visited to find the one stored.
+		{name: "Resize/huge grid unlistable", op: func(ctx context.Context, s *MemoryStore) error {
+			return arrayAt(unlistableStore{s}, "huge").Resize(ctx, []uint64{0, 1 << 32})
 		}},
 
 		// Chunk keys must be distinct: new arrays need a template that

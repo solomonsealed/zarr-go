@@ -89,8 +89,8 @@ func (a *Array) chunkWriter() (ChunkWriter, error) {
 
 // chunkPipeline builds the codec pipeline of an array's chunks.
 func chunkPipeline(meta *Metadata, elem ChunkSpec) (*pipeline, error) {
-	if c := meta.largestChunk(); !fitsInMemory(c, meta.DataType) {
-		return nil, fmt.Errorf("zarr: chunks of shape %v are too large", c)
+	if err := meta.checkChunkSize(); err != nil {
+		return nil, err
 	}
 	if meta.ZarrFormat != 2 {
 		return buildPipeline(meta.Codecs, elem, false)

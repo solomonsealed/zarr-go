@@ -99,7 +99,12 @@ NumPy broadcasting of written values work as in zarr-python.
 **Writes** follow zarr-python: partly covered chunks are read, merged and
 rewritten; chunks that end up holding only the fill value are deleted (or
 kept, with `Options.WriteEmptyChunks`); `Resize` and `Append` delete chunks
-outside the new shape. `Append` checks its data before the array grows; if
+outside the new shape. Where more than 2^20 chunk positions lie outside, as
+when a sparse array over a huge grid shrinks, `Resize` lists the store and
+deletes the chunks stored there (zarr-python visits every position), so the
+store must then be listable. `Resize` refuses, before changing anything, a
+shape the array could not be opened with, such as a rectilinear chunk too
+large for memory. `Append` checks its data before the array grows; if
 writing fails after that, the array keeps its new length.
 
 **Chunk grids and keys.** Regular and rectilinear (variable chunk sizes)

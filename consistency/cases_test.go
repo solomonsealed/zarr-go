@@ -400,6 +400,6 @@ func shapeCases() []Case {
 
 func TestShapes(t *testing.T) {
 	for _, c := range shapeCases() {
-		run(t, c, 8, 8, len(c.Shape) > 0)
+		run(t, c, 8, 8, true)
 	}
 }

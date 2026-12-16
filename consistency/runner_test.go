@@ -515,7 +515,7 @@ func (h *harness) resize(shape []uint64) {
 	t := h.t
 	t.Helper()
 	h.report.Ops++
-	pyErr := h.o.call("resize", h.pyReq(map[string]any{"shape": shape}), nil)
+	pyErr := h.o.call("resize", h.pyReq(map[string]any{"shape": append([]uint64{}, shape...)}), nil)
 	goErr := h.goArr.Resize(h.ctx, shape)
 	if pyErr != nil || goErr != nil {
 		if pyErr != nil && goErr != nil {
@@ -874,6 +874,10 @@ func (h *harness) exercise(writes, reads int, resize bool) {
 	h.crossRead("after partial writes")
 	for i := 0; i < reads; i++ {
 		h.read(randomSelection(h.rng, kinds[i%len(kinds)], h.goArr.Shape(), h.goArr.ChunkGridShape()))
+	}
+	if resize && len(shape) == 0 {
+		// The shape stays [], which zarr-python can read, not null.
+		h.resize(nil)
 	}
 	if resize && len(shape) > 0 {
 		small := slices.Clone(shape)
