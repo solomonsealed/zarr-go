@@ -3,6 +3,7 @@ package zarr
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"math/bits"
 	"math/rand/v2"
@@ -135,6 +136,143 @@ func TestAttributeNumbers(t *testing.T) {
 	}
 	if !reflect.DeepEqual(attrs, want) {
 		t.Errorf("attributes = %#v", attrs)
+	}
+}
+
+// must fails the test if err is not nil.
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// nonFiniteAttrs holds Python's bare non-finite tokens, nested, beside
+// strings spelled like the markers they were once decoded to and a number
+// spelled like the marks pythonNonFinite tries first (Python reads it as
+// inf).
+const nonFiniteAttrs = `{"n": NaN, "i": [Infinity, [-Infinity, NaN]], "o": {"x": -Infinity}, ` +
+	`"s": "\u0000zarr:NaN", "t": ["\u0000zarr:Infinity", "\u0000zarr:-Infinity"], "e": 1E+999999990}`
+
+// nonFiniteValues is nonFiniteAttrs as Go reads it.
+const nonFiniteValues = `map[string]interface {}{"e":+Inf, "i":[]interface {}{+Inf, []interface {}{-Inf, NaN}}, "n":NaN, ` +
+	`"o":map[string]interface {}{"x":-Inf}, "s":"\x00zarr:NaN", "t":[]interface {}{"\x00zarr:Infinity", "\x00zarr:-Infinity"}}`
+
+// An array whose attributes hold non-finite numbers, opened directly or
+// through consolidated metadata and resized, writes them back as Python
+// does: bare, beside strings that look like the markers once used.
+func TestNonFiniteAttributes(t *testing.T) {
+	ctx := context.Background()
+	const zarray = `{"zarr_format": 2, "shape": [3], "chunks": [2], "dtype": "<f4", "fill_value": 0.0, "order": "C", "filters": null, "compressor": null}`
+	const zarrJSON = `{"zarr_format": 3, "node_type": "array", "shape": [3], "data_type": "float32", ` +
+		`"chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}}, ` +
+		`"chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0.0, ` +
+		`"codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "attributes": ` + nonFiniteAttrs + `}`
+	for _, format := range []int{3, 2} {
+		for _, via := range []string{"array", "consolidated"} {
+			t.Run(fmt.Sprintf("v%d/%s", format, via), func(t *testing.T) {
+				st := NewMemoryStore()
+				docs := map[string]string{"zarr.json": `{"zarr_format": 3, "node_type": "group", "attributes": {}}`, "a/zarr.json": zarrJSON}
+				if format == 2 {
+					docs = map[string]string{".zgroup": `{"zarr_format": 2}`, "a/.zarray": zarray, "a/.zattrs": nonFiniteAttrs}
+				}
+				for k, v := range docs {
+					must(t, st.Set(ctx, k, []byte(v)))
+				}
+				open := func() *Array {
+					t.Helper()
+					if via == "array" {
+						a, err := OpenArray(ctx, st, "a", nil)
+						must(t, err)
+						return a
+					}
+					g, err := OpenGroup(ctx, st, "", nil)
+					must(t, err)
+					if !g.Consolidated() {
+						t.Fatal("not consolidated")
+					}
+					n, err := g.Member(ctx, "a")
+					must(t, err)
+					return n.(*Array)
+				}
+				if via == "consolidated" {
+					_, err := ConsolidateMetadata(ctx, st, "")
+					must(t, err)
+				}
+				a := open()
+				if got := fmt.Sprintf("%#v", a.Attributes()); got != nonFiniteValues {
+					t.Errorf("attributes read:\n%s\nwant\n%s", got, nonFiniteValues)
+				}
+				must(t, a.Resize(ctx, []uint64{5}))
+				name := "a/zarr.json"
+				if format == 2 {
+					name = "a/.zattrs"
+				}
+				doc, _, err := st.Get(ctx, name, ByteRange{})
+				must(t, err)
+				v, err := parseOrdered(doc)
+				must(t, err)
+				if format == 3 {
+					v, _ = v.(jsonObject).get("attributes")
+				}
+				got, err := marshalPython(v, -1)
+				must(t, err)
+				want := strings.Replace(nonFiniteAttrs, "1E+999999990", "Infinity", 1)
+				if string(got) != want {
+					t.Fatalf("attributes written:\n%s\nwant\n%s", got, want)
+				}
+				a, err = OpenArray(ctx, st, "a", nil)
+				must(t, err)
+				if got := fmt.Sprintf("%#v", a.Attributes()); got != nonFiniteValues {
+					t.Fatalf("attributes read back:\n%s\nwant\n%s", got, nonFiniteValues)
+				}
+			})
+		}
+	}
+}
+
+// Python's non-finite tokens are only read outside strings, standing
+// alone; json.RawMessage values keep them as written.
+func TestPythonNonFinite(t *testing.T) {
+	for _, doc := range []string{`[-NaN]`, `[NaN1]`, `[1NaN]`, `[Infinityx]`, `[+Infinity]`, `[NaN.5]`, `[--Infinity]`, `[nan]`} {
+		if v, err := parseOrdered([]byte(doc)); err == nil {
+			t.Errorf("%s read as %#v", doc, v)
+		}
+		if _, err := decodeAttributes([]byte(`{"a": ` + doc + `}`)); err == nil {
+			t.Errorf("attributes %s read", doc)
+		}
+	}
+	for doc, want := range map[string]string{
+		`[NaN,Infinity,-Infinity, "NaN", "-Infinity", 1E+999999990, 2E+9999999900]`: `[]interface {}{NaN, +Inf, -Inf, "NaN", "-Infinity", "1E+999999990", "2E+9999999900"}`,
+		`NaN`:        `NaN`,
+		`-Infinity`:  `-Inf`,
+		` Infinity `: `+Inf`,
+	} {
+		v, err := parseOrdered([]byte(doc))
+		must(t, err)
+		if got := fmt.Sprintf("%#v", v); got != want {
+			t.Errorf("%s read as %s", doc, got)
+		}
+	}
+	var raw struct {
+		A json.RawMessage
+		B map[string]json.RawMessage
+		C []CodecSpec
+		D *struct{ E json.RawMessage }
+		F []json.RawMessage
+		G string
+	}
+	must(t, unmarshalPython([]byte(`{"A": [NaN, "NaN", 1E+999999990], "B": {"k": {"v": -Infinity}}, `+
+		`"C": [{"name": "c", "configuration": {"o": Infinity}}, "d"], "D": {"E": NaN}, "F": [-Infinity], "G": "Infinity"}`), &raw))
+	got := fmt.Sprintf("%s %s %s %s %s %s %q", raw.A, raw.B["k"], raw.C[0].Configuration, raw.C[1].Name, raw.D.E, raw.F[0], raw.G)
+	if want := `[NaN, "NaN", 1E+999999990] {"v": -Infinity} {"o": Infinity} d NaN -Infinity "Infinity"`; got != want {
+		t.Errorf("raw values:\n%s\nwant\n%s", got, want)
+	}
+	var shape struct {
+		Shape []uint64 `json:"shape"`
+	}
+	if err := unmarshalPython([]byte(`{"shape": [NaN]}`), &shape); err == nil {
+		t.Errorf("shape [NaN] read as %v", shape.Shape)
 	}
 }
 

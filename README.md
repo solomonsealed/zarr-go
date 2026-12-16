@@ -129,7 +129,9 @@ and "regular" grids listing chunk edges as rectilinear. When a repair moves
 chunks, `Metadata.RepairPending` reports it, and the array stores the
 repaired metadata before its first write. Zarr v2 dtypes such as `"<u1"`
 (netCDF-C, Zarr.jl, jzarr) are read and written back as `"|u1"`, as
-zarr-python does.
+zarr-python does. Attributes may hold NaN and ±Infinity, which Python's json
+writes bare (`NaN`, `Infinity`, `-Infinity`): Go reads them as float64
+values and writes them back bare, also from consolidated metadata.
 
 **Hierarchies.** `CreateGroup`, `OpenGroup`, `Group.Members`, `Walk`,
 attributes, extra fields of Zarr v3 groups (objects with
