@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"slices"
@@ -272,6 +274,148 @@ func TestResizeAndAppend(t *testing.T) {
 	all, _ := a.ReadAll(ctx)
 	if !slices.Equal(all.Data, []uint8{1, 1, 1, 7, 8}) || !slices.Equal(all.Shape, []uint64{5, 1}) {
 		t.Errorf("after append: %v %v", all.Shape, all.Data)
+	}
+}
+
+// deleteCounter counts deletions and fails those past the 100th, so that
+// a resize visiting a huge grid position by position fails fast.
+type deleteCounter struct {
+	*MemoryStore
+	deletes atomic.Int64
+}
+
+func (s *deleteCounter) Delete(ctx context.Context, key string) error {
+	if s.deletes.Add(1) > 100 {
+		return fmt.Errorf("deleted more than 100 keys")
+	}
+	return s.MemoryStore.Delete(ctx, key)
+}
+
+// Shrinking a sparse array over a huge grid deletes the stored chunks
+// outside the new shape, found by listing, without visiting every chunk
+// position: 2^64 - 3·2^32 of them for 3 rows, a count that overflows
+// uint64 (to 0) for none. Growing it again shows the fill value.
+func TestResizeHugeSparse(t *testing.T) {
+	ctx := context.Background()
+	const n = 1 << 32
+	shape := []uint64{n, n}
+	for name, spec := range map[string]ArraySpec{
+		"v3":       {Shape: shape, ChunkShape: []uint64{1, 1}, DataType: "uint8"},
+		"v2":       {ZarrFormat: 2, Shape: shape, ChunkShape: []uint64{1, 1}, DataType: "|u1"},
+		"template": {Shape: shape, ChunkShape: []uint64{1, 1}, DataType: "uint8", ChunkKeyEncoding: ChunkKeyEncoding{Name: "template", Template: "{0}_{1}"}},
+		"sharded":  {Shape: shape, ChunkShape: []uint64{1, 1}, ShardShape: []uint64{2, 2}, DataType: "uint8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &deleteCounter{MemoryStore: NewMemoryStore()}
+			a, err := CreateArray(ctx, s, "a", spec, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta := storeKeys(t, s.MemoryStore)
+			at := func(i, j uint64) uint8 {
+				t.Helper()
+				v, err := a.Get(ctx, Index(int64(i)), Index(int64(j)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return v.Data[0]
+			}
+			for _, x := range []struct {
+				i, j uint64
+				v    uint8
+			}{{0, 0, 42}, {5, 7, 43}} {
+				v, _ := FromSlice([]uint64{}, []uint8{x.v})
+				if err := a.Set(ctx, v, Index(int64(x.i)), Index(int64(x.j))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.Resize(ctx, []uint64{3, n}); err != nil {
+				t.Fatal(err)
+			}
+			if got := at(0, 0); got != 42 {
+				t.Errorf("(0, 0) reads %d after shrinking to 3 rows", got)
+			}
+			for _, rows := range []uint64{0, n} {
+				if err := a.Resize(ctx, []uint64{rows, n}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, got2 := at(0, 0), at(5, 7); got != 0 || got2 != 0 {
+				t.Errorf("after shrinking and growing: %d, %d", got, got2)
+			}
+			if keys := storeKeys(t, s.MemoryStore); !slices.Equal(keys, meta) {
+				t.Errorf("store holds %v", keys)
+			}
+			if d := s.deletes.Load(); d > 10 {
+				t.Errorf("%d deletions", d)
+			}
+		})
+	}
+}
+
+func TestCountOutside(t *testing.T) {
+	for _, c := range []struct {
+		old, new []uint64
+		n        uint64
+		ok       bool
+	}{
+		{[]uint64{2, 2}, []uint64{2, 1}, 2, true},
+		{[]uint64{4, 4}, []uint64{3, 1}, 13, true},
+		{[]uint64{4, 4}, []uint64{5, 9}, 0, true},
+		{[]uint64{}, []uint64{}, 0, true},
+		{[]uint64{1 << 32, 1 << 32}, []uint64{1<<32 - 1, 1 << 32}, 1 << 32, true},
+		{[]uint64{1 << 32, 1 << 32}, []uint64{0, 1 << 32}, 0, false},
+		{[]uint64{1 << 32, 1 << 32, 0}, []uint64{0, 0, 0}, 0, true},
+		// Each axis's count fits, their sum does not.
+		{[]uint64{1 << 63, 2}, []uint64{1, 0}, 0, false},
+	} {
+		if n, ok := countOutside(c.old, c.new); n != c.n || ok != c.ok {
+			t.Errorf("countOutside(%v, %v) = %d, %v; want %d, %v", c.old, c.new, n, ok, c.n, c.ok)
+		}
+	}
+}
+
+// Growing a rectilinear grid adds a chunk edge, which may be one more
+// than parsing accepts; the array would then not open.
+func TestResizeRectilinearEdges(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore()
+	a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{maxRectilinearEdges},
+		ChunkEdges: [][]uint64{slices.Repeat([]uint64{1}, maxRectilinearEdges)}, DataType: "uint8"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := (&faultStore{MemoryStore: s}).snapshot()
+	if err := a.Resize(ctx, []uint64{maxRectilinearEdges + 1}); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("grew to %d edges: %v", maxRectilinearEdges+1, err)
+	}
+	if got := (&faultStore{MemoryStore: s}).snapshot(); !maps.Equal(got, before) {
+		t.Errorf("store changed: %v", diffKeys(got, before))
+	}
+	if b, err := OpenArray(ctx, s, "a", nil); err != nil || b.Shape()[0] != maxRectilinearEdges {
+		t.Errorf("reopened: %v", err)
+	}
+}
+
+// Resize stores a scalar's shape as [], not null, which zarr-python
+// refuses.
+func TestResizeScalar(t *testing.T) {
+	ctx := context.Background()
+	for _, f := range []int{3, 2} {
+		s := NewMemoryStore()
+		a, err := CreateArray(ctx, s, "a", ArraySpec{ZarrFormat: f, DataType: "int8"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Resize(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		key := map[int]string{3: "a/zarr.json", 2: "a/.zarray"}[f]
+		doc, _, _ := s.Get(ctx, key, ByteRange{})
+		var probe struct{ Shape json.RawMessage }
+		if err := json.Unmarshal(doc, &probe); err != nil || string(probe.Shape) != "[]" {
+			t.Errorf("v%d: shape %s, %v", f, probe.Shape, err)
+		}
 	}
 }
 

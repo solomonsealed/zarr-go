@@ -120,6 +120,15 @@ func TestNDArrayCloneReshape(t *testing.T) {
 	if _, err := n.Reshape([]uint64{4}); err == nil {
 		t.Error("reshaped 6 elements to 4")
 	}
+	// 2^32 × 2^32 elements is 0 in uint64 arithmetic, which is not 0
+	// elements; with a zero length it is.
+	empty, _ := FromSlice([]uint64{0}, []int16{})
+	if r, err := empty.Reshape([]uint64{1 << 32, 1 << 32}); err == nil {
+		t.Errorf("reshaped 0 elements to %v", r.Shape)
+	}
+	if r, err := empty.Reshape([]uint64{0, 1 << 63}); err != nil || r.Len() != 0 {
+		t.Errorf("0 elements to [0 2^63]: %v, %v", r, err)
+	}
 	scalar, _ := FromSlice([]uint64{}, []int16{5})
 	if r, err := scalar.Reshape([]uint64{1, 1}); err != nil || r.Len() != 1 {
 		t.Errorf("0-d to [1 1]: %v, %v", r, err)

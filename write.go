@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"math"
+	"math/bits"
 	"reflect"
 	"slices"
+	"strings"
 )
 
 // Set writes data to an orthogonal selection (see Get). data must have
@@ -410,6 +413,76 @@ func structFieldEqual(dt DataType, fill []byte) func([]byte) bool {
 // ---------------------------------------------------------------------------
 // Resizing
 
+// maxResizeDeletes is the most chunks Resize deletes by their
+// coordinates. Beyond it, Resize lists the array's keys and deletes the
+// stored chunks outside the new shape, so that a sparse array over a huge
+// grid shrinks without visiting every chunk position.
+const maxResizeDeletes = 1 << 20
+
+// countOutside returns how many chunks of oldGrid lie outside newGrid
+// (those forEachOutside visits); ok is false if the count overflows.
+func countOutside(oldGrid, newGrid []uint64) (n uint64, ok bool) {
+	for d := range oldGrid {
+		if newGrid[d] >= oldGrid[d] {
+			continue
+		}
+		box := slices.Clone(oldGrid)
+		for j := range d {
+			box[j] = min(box[j], newGrid[j])
+		}
+		box[d] -= newGrid[d]
+		m, ok := countElements(box)
+		if !ok {
+			return 0, false
+		}
+		var carry uint64
+		if n, carry = bits.Add64(n, m, 0); carry != 0 {
+			return 0, false
+		}
+	}
+	return n, true
+}
+
+// chunksOutside returns the chunks Resize deletes when the grid shrinks
+// from oldGrid to newGrid: each chunk outside newGrid, or, when there are
+// more than maxResizeDeletes of them, the stored ones, found by listing.
+// A store that cannot list is then refused before anything is deleted.
+func (a *Array) chunksOutside(ctx context.Context, oldGrid, newGrid []uint64) (iter.Seq[[]uint64], error) {
+	if n, ok := countOutside(oldGrid, newGrid); ok && n <= maxResizeDeletes {
+		return func(yield func([]uint64) bool) { forEachOutside(oldGrid, newGrid, yield) }, nil
+	}
+	ls, ok := a.store.(ListableStore)
+	if !ok {
+		return nil, fmt.Errorf("zarr: resizing grid %v to %v deletes more than %d chunks, which needs a store that can list the stored ones", oldGrid, newGrid, maxResizeDeletes)
+	}
+	prefix := a.path
+	if prefix != "" {
+		prefix += "/"
+	}
+	keys, err := ls.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	var stored [][]uint64
+	for _, k := range keys {
+		c, ok := a.meta.ChunkKeyEncoding.Parse(strings.TrimPrefix(k, prefix), len(newGrid))
+		if ok && outsideGrid(c, newGrid) {
+			stored = append(stored, c)
+		}
+	}
+	return slices.Values(stored), nil
+}
+
+// outsideGrid reports whether chunk c lies outside grid.
+func outsideGrid(c, grid []uint64) bool {
+	for d := range c {
+		if c[d] >= grid[d] {
+			return true
+		}
+	}
+	return false
+}
+
 // forEachOutside calls fn with each chunk of oldGrid that lies outside
 // newGrid, once, visiting only those (as zarr-python 3.4.2 does): for
 // each axis that shrinks, the chunks beyond its new end that are inside
@@ -439,8 +512,13 @@ func forEachOutside(oldGrid, newGrid []uint64, fn func(coords []uint64) bool) {
 
 // Resize changes the array's shape. Chunks that lie wholly outside the
 // new shape are deleted; chunks straddling the new edge keep their data,
-// as in zarr-python. The array must have been opened from a writable
-// store (for arrays from NewArray, update the metadata yourself).
+// as in zarr-python. When more than 2^20 chunk positions lie outside, as
+// when a sparse array over a huge grid shrinks, Resize lists the store
+// and deletes the chunks stored there instead of visiting each position,
+// so the store must then be listable. The array must have been opened
+// from a writable store (for arrays from NewArray, update the metadata
+// yourself). A shape the array could not be opened with is refused, and
+// so is a shrink that cannot be carried out, before anything changes.
 func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -464,16 +542,26 @@ func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 	newMeta.setShape(shape)
 	newGrid := newMeta.GridShape()
 	// Encoded before any chunk is deleted, as zarr-python does: metadata
-	// that cannot be stored then fails with the store untouched.
+	// that cannot be stored then fails with the store untouched. So does
+	// metadata the array could not be opened with.
 	docs, err := newMeta.documents()
 	if err != nil {
 		return err
 	}
+	if err := newMeta.checkResized(); err != nil {
+		return fmt.Errorf("zarr: cannot resize to %v: %w", shape, err)
+	}
+	outside, err := a.chunksOutside(ctx, oldGrid, newGrid)
+	if err != nil {
+		return err
+	}
 	p := newPool(ctx, a.concurrency)
-	forEachOutside(oldGrid, newGrid, func(c []uint64) bool {
+	for c := range outside {
 		p.do(func() error { return w.DeleteChunk(p.ctx, c) })
-		return p.ctx.Err() == nil // a failed deletion cancels the rest
-	})
+		if p.ctx.Err() != nil {
+			break // a failed deletion cancels the rest
+		}
+	}
 	if err := p.wait(); err != nil {
 		return err
 	}
