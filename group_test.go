@@ -431,3 +431,82 @@ func TestMixedFormats(t *testing.T) {
 		})
 	}
 }
+
+// dirStore is a MemoryStore with a DeleteDir of its own, which records the
+// paths it is called with and deletes only their zarr.json, so that a test
+// can tell what cleared a path.
+type dirStore struct {
+	*MemoryStore
+	dirs    []string
+	deletes int
+}
+
+func (s *dirStore) Delete(ctx context.Context, key string) error {
+	s.deletes++
+	return s.MemoryStore.Delete(ctx, key)
+}
+
+func (s *dirStore) DeleteDir(ctx context.Context, prefix string) error {
+	s.dirs = append(s.dirs, prefix)
+	return s.MemoryStore.Delete(ctx, joinKey(prefix, "zarr.json"))
+}
+
+// TestOverwriteDeleteDir checks that Overwrite clears the path with the
+// store's own DeleteDir, once and in place of deleting keys, as
+// zarr-python calls a store's delete_dir, and only once the creation has
+// been checked.
+func TestOverwriteDeleteDir(t *testing.T) {
+	ctx := context.Background()
+	st := &dirStore{MemoryStore: NewMemoryStore()}
+	ow := &CreateOptions{Overwrite: true}
+	spec := ArraySpec{Shape: []uint64{4}, ChunkShape: []uint64{2}, DataType: "int16"}
+	a, err := CreateArray(ctx, st, "g/x", spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := FromSlice([]uint64{4}, []int16{1, 2, 3, 4})
+	if err := a.Set(ctx, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateArray(ctx, st, "arr", spec, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	st.dirs, st.deletes = nil, 0
+	if _, err := CreateGroup(ctx, st, "g/x", GroupSpec{}, ow); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(st.dirs, []string{"g/x"}) || st.deletes != 0 {
+		t.Errorf("overwriting g/x: DeleteDir(%q) and %d deletes, want DeleteDir(\"g/x\") alone", st.dirs, st.deletes)
+	}
+	if _, ok, err := st.Get(ctx, "g/x/c/0", ByteRange{}); !ok || err != nil {
+		t.Errorf("a chunk the store's DeleteDir kept is gone: %v, %v", ok, err)
+	}
+	if _, err := OpenGroup(ctx, st, "g/x", nil); err != nil {
+		t.Errorf("the new group: %v", err)
+	}
+
+	// Refused before anything is deleted.
+	st.dirs = nil
+	if _, err := CreateGroup(ctx, st, "arr/inner", GroupSpec{}, ow); err == nil {
+		t.Error("a group inside an array was created")
+	}
+	if _, err := CreateArray(ctx, st, "arr", ArraySpec{Shape: []uint64{4}, DataType: "nope"}, ow); err == nil {
+		t.Error("an array of an unknown data type was created")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := CreateGroup(cancelled, st, "arr", GroupSpec{}, ow); !errors.Is(err, context.Canceled) {
+		t.Errorf("creating with a cancelled context: %v", err)
+	}
+	if len(st.dirs) != 0 {
+		t.Errorf("refused creations called DeleteDir(%q)", st.dirs)
+	}
+
+	if _, err := CreateArray(ctx, st, "", spec, ow); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(st.dirs, []string{""}) {
+		t.Errorf("overwriting the root: DeleteDir(%q), want DeleteDir(\"\")", st.dirs)
+	}
+}

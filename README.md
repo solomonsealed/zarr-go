@@ -143,7 +143,9 @@ GCS interoperability; SigV4; read, write and list) and `httpstore.New`
 programs not using them, such as WebAssembly builds with their own HTTP
 client, do not link `net/http`. A `Store` is a small interface: `Get` with an
 optional byte range (including suffix ranges), plus `Set`/`Delete` and
-`List`/`ListDir` for writable and listable stores.
+`List`/`ListDir` for writable and listable stores. A store can also have
+its own `DeleteDir`, zarr-python's `delete_dir`, which `Overwrite` then
+calls to clear the path, as zarr-python does.
 
 ## Values
 
