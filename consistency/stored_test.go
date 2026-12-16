@@ -396,6 +396,57 @@ func TestStoredGroups(t *testing.T) {
 	}
 }
 
+// TestNonFiniteAttributes stores an array whose attributes hold bare
+// NaN and ±Infinity, nested (and in "markers", beside strings spelled like
+// the markers Go once decoded them to), then consolidates the hierarchy
+// and resizes the array, opened through the consolidated metadata and
+// then directly, with both implementations: every stored file must match
+// byte for byte.
+func TestNonFiniteAttributes(t *testing.T) {
+	ctx := context.Background()
+	const tokens = `"n": NaN, "i": [Infinity, [-Infinity, NaN]], "o": {"x": -Infinity}, "e": 1E+999999990`
+	for _, format := range []string{"v3", "v2"} {
+		for _, c := range []struct{ name, attrs string }{
+			{"tokens", `{` + tokens + `}`},
+			{"markers", `{` + tokens + `, "s": "\u0000zarr:NaN", "t": ["\u0000zarr:Infinity", "\u0000zarr:-Infinity"]}`},
+		} {
+			t.Run(format+"/"+c.name, func(t *testing.T) {
+				o := pythonOracle(t)
+				py, gd := t.TempDir(), t.TempDir()
+				docs := map[string]string{
+					"zarr.json":   `{"zarr_format": 3, "node_type": "group", "attributes": {}}`,
+					"a/zarr.json": strings.Replace(v3Doc(`[3]`, `"float32"`, regular(`[2]`), `0.0`, bytesLE, ``), `"attributes": {}`, `"attributes": `+c.attrs, 1),
+				}
+				if format == "v2" {
+					docs = map[string]string{".zgroup": `{"zarr_format": 2}`, "a/.zarray": v2Doc(`[3]`, `[2]`, `"<f4"`, `0.0`, ``), "a/.zattrs": c.attrs}
+				}
+				for _, dir := range []string{py, gd} {
+					must(t, os.MkdirAll(filepath.Join(dir, "a"), 0o755))
+					for name, doc := range docs {
+						must(t, os.WriteFile(filepath.Join(dir, name), []byte(doc), 0o644))
+					}
+				}
+				must(t, o.call("consolidate", map[string]any{"store": py}, nil))
+				_, err := zarr.ConsolidateMetadata(ctx, zarr.NewLocalStore(gd), "")
+				must(t, err)
+				compareDirs(t, py, gd, "consolidated")
+				must(t, o.call("resize", map[string]any{"store": py, "path": "a", "shape": []uint64{5}}, nil))
+				g, err := zarr.OpenGroup(ctx, zarr.NewLocalStore(gd), "", nil)
+				must(t, err)
+				n, err := g.Member(ctx, "a")
+				must(t, err)
+				must(t, n.(*zarr.Array).Resize(ctx, []uint64{5}))
+				compareDirs(t, py, gd, "resized through the consolidated metadata")
+				must(t, o.call("resize", map[string]any{"store": py, "path": "a", "shape": []uint64{7}}, nil))
+				a, err := zarr.OpenArray(ctx, zarr.NewLocalStore(gd), "a", nil)
+				must(t, err)
+				must(t, a.Resize(ctx, []uint64{7}))
+				compareDirs(t, py, gd, "resized")
+			})
+		}
+	}
+}
+
 // TestConsolidatedRepairs consolidates a hierarchy holding an array whose
 // stored metadata needs a repair that moves chunks: the consolidated
 // metadata keeps the document as stored until the array stores its repair,

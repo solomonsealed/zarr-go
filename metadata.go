@@ -75,7 +75,7 @@ func ParseMetadata(doc []byte) (*Metadata, error) {
 	var probe struct {
 		ZarrFormat int `json:"zarr_format"`
 	}
-	if err := json.Unmarshal(pyCompat(doc), &probe); err != nil {
+	if err := unmarshalPython(doc, &probe); err != nil {
 		return nil, fmt.Errorf("zarr: invalid metadata: %w", err)
 	}
 	if probe.ZarrFormat == 2 {
@@ -126,7 +126,7 @@ func orderedDocument(doc []byte, format int) (ordered jsonObject, repaired []byt
 
 func parseV3Metadata(doc []byte) (*Metadata, error) {
 	var raw rawV3
-	if err := json.Unmarshal(pyCompat(doc), &raw); err != nil {
+	if err := unmarshalPython(doc, &raw); err != nil {
 		return nil, fmt.Errorf("zarr: invalid zarr.json: %w", err)
 	}
 	if raw.ZarrFormat != 3 {
@@ -144,7 +144,7 @@ func parseV3Metadata(doc []byte) (*Metadata, error) {
 	}
 	if repaired != nil {
 		raw = rawV3{}
-		if err := json.Unmarshal(pyCompat(repaired), &raw); err != nil {
+		if err := unmarshalPython(repaired, &raw); err != nil {
 			return nil, fmt.Errorf("zarr: invalid zarr.json: %w", err)
 		}
 	}
@@ -392,7 +392,7 @@ func ParseMetadataV2(zarray, zattrs []byte) (*Metadata, error) {
 		m.doc = doc
 	}
 	if zattrs != nil {
-		if m.Attributes, err = decodeAttributes(pyCompat(zattrs)); err != nil {
+		if m.Attributes, err = decodeAttributes(zattrs); err != nil {
 			return nil, err
 		}
 		m.rawAttrs, _ = parseOrdered(zattrs)
@@ -482,7 +482,7 @@ func Attributes(doc []byte) (map[string]any, error) {
 	var raw struct {
 		Attributes json.RawMessage `json:"attributes"`
 	}
-	if err := json.Unmarshal(pyCompat(doc), &raw); err != nil {
+	if err := unmarshalPython(doc, &raw); err != nil {
 		return nil, fmt.Errorf("zarr: invalid zarr.json: %w", err)
 	}
 	return decodeAttributes(raw.Attributes)
@@ -491,38 +491,45 @@ func Attributes(doc []byte) (map[string]any, error) {
 // decodeAttributes decodes user attributes keeping integers exact, as
 // zarr-python (Python's json) does: integers become int64, or uint64 above
 // int64's range, or json.Number beyond 64 bits; other numbers float64.
-// Python's bare NaN and Infinity tokens are accepted.
+// Python's bare NaN, Infinity and -Infinity are accepted.
 func decodeAttributes(raw json.RawMessage) (map[string]any, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return map[string]any{}, nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
+	decode := func(b []byte, attrs *map[string]any) error {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.UseNumber()
+		return dec.Decode(attrs)
+	}
 	var attrs map[string]any
-	if err := dec.Decode(&attrs); err != nil {
-		fixed, ok := pythonNonFinite(raw)
-		if !ok {
+	var marks nonFiniteMarks
+	if err := decode(raw, &attrs); err != nil {
+		fixed, m, ok := pythonNonFinite(raw)
+		if !ok || decode(fixed, &attrs) != nil {
 			return nil, fmt.Errorf("zarr: invalid attributes: %w", err)
 		}
-		return decodeAttributes(fixed)
+		marks = m
 	}
 	if attrs == nil {
 		return map[string]any{}, nil
 	}
-	return exactNumbers(attrs).(map[string]any), nil
+	return exactNumbers(attrs, marks).(map[string]any), nil
 }
 
-func exactNumbers(v any) any {
+func exactNumbers(v any, marks nonFiniteMarks) any {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, e := range x {
-			x[k] = exactNumbers(e)
+			x[k] = exactNumbers(e, marks)
 		}
 	case []any:
 		for i, e := range x {
-			x[i] = exactNumbers(e)
+			x[i] = exactNumbers(e, marks)
 		}
 	case json.Number:
+		if f, ok := marks.float(x); ok {
+			return f
+		}
 		s := x.String()
 		if !strings.ContainsAny(s, ".eE") {
 			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
@@ -535,15 +542,6 @@ func exactNumbers(v any) any {
 		}
 		f, _ := x.Float64()
 		return f
-	case string:
-		switch x {
-		case nanToken:
-			return nanValue()
-		case infToken:
-			return infValue(1)
-		case negInfToken:
-			return infValue(-1)
-		}
 	}
 	return v
 }

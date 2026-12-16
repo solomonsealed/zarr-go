@@ -8,7 +8,6 @@ import (
 	"iter"
 	"math"
 	"math/bits"
-	"reflect"
 	"slices"
 	"strings"
 )
@@ -246,13 +245,17 @@ func chunkLayout(m *Metadata) string {
 	return string(g)
 }
 
-// sameJSON reports whether two JSON documents hold the same value.
+// sameJSON reports whether two JSON documents hold the same value, as
+// Python's json reads and writes it.
 func sameJSON(a, b []byte) bool {
-	var x, y any
-	if json.Unmarshal(pyCompat(a), &x) != nil || json.Unmarshal(pyCompat(b), &y) != nil {
+	x, errX := parseOrdered(a)
+	y, errY := parseOrdered(b)
+	if errX != nil || errY != nil {
 		return false
 	}
-	return reflect.DeepEqual(x, y)
+	ax, errX := marshalPython(x, -1)
+	by, errY := marshalPython(y, -1)
+	return errX == nil && errY == nil && bytes.Equal(ax, by)
 }
 
 func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data *NDArray, dataStrides []uint64) error {

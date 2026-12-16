@@ -97,7 +97,7 @@ func readNode(ctx context.Context, store Store, p string, format int) (*nodeDocs
 				ZarrFormat int    `json:"zarr_format"`
 				NodeType   string `json:"node_type"`
 			}
-			if err := json.Unmarshal(pyCompat(doc), &probe); err != nil {
+			if err := unmarshalPython(doc, &probe); err != nil {
 				return nil, fmt.Errorf("zarr: invalid %s: %w", joinKey(p, "zarr.json"), err)
 			}
 			return &nodeDocs{format: 3, nodeType: probe.NodeType, doc: doc}, nil
@@ -218,7 +218,7 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 				Metadata map[string]json.RawMessage `json:"metadata"`
 			} `json:"consolidated_metadata"`
 		}
-		if err := json.Unmarshal(pyCompat(n.doc), &raw); err != nil {
+		if err := unmarshalPython(n.doc, &raw); err != nil {
 			return nil, fmt.Errorf("zarr: group %q: %w", p, err)
 		}
 		if raw.ZarrFormat != 3 {
@@ -234,7 +234,7 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 				var probe struct {
 					NodeType string `json:"node_type"`
 				}
-				json.Unmarshal(v, &probe)
+				unmarshalPython(v, &probe)
 				g.consolidated[k] = consolidatedEntry{format: 3, array: probe.NodeType == "array", doc: v}
 			}
 		}
@@ -243,14 +243,14 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 	var zg struct {
 		ZarrFormat int `json:"zarr_format"`
 	}
-	if err := json.Unmarshal(pyCompat(n.doc), &zg); err != nil {
+	if err := unmarshalPython(n.doc, &zg); err != nil {
 		return nil, fmt.Errorf("zarr: group %q: invalid .zgroup: %w", p, err)
 	}
 	if zg.ZarrFormat != 2 {
 		return nil, fmt.Errorf("zarr: group %q: .zgroup has zarr_format %d", p, zg.ZarrFormat)
 	}
 	if n.attrs != nil {
-		if g.attrs, err = decodeAttributes(pyCompat(n.attrs)); err != nil {
+		if g.attrs, err = decodeAttributes(n.attrs); err != nil {
 			return nil, err
 		}
 		g.raw, _ = parseOrdered(n.attrs)
@@ -266,7 +266,7 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 		var raw struct {
 			Metadata map[string]json.RawMessage `json:"metadata"`
 		}
-		if err := json.Unmarshal(pyCompat(zm), &raw); err != nil {
+		if err := unmarshalPython(zm, &raw); err != nil {
 			return nil, fmt.Errorf("zarr: invalid .zmetadata: %w", err)
 		}
 		g.consolidated = map[string]consolidatedEntry{}

@@ -62,7 +62,7 @@ func parseOrdered(raw []byte) (any, error) {
 	if err == nil {
 		return v, nil
 	}
-	fixed, ok := pythonNonFinite(raw)
+	fixed, marks, ok := pythonNonFinite(raw)
 	if !ok {
 		return nil, err
 	}
@@ -70,7 +70,7 @@ func parseOrdered(raw []byte) (any, error) {
 	if err2 != nil {
 		return nil, err
 	}
-	return replaceNonFinite(v), nil
+	return marks.floats(v), nil
 }
 
 func parseOrderedStrict(raw []byte) (any, error) {
@@ -86,32 +86,53 @@ func parseOrderedStrict(raw []byte) (any, error) {
 	return v, nil
 }
 
-// Markers for Python's non-finite float tokens while decoding.
-const (
-	nanToken    = "\x00zarr:NaN"
-	infToken    = "\x00zarr:Infinity"
-	negInfToken = "\x00zarr:-Infinity"
-)
-
-func nanValue() float64         { return math.NaN() }
-func infValue(sign int) float64 { return math.Inf(sign) }
-
-// pyCompat returns doc with Python's bare NaN/Infinity tokens replaced by
-// marker strings (which decodeAttributes turns back into floats), so
-// encoding/json can decode documents zarr-python wrote.
-func pyCompat(doc []byte) []byte {
-	if json.Valid(doc) {
-		return doc
+// unmarshalPython is json.Unmarshal for documents Python's json wrote:
+// it also accepts bare NaN, Infinity and -Infinity, which json.RawMessage
+// values in v then hold as written.
+func unmarshalPython(doc []byte, v any) error {
+	err := json.Unmarshal(doc, v)
+	if err == nil {
+		return nil
 	}
-	if fixed, ok := pythonNonFinite(doc); ok {
-		return fixed
+	fixed, marks, ok := pythonNonFinite(doc)
+	if !ok || json.Unmarshal(fixed, v) != nil {
+		return err
 	}
-	return doc
+	marks.restore(reflect.ValueOf(v))
+	return nil
 }
 
-// pythonNonFinite replaces bare NaN, Infinity and -Infinity tokens
-// (which Python's json writes for non-finite floats) by marker strings.
-func pythonNonFinite(raw []byte) ([]byte, bool) {
+// Python's json writes non-finite floats as bare NaN, Infinity and
+// -Infinity, which encoding/json refuses. To decode a document holding
+// them, pythonNonFinite replaces them by numbers that occur nowhere in the
+// document, so that no value it holds (string or number) can be taken for
+// one: nonFiniteMarks turns them back into float64 values, or into the
+// original tokens within json.RawMessage values.
+type nonFiniteMarks [3]string
+
+var nonFiniteTokens = [3]string{"NaN", "Infinity", "-Infinity"}
+
+var nonFiniteFloats = [3]float64{math.NaN(), math.Inf(1), math.Inf(-1)}
+
+// pythonNonFinite returns raw with its bare NaN, Infinity and -Infinity
+// tokens replaced by marks, or false if it has none.
+func pythonNonFinite(raw []byte) ([]byte, nonFiniteMarks, bool) {
+	// The marks share an exponent that raw does not contain, and overflow
+	// float64, so that decoding one into a float64 fails.
+	exp := "E+999999990"
+	for bytes.Contains(raw, []byte(exp)) {
+		exp += "0"
+	}
+	marks := nonFiniteMarks{"1" + exp, "2" + exp, "3" + exp}
+	// A token touching a letter, digit, sign or point, as in -NaN or
+	// NaN1, is not one: it is left for the decoder to refuse.
+	word := func(i int) bool {
+		if i < 0 || i >= len(raw) {
+			return false
+		}
+		c := raw[i]
+		return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '+' || c == '-' || c == '.'
+	}
 	var out bytes.Buffer
 	found := false
 	inString := false
@@ -127,55 +148,92 @@ func pythonNonFinite(raw []byte) ([]byte, bool) {
 			}
 			continue
 		}
-		switch {
-		case c == '"':
+		if c == '"' {
 			inString = true
-			out.WriteByte(c)
-		case bytes.HasPrefix(raw[i:], []byte("NaN")):
-			out.Write(jsonString(nanToken))
-			i += 2
-			found = true
-		case bytes.HasPrefix(raw[i:], []byte("Infinity")):
-			out.Write(jsonString(infToken))
-			i += 7
-			found = true
-		case bytes.HasPrefix(raw[i:], []byte("-Infinity")):
-			out.Write(jsonString(negInfToken))
-			i += 8
-			found = true
-		default:
-			out.WriteByte(c)
 		}
+		k := -1
+		for j, tok := range nonFiniteTokens {
+			if bytes.HasPrefix(raw[i:], []byte(tok)) && !word(i-1) && !word(i+len(tok)) {
+				k = j
+			}
+		}
+		if k < 0 {
+			out.WriteByte(c)
+			continue
+		}
+		out.WriteString(marks[k])
+		i += len(nonFiniteTokens[k]) - 1
+		found = true
 	}
-	return out.Bytes(), found
+	return out.Bytes(), marks, found
 }
 
-func jsonString(s string) []byte {
-	b, _ := json.Marshal(s)
-	return b
-}
-
-func replaceNonFinite(v any) any {
+// floats returns v (as parseOrderedStrict decodes it) with the marks
+// replaced by float64 values.
+func (m nonFiniteMarks) floats(v any) any {
 	switch x := v.(type) {
 	case jsonObject:
 		for i := range x {
-			x[i].Value = replaceNonFinite(x[i].Value)
+			x[i].Value = m.floats(x[i].Value)
 		}
 	case []any:
 		for i := range x {
-			x[i] = replaceNonFinite(x[i])
+			x[i] = m.floats(x[i])
 		}
-	case string:
-		switch x {
-		case nanToken:
-			return math.NaN()
-		case infToken:
-			return math.Inf(1)
-		case negInfToken:
-			return math.Inf(-1)
+	case json.Number:
+		if f, ok := m.float(x); ok {
+			return f
 		}
 	}
 	return v
+}
+
+// float returns the value n stands for, if it is one of the marks.
+func (m nonFiniteMarks) float(n json.Number) (float64, bool) {
+	for i, mark := range m {
+		if string(n) == mark {
+			return nonFiniteFloats[i], true
+		}
+	}
+	return 0, false
+}
+
+var rawMessageType = reflect.TypeFor[json.RawMessage]()
+
+// restore puts the original tokens back into the json.RawMessage values
+// in v, which json.Unmarshal filled.
+func (m nonFiniteMarks) restore(v reflect.Value) {
+	if v.Type() == rawMessageType {
+		b := v.Bytes()
+		for i, mark := range m {
+			b = bytes.ReplaceAll(b, []byte(mark), []byte(nonFiniteTokens[i]))
+		}
+		v.SetBytes(b)
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if !v.IsNil() {
+			m.restore(v.Elem())
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() {
+				m.restore(v.Field(i))
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			m.restore(v.Index(i))
+		}
+	case reflect.Map:
+		for it := v.MapRange(); it.Next(); {
+			e := reflect.New(v.Type().Elem()).Elem()
+			e.Set(it.Value())
+			m.restore(e)
+			v.SetMapIndex(it.Key(), e)
+		}
+	}
 }
 
 func parseOrderedValue(dec *json.Decoder) (any, error) {

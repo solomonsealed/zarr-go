@@ -114,6 +114,7 @@ func FuzzPythonJSON(f *testing.F) {
 		f.Add(d)
 	}
 	f.Add([]byte(`{"n": NaN, "i": [Infinity, -Infinity], "s": "é😀\u007f\u0000", "x": 1e400, "y": -0.0, "z": 12345678901234567890, "w": -0, "a": 1, "a": 2}`))
+	f.Add([]byte(`{"n": [NaN,-Infinity], "s": "\u0000zarr:NaN", "m": 1E+999999990, "t": {"\u0000zarr:Infinity": Infinity}}`))
 	f.Fuzz(func(t *testing.T, doc []byte) {
 		v, err := parseOrdered(doc)
 		if err != nil {
