@@ -11,7 +11,7 @@ import (
 
 var (
 	randomCases = flag.Int("zarr.cases", 60, "number of random cases in TestRandomCases")
-	randomSeed  = flag.Int64("zarr.seed", 1, "seed of TestRandomCases and TestAttributeJSON")
+	randomSeed  = flag.Int64("zarr.seed", 1, "seed of TestRandomCases, TestAttributeJSON and TestDatetimeConversions")
 )
 
 // TestRandomCases combines data types, codec chains, sharding, grids,

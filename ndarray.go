@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"math/bits"
 	"reflect"
 	"strings"
@@ -413,6 +414,8 @@ func (n *NDArray) Field(name string) (*NDArray, error) {
 
 // Times returns the elements of a datetime64 array as times (UTC);
 // NaT becomes the zero time. Calendar units ("Y", "M") are supported.
+// Units below a nanosecond are rounded down to the nanosecond, as NumPy
+// casts them; times beyond about 146 billion years from 1970 are refused.
 func (n *NDArray) Times() ([]time.Time, error) {
 	if n.DataType.Kind != KindDatetime {
 		return nil, fmt.Errorf("zarr: Times on a %s array", n.DataType.Name)
@@ -428,75 +431,132 @@ func (n *NDArray) Times() ([]time.Time, error) {
 		}
 		t, err := datetimeToTime(v, n.DataType)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("zarr: element %d: %w", i, err)
 		}
 		out[i] = t
 	}
 	return out, nil
 }
 
-var unitDurations = map[string]time.Duration{
-	"W": 7 * 24 * time.Hour, "D": 24 * time.Hour, "h": time.Hour, "m": time.Minute, "s": time.Second,
-	"ms": time.Millisecond, "us": time.Microsecond, "μs": time.Microsecond, "ns": time.Nanosecond,
+// unitLength returns the length of a unit of a second or more in seconds
+// (secs), or the number of a shorter unit in a second (per); both are 0
+// for calendar and generic units.
+func unitLength(u string) (secs, per int64) {
+	switch u {
+	case "W":
+		return 7 * 86400, 0
+	case "D":
+		return 86400, 0
+	case "h":
+		return 3600, 0
+	case "m":
+		return 60, 0
+	case "s":
+		return 1, 0
+	case "ms":
+		return 0, 1e3
+	case "us", "μs":
+		return 0, 1e6
+	case "ns":
+		return 0, 1e9
+	case "ps":
+		return 0, 1e12
+	case "fs":
+		return 0, 1e15
+	case "as":
+		return 0, 1e18
+	}
+	return 0, 0
+}
+
+// maxUnixSeconds bounds the times converted (about 146 billion years
+// either side of 1970), within which time.Time computes dates correctly.
+const maxUnixSeconds = 1 << 62
+
+// timeUnitName names a datetime or timedelta unit with its scale factor,
+// as NumPy does ("ps", "2s").
+func timeUnitName(dt DataType) string {
+	if dt.ScaleFactor > 1 {
+		return fmt.Sprintf("%d%s", dt.ScaleFactor, dt.Unit)
+	}
+	return dt.Unit
 }
 
 func datetimeToTime(v int64, dt DataType) (time.Time, error) {
-	v *= int64(dt.ScaleFactor)
-	epoch := time.Unix(0, 0).UTC()
-	switch dt.Unit {
-	case "Y":
-		return epoch.AddDate(int(v), 0, 0), nil
-	case "M":
-		return epoch.AddDate(0, int(v), 0), nil
-	case "ps", "fs", "as":
-		div := map[string]int64{"ps": 1e3, "fs": 1e6, "as": 1e9}[dt.Unit]
-		return time.Unix(0, v/div).UTC(), nil
+	scale, u := int64(dt.ScaleFactor), dt.Unit
+	secs, per := unitLength(u)
+	outside := func() error {
+		return fmt.Errorf("count %d in units of %s is outside the times converted (about 146 billion years either side of 1970)", v, timeUnitName(dt))
 	}
-	d, ok := unitDurations[dt.Unit]
-	if !ok {
-		return time.Time{}, fmt.Errorf("%w: datetime unit %q", ErrUnsupported, dt.Unit)
+	switch {
+	case u == "Y" || u == "M":
+		n, ok := mulInt64(v, scale)
+		years, months := n, int64(0)
+		if u == "M" {
+			years, months = floorDiv(n, 12), floorMod(n, 12)
+		}
+		if !ok || years < -maxUnixSeconds/(366*86400) || years > maxUnixSeconds/(366*86400) {
+			return time.Time{}, outside()
+		}
+		return time.Date(1970+int(years), time.Month(months+1), 1, 0, 0, 0, 0, time.UTC), nil
+	case secs > 0:
+		n, ok := mulInt64(v, scale)
+		sec, ok2 := mulInt64(n, secs)
+		if !ok || !ok2 || sec < -maxUnixSeconds || sec > maxUnixSeconds {
+			return time.Time{}, outside()
+		}
+		return time.Unix(sec, 0).UTC(), nil
+	case per > 0:
+		sec, rem, ok := mulAddDivMod(v, scale, 0, per)
+		if !ok || sec < -maxUnixSeconds || sec > maxUnixSeconds {
+			return time.Time{}, outside()
+		}
+		// rem is in [0, per): rounding down to nanoseconds floors.
+		if per <= 1e9 {
+			return time.Unix(sec, rem*(1e9/per)).UTC(), nil
+		}
+		return time.Unix(sec, rem/(per/1e9)).UTC(), nil
 	}
-	if d >= time.Second {
-		return time.Unix(v*int64(d/time.Second), 0).UTC(), nil
-	}
-	per := int64(time.Second / d)
-	sec, rem := v/per, v%per
-	if rem < 0 {
-		sec, rem = sec-1, rem+per
-	}
-	return time.Unix(sec, rem*int64(d)).UTC(), nil
+	return time.Time{}, fmt.Errorf("%w: datetime unit %q", ErrUnsupported, dt.Unit)
 }
 
+// timeToDatetime returns the count of dt's units from 1970 to t, rounded
+// down as NumPy converts times between units. A count beyond int64, or
+// equal to NaT's, is an error.
 func timeToDatetime(t time.Time, dt DataType) (int64, error) {
 	if t.IsZero() {
 		return math.MinInt64, nil
 	}
 	t = t.UTC()
+	scale, u := int64(dt.ScaleFactor), dt.Unit
+	secs, per := unitLength(u)
 	var v int64
-	switch dt.Unit {
-	case "Y":
-		v = int64(t.Year() - 1970)
-	case "M":
-		v = int64(t.Year()-1970)*12 + int64(t.Month()-1)
-	case "ps", "fs", "as":
-		mul := map[string]int64{"ps": 1e3, "fs": 1e6, "as": 1e9}[dt.Unit]
-		v = t.UnixNano() * mul
-	default:
-		d, ok := unitDurations[dt.Unit]
-		if !ok {
-			return 0, fmt.Errorf("%w: datetime unit %q", ErrUnsupported, dt.Unit)
-		}
-		if d >= time.Second {
-			v = t.Unix() / int64(d/time.Second)
-			if t.Unix()%int64(d/time.Second) < 0 {
-				v--
-			}
+	switch {
+	case u == "Y":
+		v = floorDiv(int64(t.Year())-1970, scale)
+	case u == "M":
+		v = floorDiv((int64(t.Year())-1970)*12+int64(t.Month()-1), scale)
+	case secs > 0:
+		v = floorDiv(floorDiv(t.Unix(), secs), scale)
+	case per > 0:
+		ns := int64(t.Nanosecond())
+		var sub int64 // the units in t's fraction of a second
+		if per <= 1e9 {
+			sub = ns / (1e9 / per)
 		} else {
-			per := int64(time.Second / d)
-			v = t.Unix()*per + int64(t.Nanosecond())/int64(d)
+			sub = ns * (per / 1e9)
 		}
+		var ok bool
+		if v, _, ok = mulAddDivMod(t.Unix(), per, sub, scale); !ok {
+			return 0, fmt.Errorf("time %s is too far from 1970 for units of %s", t.Format(time.RFC3339Nano), timeUnitName(dt))
+		}
+	default:
+		return 0, fmt.Errorf("%w: datetime unit %q", ErrUnsupported, dt.Unit)
 	}
-	return v / int64(dt.ScaleFactor), nil
+	if v == math.MinInt64 {
+		return 0, fmt.Errorf("time %s in units of %s is NaT's count", t.Format(time.RFC3339Nano), timeUnitName(dt))
+	}
+	return v, nil
 }
 
 // Float64s returns the elements of a real numeric or bool array converted to
@@ -629,8 +689,10 @@ func FromStrings(shape []uint64, values []string) (*NDArray, error) {
 //     (including named types); values must be representable (integers in
 //     range and integral, or rounded to nearest-even for narrow floats)
 //   - complex types: []complex64 or []complex128 (or real slices)
-//   - numpy.datetime64: []int64 counts or []time.Time (zero time is NaT);
-//     numpy.timedelta64: []int64 counts or []time.Duration
+//   - numpy.datetime64: []int64 counts or []time.Time (zero time is NaT),
+//     rounded down to the unit as NumPy casts them; numpy.timedelta64:
+//     []int64 counts or []time.Duration (exact multiples of the unit).
+//     Counts beyond int64, or equal to NaT's, are refused.
 //   - string, fixed_length_utf32: []string; null_terminated_bytes,
 //     raw_bytes, rN, bytes: [][]byte or []string
 //   - struct: []map[string]any (missing fields are zero) or [][]byte of
@@ -803,16 +865,95 @@ func setElement(b []byte, dt DataType, v reflect.Value) error {
 	return fmt.Errorf("%w: values of %s", ErrUnsupported, dt.Name)
 }
 
+// durationToCount returns d as a count of dt's units, which must divide
+// it exactly.
 func durationToCount(d time.Duration, dt DataType) (int64, error) {
-	unit, ok := unitDurations[dt.Unit]
-	if !ok {
+	// A unit is num/den nanoseconds.
+	num, den := int64(0), int64(1)
+	switch secs, per := unitLength(dt.Unit); {
+	case secs > 0:
+		num = secs * 1e9
+	case per > 0 && per <= 1e9:
+		num = 1e9 / per
+	case per > 0:
+		num, den = 1, per/1e9
+	default:
 		return 0, fmt.Errorf("%w: timedelta unit %q from a Duration", ErrUnsupported, dt.Unit)
 	}
-	step := unit * time.Duration(dt.ScaleFactor)
-	if d%step != 0 {
-		return 0, fmt.Errorf("duration %v is not a multiple of %d%s", d, dt.ScaleFactor, dt.Unit)
+	x, ok := mulInt64(int64(d), den) // d in units of 1/den ns
+	if !ok {
+		return 0, fmt.Errorf("duration %v is too long for units of %s", d, timeUnitName(dt))
 	}
-	return int64(d / step), nil
+	step, ok := mulInt64(num, int64(dt.ScaleFactor))
+	if x == 0 {
+		return 0, nil
+	}
+	if !ok || x%step != 0 { // a step beyond int64 divides only 0
+		return 0, fmt.Errorf("duration %v is not a multiple of %s", d, timeUnitName(dt))
+	}
+	if x/step == math.MinInt64 {
+		return 0, fmt.Errorf("duration %v in units of %s is NaT's count", d, timeUnitName(dt))
+	}
+	return x / step, nil
+}
+
+// mulInt64 returns a*b, or false if it overflows int64.
+func mulInt64(a, b int64) (int64, bool) {
+	abs := func(x int64) uint64 {
+		if x < 0 {
+			return uint64(-x) // -MinInt64 wraps to MinInt64, whose uint64 is 2^63
+		}
+		return uint64(x)
+	}
+	hi, lo := bits.Mul64(abs(a), abs(b))
+	switch {
+	case hi != 0:
+		return 0, false
+	case (a < 0) != (b < 0):
+		if lo > 1<<63 {
+			return 0, false
+		}
+		return int64(-lo), true
+	case lo > math.MaxInt64:
+		return 0, false
+	}
+	return int64(lo), true
+}
+
+// mulAddDivMod returns floor((a*b + c) / d) and the remainder, in [0, d),
+// for d > 0, or false if the quotient overflows int64. a*b + c may
+// overflow: then it is computed with math/big.
+func mulAddDivMod(a, b, c, d int64) (q, r int64, ok bool) {
+	if p, ok := mulInt64(a, b); ok {
+		if s := p + c; (c >= 0) == (s >= p) {
+			return floorDiv(s, d), floorMod(s, d), true
+		}
+	}
+	x, m := new(big.Int).Mul(big.NewInt(a), big.NewInt(b)), new(big.Int)
+	x.Add(x, big.NewInt(c))
+	x.DivMod(x, big.NewInt(d), m) // Euclidean: m >= 0
+	if !x.IsInt64() {
+		return 0, 0, false
+	}
+	return x.Int64(), m.Int64(), true
+}
+
+// floorDiv returns a/b rounded down, for b > 0.
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	if a%b < 0 {
+		q--
+	}
+	return q
+}
+
+// floorMod returns a mod b in [0, b), for b > 0.
+func floorMod(a, b int64) int64 {
+	r := a % b
+	if r < 0 {
+		r += b
+	}
+	return r
 }
 
 func numberOf(v reflect.Value) (float64, bool) {

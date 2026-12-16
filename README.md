@@ -176,6 +176,9 @@ calls to clear the path, as zarr-python does.
 converts datetimes. To build arrays, `FromSlice` takes any Go numeric slice
 (named types such as `type Celsius float32` included) and `FromValues` covers
 every data type, e.g. `[]time.Time` for datetimes or `[]float64` for bfloat16.
+Times and datetime counts convert as NumPy casts between units, rounding down
+(before 1970 and with scale factors too); a count beyond int64, or equal to
+NaT's, is refused instead of wrapping.
 
 ## Other storage systems
 
