@@ -268,7 +268,7 @@ func TestZipStoreErrors(t *testing.T) {
 	if err := zs.Close(); !errors.Is(err, errInjected) || !w.closed {
 		t.Errorf("Close = %v, closed %v", err, w.closed)
 	}
-	if err := zs.Close(); err != nil {
-		t.Errorf("second Close = %v", err)
+	if err := zs.Close(); !errors.Is(err, errInjected) {
+		t.Errorf("second Close = %v, want the first one's error", err)
 	}
 }

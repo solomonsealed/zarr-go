@@ -11,8 +11,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 )
@@ -207,6 +210,189 @@ func TestZipStoreWriteAndReopen(t *testing.T) {
 
 // TestZipStoreEntries reads stored and deflated entries, whole and in
 // ranges, and checks how entry names map to keys.
+// A closed ZipStore refuses every call with fs.ErrClosed, whether it was
+// created to write an archive, opened from a file or read from an
+// io.ReaderAt; closing it again returns what the first Close returned.
+func TestZipStoreClosed(t *testing.T) {
+	ctx := context.Background()
+	zpath := filepath.Join(t.TempDir(), "a.zip")
+	written, err := CreateZipStore(zpath)
+	must(t, err)
+	must(t, written.Set(ctx, "k", []byte("one")))
+	must(t, written.Close())
+	opened, err := OpenZipStore(zpath)
+	must(t, err)
+	must(t, opened.Close())
+	data, err := os.ReadFile(zpath)
+	must(t, err)
+	reader, err := NewZipStoreReader(bytes.NewReader(data), int64(len(data)))
+	must(t, err)
+	must(t, reader.Close())
+	for name, s := range map[string]*ZipStore{"written": written, "opened": opened, "reader": reader} {
+		closed := func(what string, err error) {
+			t.Helper()
+			if !errors.Is(err, fs.ErrClosed) {
+				t.Errorf("%s: %s after Close: %v", name, what, err)
+			}
+		}
+		closed("Set", s.Set(ctx, "k", []byte("two")))
+		closed("Delete", s.Delete(ctx, "k"))
+		for _, key := range []string{"k", "missing"} {
+			_, _, err := s.Get(ctx, key, ByteRange{})
+			closed("Get "+key, err)
+		}
+		_, err := s.List(ctx, "")
+		closed("List", err)
+		_, err = s.ListDir(ctx, "")
+		closed("ListDir", err)
+		if err := s.Close(); err != nil {
+			t.Errorf("%s: second Close: %v", name, err)
+		}
+	}
+	z, err := OpenZipStore(zpath)
+	must(t, err)
+	defer z.Close()
+	if v, ok, err := z.Get(ctx, "k", ByteRange{}); string(v) != "one" || !ok || err != nil {
+		t.Errorf("reopened: %q, %v, %v", v, ok, err)
+	}
+}
+
+// CreateZipStore leaves a file at its path as it was until Close has
+// written the whole archive beside it, and a Close that fails leaves it
+// too.
+func TestZipStoreReplace(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	zpath := filepath.Join(dir, "a.zip")
+	create := func(path, v string) *ZipStore {
+		t.Helper()
+		z, err := CreateZipStore(path)
+		must(t, err)
+		must(t, z.Set(ctx, "k", []byte(v)))
+		return z
+	}
+	stored := func() string {
+		z, err := OpenZipStore(zpath)
+		if err != nil {
+			return err.Error()
+		}
+		defer z.Close()
+		v, _, err := z.Get(ctx, "k", ByteRange{})
+		if err != nil {
+			return err.Error()
+		}
+		return string(v)
+	}
+	left := func(want ...string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		must(t, err)
+		var names []string
+		for _, e := range entries {
+			name := e.Name()
+			if isTempName(name) {
+				name = "temporary"
+			}
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		if !slices.Equal(names, want) {
+			t.Errorf("left %v, want %v", names, want)
+		}
+	}
+	must(t, create(zpath, "one").Close())
+	z := create(zpath, "two")
+	if got := stored(); got != "one" {
+		t.Errorf("before Close: %s", got)
+	}
+	left("a.zip", "temporary")
+	must(t, z.Close())
+	if got := stored(); got != "two" {
+		t.Errorf("after Close: %s", got)
+	}
+	left("a.zip")
+	if fi, err := os.Stat(zpath); err != nil {
+		t.Error(err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644 {
+		t.Errorf("archive mode %v", fi.Mode())
+	}
+
+	// Writing the archive fails: the old one stays, and the temporary
+	// file is removed.
+	z = create(zpath, "three")
+	z.out.Close()
+	if err := z.Close(); err == nil {
+		t.Error("Close writing to a closed file succeeded")
+	}
+	if got := stored(); got != "two" {
+		t.Errorf("after a failed Close: %s", got)
+	}
+	left("a.zip")
+
+	// A directory at the path: refused at once, or by Close if it
+	// appears later, leaving no temporary file.
+	busy := filepath.Join(dir, "busy.zip")
+	must(t, os.MkdirAll(filepath.Join(busy, "x"), 0o755))
+	if _, err := CreateZipStore(busy); err == nil {
+		t.Error("CreateZipStore over a directory accepted")
+	}
+	left("a.zip", "busy.zip")
+	late := filepath.Join(dir, "late.zip")
+	z = create(late, "one")
+	must(t, os.MkdirAll(filepath.Join(late, "x"), 0o755))
+	if err := z.Close(); err == nil {
+		t.Error("Close over a directory succeeded")
+	}
+	left("a.zip", "busy.zip", "late.zip")
+}
+
+// Close waits for writes in progress: each write either is in the archive
+// or fails with fs.ErrClosed.
+func TestZipStoreCloseWhileWriting(t *testing.T) {
+	ctx := context.Background()
+	zpath := filepath.Join(t.TempDir(), "a.zip")
+	z, err := CreateZipStore(zpath)
+	must(t, err)
+	var writes atomic.Int64
+	var wg sync.WaitGroup
+	done := make([][]string, 8)
+	for w := range done {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 20000 {
+				key := fmt.Sprintf("w%d/%d", w, i)
+				err := z.Set(ctx, key, []byte(key))
+				if errors.Is(err, fs.ErrClosed) {
+					return
+				}
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				done[w] = append(done[w], key)
+				writes.Add(1)
+			}
+		}()
+	}
+	for writes.Load() < 1000 {
+		runtime.Gosched()
+	}
+	must(t, z.Close())
+	wg.Wait()
+	var want []string
+	for _, keys := range done {
+		want = append(want, keys...)
+	}
+	slices.Sort(want)
+	r, err := OpenZipStore(zpath)
+	must(t, err)
+	defer r.Close()
+	if got, err := r.List(ctx, ""); err != nil || !slices.Equal(got, want) {
+		t.Errorf("the archive holds %d keys (%v), %d writes succeeded", len(got), err, len(want))
+	}
+}
+
 func TestZipStoreEntries(t *testing.T) {
 	ctx := context.Background()
 	var buf bytes.Buffer
