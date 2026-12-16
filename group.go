@@ -140,6 +140,9 @@ func readNode(ctx context.Context, store Store, p string, format int) (*nodeDocs
 
 // Open opens the array or group at path.
 func Open(ctx context.Context, store Store, p string, opts *Options) (Node, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p, err := normalizePath(p)
 	if err != nil {
 		return nil, err
@@ -163,6 +166,9 @@ func openNode(ctx context.Context, store Store, p string, n *nodeDocs, opts *Opt
 
 // OpenArray opens the array at path in store.
 func OpenArray(ctx context.Context, store Store, p string, opts *Options) (*Array, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	node, err := Open(ctx, store, p, opts)
 	if err != nil {
 		return nil, err
@@ -177,6 +183,9 @@ func OpenArray(ctx context.Context, store Store, p string, opts *Options) (*Arra
 // OpenGroup opens the group at path in store, using its consolidated
 // metadata if it has any.
 func OpenGroup(ctx context.Context, store Store, p string, opts *Options) (*Group, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	node, err := Open(ctx, store, p, opts)
 	if err != nil {
 		return nil, err
@@ -309,6 +318,9 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 // Zarr format (Open finds either), and with consolidated metadata, only
 // nodes it lists are found.
 func (g *Group) Member(ctx context.Context, name string) (Node, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	name, full, err := g.memberPath(name)
 	if err != nil {
 		return nil, err
@@ -358,6 +370,9 @@ func (g *Group) memberPath(name string) (rel, full string, err error) {
 
 // OpenArray opens a member array.
 func (g *Group) OpenArray(ctx context.Context, name string) (*Array, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	n, err := g.Member(ctx, name)
 	if err != nil {
 		return nil, err
@@ -371,6 +386,9 @@ func (g *Group) OpenArray(ctx context.Context, name string) (*Array, error) {
 
 // OpenGroup opens a member group.
 func (g *Group) OpenGroup(ctx context.Context, name string) (*Group, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	n, err := g.Member(ctx, name)
 	if err != nil {
 		return nil, err
@@ -387,6 +405,9 @@ func (g *Group) OpenGroup(ctx context.Context, name string) (*Group, error) {
 // metadata of the group's format (implicit groups, nodes of the other
 // format) are skipped, as in zarr-python.
 func (g *Group) MemberNames(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if g.consolidated != nil {
 		var out []string
 		for k, e := range g.consolidated {
@@ -415,6 +436,9 @@ func (g *Group) MemberNames(ctx context.Context) ([]string, error) {
 		case "zarr.json", ".zattrs", ".zgroup", ".zarray", ".zmetadata":
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, err := readNode(ctx, g.store, joinKey(g.path, n), g.format); err == nil {
 			out = append(out, n)
 		} else if !errors.Is(err, ErrNotFound) {
@@ -426,6 +450,9 @@ func (g *Group) MemberNames(ctx context.Context) ([]string, error) {
 
 // Members opens the group's children.
 func (g *Group) Members(ctx context.Context) ([]Node, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	names, err := g.MemberNames(ctx)
 	if err != nil {
 		return nil, err
@@ -444,6 +471,9 @@ func (g *Group) Members(ctx context.Context) ([]Node, error) {
 // Walk visits every descendant of the group (depth first, sorted by name)
 // with its path relative to the group.
 func (g *Group) Walk(ctx context.Context, fn func(rel string, n Node) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var walk func(sub *Group, prefix string) error
 	walk = func(sub *Group, prefix string) error {
 		nodes, err := sub.Members(ctx)
@@ -451,6 +481,9 @@ func (g *Group) Walk(ctx context.Context, fn func(rel string, n Node) error) err
 			return err
 		}
 		for _, n := range nodes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			rel := joinKey(prefix, path.Base(n.Path()))
 			if err := fn(rel, n); err != nil {
 				return err
@@ -527,6 +560,9 @@ func groupExtraFields(doc jsonObject) (jsonObject, error) {
 
 // CreateGroup creates a group at path (and any missing parent groups).
 func CreateGroup(ctx context.Context, store WritableStore, p string, spec GroupSpec, opts *CreateOptions) (*Group, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p, err := normalizePath(p)
 	if err != nil {
 		return nil, err
@@ -556,6 +592,9 @@ func CreateGroup(ctx context.Context, store WritableStore, p string, spec GroupS
 
 // CreateArray creates an array at path (and any missing parent groups).
 func CreateArray(ctx context.Context, store WritableStore, p string, spec ArraySpec, opts *CreateOptions) (*Array, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p, err := normalizePath(p)
 	if err != nil {
 		return nil, err
@@ -579,6 +618,9 @@ func CreateArray(ctx context.Context, store WritableStore, p string, spec ArrayS
 
 // CreateGroup creates a member group.
 func (g *Group) CreateGroup(ctx context.Context, name string, spec GroupSpec, opts *CreateOptions) (*Group, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ws, ok := g.store.(WritableStore)
 	if !ok {
 		return nil, ErrReadOnly
@@ -595,6 +637,9 @@ func (g *Group) CreateGroup(ctx context.Context, name string, spec GroupSpec, op
 
 // CreateArray creates a member array.
 func (g *Group) CreateArray(ctx context.Context, name string, spec ArraySpec, opts *CreateOptions) (*Array, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ws, ok := g.store.(WritableStore)
 	if !ok {
 		return nil, ErrReadOnly
@@ -611,6 +656,9 @@ func (g *Group) CreateArray(ctx context.Context, name string, spec ArraySpec, op
 
 // SetAttributes replaces the group's attributes.
 func (g *Group) SetAttributes(ctx context.Context, attrs map[string]any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ws, ok := g.store.(WritableStore)
 	if !ok {
 		return ErrReadOnly
@@ -642,6 +690,9 @@ func (g *Group) SetAttributes(ctx context.Context, attrs map[string]any) error {
 // SetAttributes replaces the array's attributes (for arrays opened from a
 // writable store).
 func (a *Array) SetAttributes(ctx context.Context, attrs map[string]any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ws, ok := a.store.(WritableStore)
@@ -817,6 +868,9 @@ func deleteNode(ctx context.Context, store WritableStore, p string) error {
 // a group opened with consolidated metadata lists only the members it
 // held, none if it held none.
 func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*Group, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p, err := normalizePath(p)
 	if err != nil {
 		return nil, err

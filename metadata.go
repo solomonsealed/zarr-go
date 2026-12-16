@@ -10,6 +10,11 @@
 // Lower down, NewArray opens an array from its metadata and a ChunkSource,
 // which is how the icechunk-go package serves arrays from Icechunk
 // repositories.
+//
+// Every call taking a context.Context fails with the context's error once
+// it is done, before doing anything, even when there is nothing to do;
+// canceled part way, it stops before its next chunk, key, document or
+// node. The README describes what such a call leaves in the store.
 package zarr
 
 import (

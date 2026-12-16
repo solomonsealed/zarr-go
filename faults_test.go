@@ -427,6 +427,37 @@ func checkFault(t *testing.T, c faultCase, mode faultMode, at int, o *Options, t
 	}
 }
 
+// A call canceled part way stops at its next step even when the store
+// does not look at the context: Walk before the next node, MemberNames
+// before reading the next entry.
+func TestCanceledPartWay(t *testing.T) {
+	tree := faultTree(t)
+	bg := context.Background()
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	g, err := OpenGroup(bg, storeOf(tree), "g", nil)
+	must(t, err)
+	var visited []string
+	err = g.Walk(ctx, func(rel string, _ Node) error {
+		visited = append(visited, rel)
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || len(visited) != 1 {
+		t.Errorf("Walk canceled at the first node: %v, visited %v", err, visited)
+	}
+
+	ctx, cancel = context.WithCancel(bg)
+	defer cancel()
+	s := &faultStore{MemoryStore: storeOf(tree), mode: cancelUnseen}
+	g, err = OpenGroup(bg, s, "g", nil)
+	must(t, err)
+	s.at, s.cancel = s.calls+1, cancel // canceled while listing
+	if names, err := g.MemberNames(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("MemberNames canceled while listing: %v, %v", names, err)
+	}
+}
+
 // diffKeys lists the keys whose values differ.
 func diffKeys(got, want map[string]string) []string {
 	var out []string
@@ -446,35 +477,108 @@ func diffKeys(got, want map[string]string) []string {
 	return out
 }
 
-// Reads and writes with a context that is done fail, even on a store that
-// does not look at it: they used to skip chunks and return the fill value,
-// or leave a resize half done, without an error.
+// Every call taking a context fails with its error once the context is
+// done, before anything else: even with nothing to do, with arguments it
+// would refuse or take long to plan, and on stores that do not look at
+// the context (MemoryStore, LocalStore). The store is left as it was.
+// Reads and writes used to skip chunks and return the fill value, or
+// leave a resize half done, without an error.
 func TestCanceledContext(t *testing.T) {
-	ctx := context.Background()
-	s := NewMemoryStore()
-	a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{4}, ChunkShape: []uint64{1}, DataType: "int32"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Set(ctx, seqInt32(4)); err != nil {
-		t.Fatal(err)
-	}
-	done, cancel := context.WithCancel(ctx)
+	bg := context.Background()
+	done, cancel := context.WithCancel(bg)
 	cancel()
-	for name, op := range map[string]func() error{
-		"ReadAll":   func() error { _, err := a.ReadAll(done); return err },
-		"ReadChunk": func() error { _, err := a.ReadChunk(done, []uint64{0}); return err },
-		"Set":       func() error { return a.Set(done, seqInt32(4)) },
-		"Resize":    func() error { return a.Resize(done, []uint64{1}) },
-	} {
-		for range 20 { // the pool used to admit some tasks, at random
-			if err := op(); !errors.Is(err, context.Canceled) {
-				t.Errorf("%s: %v", name, err)
-				break
-			}
+	for _, format := range []int{3, 2} {
+		for _, kind := range []string{"memory", "local"} {
+			t.Run(fmt.Sprintf("v%d/%s", format, kind), func(t *testing.T) {
+				var s interface {
+					WritableStore
+					ListableStore
+				}
+				if s = NewMemoryStore(); kind == "local" {
+					s = NewLocalStore(t.TempDir())
+				}
+				snapshot := func() map[string]string {
+					keys, err := s.List(bg, "")
+					must(t, err)
+					out := map[string]string{}
+					for _, k := range keys {
+						v, _, err := s.Get(bg, k, ByteRange{})
+						must(t, err)
+						out[k] = string(v)
+					}
+					return out
+				}
+				dt := map[int]string{3: "int32", 2: "<i4"}[format]
+				g, err := CreateGroup(bg, s, "", GroupSpec{ZarrFormat: format}, nil)
+				must(t, err)
+				a, err := CreateArray(bg, s, "a", ArraySpec{ZarrFormat: format, Shape: []uint64{4}, ChunkShape: []uint64{1}, DataType: dt}, nil)
+				must(t, err)
+				must(t, a.Set(bg, seqInt32(4)))
+				// 2^62 elements: reading them all is refused as too large,
+				// unless the context is checked first.
+				huge, err := CreateArray(bg, s, "huge", ArraySpec{ZarrFormat: format, Shape: []uint64{1 << 62}, ChunkShape: []uint64{1 << 20}, DataType: dt}, nil)
+				must(t, err)
+				empty := seqInt32(0)
+				noMask, _ := FromSlice([]uint64{4}, make([]bool, 4))
+				overwrite := &CreateOptions{Overwrite: true}
+				spec := ArraySpec{ZarrFormat: format, Shape: []uint64{1}, DataType: dt}
+				before := snapshot()
+				for name, op := range map[string]func() error{
+					"Get":                 func() error { _, err := a.Get(done); return err },
+					"Get/empty":           func() error { _, err := a.Get(done, Slice(0, 0)); return err },
+					"Get/out of bounds":   func() error { _, err := a.Get(done, Index(9)); return err },
+					"Get/huge":            func() error { _, err := huge.Get(done); return err },
+					"Read/empty":          func() error { _, err := a.Read(done, []uint64{0}, []uint64{0}); return err },
+					"ReadAll":             func() error { _, err := a.ReadAll(done); return err },
+					"GetCoordinates/none": func() error { _, err := a.GetCoordinates(done, []int64{}); return err },
+					"GetMask/none":        func() error { _, err := a.GetMask(done, noMask); return err },
+					"GetBlocks/empty":     func() error { _, err := a.GetBlocks(done, Slice(0, 0)); return err },
+					"ReadChunk":           func() error { _, err := a.ReadChunk(done, []uint64{0}); return err },
+					"Open":                func() error { _, err := Open(done, s, "a", nil); return err },
+					"OpenArray":           func() error { _, err := OpenArray(done, s, "a", nil); return err },
+					"OpenGroup":           func() error { _, err := OpenGroup(done, s, "", nil); return err },
+					"Group.Member":        func() error { _, err := g.Member(done, "a"); return err },
+					"Group.OpenArray":     func() error { _, err := g.OpenArray(done, "a"); return err },
+					"Group.OpenGroup":     func() error { _, err := g.OpenGroup(done, "missing"); return err },
+					"MemberNames":         func() error { _, err := g.MemberNames(done); return err },
+					"Members":             func() error { _, err := g.Members(done); return err },
+					"Walk":                func() error { return g.Walk(done, func(string, Node) error { return nil }) },
+					"Set":                 func() error { return a.Set(done, seqInt32(4)) },
+					"Set/empty":           func() error { return a.Set(done, empty, Slice(0, 0)) },
+					"Write/empty":         func() error { return a.Write(done, []uint64{0}, empty) },
+					"SetCoordinates/none": func() error { return a.SetCoordinates(done, empty, []int64{}) },
+					"SetMask/none":        func() error { return a.SetMask(done, empty, noMask) },
+					"SetBlocks/empty":     func() error { return a.SetBlocks(done, empty, Slice(0, 0)) },
+					"Resize/same":         func() error { return a.Resize(done, []uint64{4}) },
+					"Resize":              func() error { return a.Resize(done, []uint64{1}) },
+					"Append/empty":        func() error { return a.Append(done, empty, 0) },
+					"Append":              func() error { return a.Append(done, seqInt32(2), 0) },
+					"Array.SetAttributes": func() error { return a.SetAttributes(done, map[string]any{"x": 1}) },
+					"Group.SetAttributes": func() error { return g.SetAttributes(done, map[string]any{"x": 1}) },
+					"CreateGroup":         func() error { _, err := CreateGroup(done, s, "new", GroupSpec{ZarrFormat: format}, nil); return err },
+					"CreateGroup/over a": func() error {
+						_, err := CreateGroup(done, s, "a", GroupSpec{ZarrFormat: format}, overwrite)
+						return err
+					},
+					"CreateArray/over a":  func() error { _, err := CreateArray(done, s, "a", spec, overwrite); return err },
+					"Group.CreateGroup":   func() error { _, err := g.CreateGroup(done, "new", GroupSpec{}, nil); return err },
+					"Group.CreateArray":   func() error { _, err := g.CreateArray(done, "new", spec, nil); return err },
+					"ConsolidateMetadata": func() error { _, err := ConsolidateMetadata(done, s, ""); return err },
+				} {
+					for range 20 { // the pool used to admit some tasks, at random
+						if err := op(); !errors.Is(err, context.Canceled) {
+							t.Errorf("%s: %v", name, err)
+							break
+						}
+					}
+				}
+				if got := snapshot(); !maps.Equal(got, before) {
+					t.Errorf("store changed: %v", diffKeys(got, before))
+				}
+				if !slices.Equal(a.Shape(), []uint64{4}) {
+					t.Errorf("shape %v", a.Shape())
+				}
+			})
 		}
-	}
-	if !slices.Equal(a.Shape(), []uint64{4}) {
-		t.Errorf("shape %v", a.Shape())
 	}
 }
