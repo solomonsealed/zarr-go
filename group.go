@@ -30,9 +30,10 @@ type CreateOptions struct {
 	Options
 	// Overwrite deletes everything under the path first, whether or not a
 	// node is there, as zarr-python does (a store that cannot list loses
-	// only the node's metadata). Without it, creating over an existing
-	// node fails with ErrExists. Either way, a path inside an array is
-	// refused before anything is deleted.
+	// only the node's metadata, and a DirDeleter deletes what its DeleteDir
+	// does). Without it, creating over an existing node fails with
+	// ErrExists. Either way, a path inside an array is refused before
+	// anything is deleted.
 	Overwrite bool
 }
 
@@ -738,8 +739,16 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 	return nil
 }
 
-// deleteNode removes a node's metadata and, if the store can list, everything below it.
+// deleteNode removes a node's metadata and, if the store can list,
+// everything below it: zarr-python's Store.delete_dir, unless the store
+// has its own (DirDeleter).
 func deleteNode(ctx context.Context, store WritableStore, p string) error {
+	if dd, ok := store.(DirDeleter); ok {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return dd.DeleteDir(ctx, p)
+	}
 	for _, k := range []string{"zarr.json", ".zarray", ".zgroup", ".zattrs", ".zmetadata"} {
 		if err := ctx.Err(); err != nil {
 			return err

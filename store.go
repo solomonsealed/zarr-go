@@ -101,6 +101,17 @@ type WritableStore interface {
 	Delete(ctx context.Context, key string) error
 }
 
+// DirDeleter is a WritableStore that clears a path its own way, as
+// zarr-python's stores do with delete_dir. Creating a node with Overwrite
+// calls DeleteDir with the node's path ("" for the root, otherwise without
+// a trailing slash) in place of deleting the node's metadata and then
+// every key below the path. Icechunk's store, for one, deletes the node at
+// the path with everything below it, and nothing where no node is.
+type DirDeleter interface {
+	WritableStore
+	DeleteDir(ctx context.Context, prefix string) error
+}
+
 // ListableStore is a Store that can enumerate its keys.
 type ListableStore interface {
 	Store
