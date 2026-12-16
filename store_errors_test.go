@@ -67,6 +67,13 @@ func TestLocalStoreErrors(t *testing.T) {
 	if _, _, err := s.Get(ctx, "a/c/0", ByteRange{}); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("Get below an unreadable directory: %v", err)
 	}
+	fsys := NewFSStore(os.DirFS(dir))
+	if _, err := fsys.ListDir(ctx, "a/c/"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("FSStore ListDir of an unreadable directory: %v", err)
+	}
+	if _, _, err := fsys.Get(ctx, "a/c/0", ByteRange{}); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("FSStore Get below an unreadable directory: %v", err)
+	}
 	if err := s.Delete(ctx, "a/c/0"); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("Delete below an unreadable directory: %v", err)
 	}
