@@ -29,6 +29,9 @@ type Array struct {
 	elem        ChunkSpec // data type and fill value of chunks
 	concurrency int
 	writeEmpty  bool
+	// noWrites, if set, is why the chunks cannot be written: their keys,
+	// in the store, are not all distinct.
+	noWrites error
 
 	// For arrays opened from a store.
 	store Store
@@ -65,7 +68,23 @@ func NewArrayFromMetadata(meta *Metadata, src ChunkSource, opts *Options) (*Arra
 	if sc := a.pipe.shard(); sc != nil {
 		sc.setWriteEmpty(a.writeEmpty)
 	}
+	if s, ok := src.(writableStoreChunks); ok {
+		a.noWrites = s.enc.uniqueKeys(len(meta.Shape))
+	}
 	return a, nil
+}
+
+// chunkWriter returns the writer of the array's chunks, or an error
+// wrapping ErrReadOnly if they cannot be written.
+func (a *Array) chunkWriter() (ChunkWriter, error) {
+	w, ok := a.src.(ChunkWriter)
+	switch {
+	case !ok:
+		return nil, fmt.Errorf("%w: array chunks are not writable", ErrReadOnly)
+	case a.noWrites != nil:
+		return nil, fmt.Errorf("%w: %w", ErrReadOnly, a.noWrites)
+	}
+	return w, nil
 }
 
 // chunkPipeline builds the codec pipeline of an array's chunks.

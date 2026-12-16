@@ -100,6 +100,11 @@ The comparison works around these; Go handles each case correctly.
 - zarr-template (0.1.0 and 0.2.0) accepts a template that does not name every chunk
   coordinate (`"{0}"` on a 2-d array), so several chunks share a key; the
   specification requires an error, which Go gives.
+- zarr-template (0.2.0) also accepts a template with no non-digit between
+  two coordinates: `"{0}{1}"` gives chunks (1, 11) and (11, 1) the key
+  `111`, so writing one overwrites the other. Go refuses to create such
+  arrays, and opens those stored with one read-only. The random templates
+  always separate coordinates.
 - A Zarr v3 NaN fill value other than `"NaN"` is held as a Python float:
   it is written back as `"NaN"`, losing its payload and sign; float16 NaNs
   lose their payload when read, and signaling NaNs are quieted. Go keeps

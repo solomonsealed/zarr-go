@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"testing"
 
@@ -57,6 +58,32 @@ func TestKnownPythonIssues(t *testing.T) {
 				ChunkKeyEncoding: zarr.ChunkKeyEncoding{Name: "template", Template: "{0}"}}, nil)
 			if err == nil {
 				t.Fatal("go accepted the template")
+			}
+		}},
+		{"template_ambiguous", "zarr-template (0.2.0) accepts a chunk key template with no non-digit between coordinates (\"{0}{1}\"), giving chunks (1, 11) and (11, 1) one key", func(t *testing.T) {
+			spec := zarr.ArraySpec{Shape: []uint64{12, 12}, ChunkShape: []uint64{1, 1}, DataType: "uint8", Compressors: []zarr.CodecSpec{},
+				ChunkKeyEncoding: zarr.ChunkKeyEncoding{Name: "template", Template: "{0}{1}"}}
+			if _, err := zarr.CreateArray(ctx, zarr.NewMemoryStore(), "a", spec, nil); err == nil {
+				t.Fatal("go accepted the template")
+			}
+			// Go reads such arrays, as zarr-python wrote them, but does
+			// not write them.
+			spec.ChunkKeyEncoding.Template = "{0}_{1}"
+			s := zarr.NewMemoryStore()
+			_, err := zarr.CreateArray(ctx, s, "a", spec, nil)
+			must(t, err)
+			doc, _, _ := s.Get(ctx, "a/zarr.json", zarr.ByteRange{})
+			must(t, s.Set(ctx, "a/zarr.json", bytes.Replace(doc, []byte(`{0}_{1}`), []byte(`{0}{1}`), 1)))
+			must(t, s.Set(ctx, "a/111", []byte{9}))
+			a, err := zarr.OpenArray(ctx, s, "a", nil)
+			must(t, err)
+			got, err := a.GetCoordinates(ctx, []int64{1, 11}, []int64{11, 1})
+			if err != nil || !bytes.Equal(got.Data, []byte{9, 9}) {
+				t.Fatalf("go read %v, %v", got, err)
+			}
+			v, _ := zarr.FromSlice([]uint64{}, []uint8{7})
+			if err := a.Set(ctx, v, zarr.Index(1), zarr.Index(11)); !errors.Is(err, zarr.ErrReadOnly) {
+				t.Fatalf("go wrote the array: %v", err)
 			}
 		}},
 		{"quantize_astype", "numcodecs.quantize with an astype other than its dtype cannot be read back (the v3 wrapper does not propagate the type)", func(t *testing.T) {

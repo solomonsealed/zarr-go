@@ -13,8 +13,9 @@ import (
 
 // rejectTree is faultTree plus a Zarr v2 array at m (holding 7, with "/"
 // between chunk coordinates) under a Zarr v3 group document at the same
-// path, which wins when m is opened, and an empty array whose second axis
-// is 2^62 long.
+// path, which wins when m is opened, an empty array whose second axis is
+// 2^62 long, and at k the clashArray, whose chunks (1, 11) and (11, 1)
+// share the key k/111 (holding 9).
 func rejectTree(t *testing.T) map[string]string {
 	t.Helper()
 	ctx := context.Background()
@@ -34,6 +35,7 @@ func rejectTree(t *testing.T) map[string]string {
 	if _, err := CreateArray(ctx, s, "long", ArraySpec{Shape: []uint64{0, 1 << 62}, ChunkShape: []uint64{1, 1 << 20}, DataType: "int8"}, nil); err != nil {
 		t.Fatal(err)
 	}
+	s.data["k/zarr.json"], s.data["k/111"] = []byte(clashArray), []byte{9}
 	return (&faultStore{MemoryStore: s}).snapshot()
 }
 
@@ -66,6 +68,10 @@ func TestRejectedOperations(t *testing.T) {
 	lzma := func(cfg map[string]any) CodecSpec { return Codec("numcodecs.lzma", cfg) }
 	int16s, _ := FromSlice([]uint64{2, 4}, make([]int16, 8))
 	int32s := seqInt32(2, 4)
+	seven, _ := FromSlice([]uint64{}, []uint8{7})
+	row, _ := FromSlice([]uint64{1, 12}, make([]uint8, 12))
+	clashing := ArraySpec{Shape: []uint64{12, 12}, ChunkShape: []uint64{1, 1}, DataType: "uint8",
+		ChunkKeyEncoding: ChunkKeyEncoding{Name: "template", Template: "{0}{1}"}}
 	cases := []struct {
 		name     string
 		canceled bool // run with a context canceled beforehand (MemoryStore does not look)
@@ -95,6 +101,28 @@ func TestRejectedOperations(t *testing.T) {
 		}},
 		{name: "Resize/too long", op: func(ctx context.Context, s *MemoryStore) error {
 			return arrayAt(s, "g/a").Resize(ctx, []uint64{1 << 63, 4})
+		}},
+
+		// Chunk keys must be distinct: new arrays need a template that
+		// separates the numbers, and arrays stored without one are
+		// read-only. Shrinking k would delete k/111 for chunk (11, 1),
+		// which (1, 11) keeps.
+		{name: "CreateArray/clashing keys", op: func(ctx context.Context, s *MemoryStore) error {
+			_, err := CreateArray(ctx, s, "g/a", clashing, overwrite)
+			return err
+		}},
+		{name: "Group.CreateArray/clashing keys", op: func(ctx context.Context, s *MemoryStore) error {
+			_, err := groupAt(s, "g").CreateArray(ctx, "new", clashing, nil)
+			return err
+		}},
+		{name: "Set/clashing keys", op: func(ctx context.Context, s *MemoryStore) error {
+			return arrayAt(s, "k").Set(ctx, seven, Index(1), Index(11))
+		}},
+		{name: "Resize/clashing keys", op: func(ctx context.Context, s *MemoryStore) error {
+			return arrayAt(s, "k").Resize(ctx, []uint64{2, 12})
+		}},
+		{name: "Append/clashing keys", op: func(ctx context.Context, s *MemoryStore) error {
+			return arrayAt(s, "k").Append(ctx, row, 0)
 		}},
 
 		// A Zarr v2 array under a Zarr v3 group document is still an array.

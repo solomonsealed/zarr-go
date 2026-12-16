@@ -147,9 +147,9 @@ func broadcastTo(data *NDArray, shape []uint64) (*NDArray, error) {
 
 // writeTasks applies a write chunk by chunk.
 func (a *Array) writeTasks(ctx context.Context, tasks []chunkTask, data *NDArray, dataStrides []uint64) error {
-	w, ok := a.src.(ChunkWriter)
-	if !ok {
-		return fmt.Errorf("%w: array chunks are not writable", ErrReadOnly)
+	w, err := a.chunkWriter()
+	if err != nil {
+		return err
 	}
 	if len(tasks) == 0 {
 		return nil
@@ -454,7 +454,10 @@ func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 	if !ok {
 		return fmt.Errorf("%w: resizing needs a writable store", ErrReadOnly)
 	}
-	w, _ := a.src.(ChunkWriter)
+	w, err := a.chunkWriter()
+	if err != nil {
+		return err
+	}
 	oldGrid := a.meta.GridShape()
 	newMeta := *a.meta
 	newMeta.doc = slices.Clone(a.meta.doc)
@@ -466,15 +469,13 @@ func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 	if err != nil {
 		return err
 	}
-	if w != nil {
-		p := newPool(ctx, a.concurrency)
-		forEachOutside(oldGrid, newGrid, func(c []uint64) bool {
-			p.do(func() error { return w.DeleteChunk(p.ctx, c) })
-			return p.ctx.Err() == nil // a failed deletion cancels the rest
-		})
-		if err := p.wait(); err != nil {
-			return err
-		}
+	p := newPool(ctx, a.concurrency)
+	forEachOutside(oldGrid, newGrid, func(c []uint64) bool {
+		p.do(func() error { return w.DeleteChunk(p.ctx, c) })
+		return p.ctx.Err() == nil // a failed deletion cancels the rest
+	})
+	if err := p.wait(); err != nil {
+		return err
 	}
 	if err := setDocs(ctx, ws, a.path, docs); err != nil {
 		return err

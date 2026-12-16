@@ -2,6 +2,8 @@ package zarr
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -84,6 +86,9 @@ func TestTemplateValidation(t *testing.T) {
 		if err := e.check(c.ndim); err == nil {
 			t.Errorf("%q (%q) accepted for %d dimensions", c.template, c.separator, c.ndim)
 		}
+		if err := e.uniqueKeys(c.ndim); err == nil {
+			t.Errorf("%q (%q): keys unique for %d dimensions", c.template, c.separator, c.ndim)
+		}
 		if k := e.Key(make([]uint64, c.ndim)); k != "" {
 			t.Errorf("%q: key %q", c.template, k)
 		}
@@ -161,5 +166,146 @@ func TestTemplateArrays(t *testing.T) {
 	written, err := legacy.Document()
 	if err != nil || !strings.Contains(string(written), `"template": "y{0}"`) || strings.Contains(string(written), `"format"`) {
 		t.Errorf("legacy format written back as %s (%v)", written, err)
+	}
+}
+
+// clashArray is a 12 x 12 array with unit chunks whose template gives
+// chunks (1, 11) and (11, 1) the key "111", as zarr-python 3.4.2 with
+// zarr-template 0.2.0 creates it.
+const clashArray = `{"shape": [12, 12], "data_type": "uint8", "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1]}}, ` +
+	`"chunk_key_encoding": {"name": "template", "configuration": {"template": "{0}{1}"}}, "fill_value": 0, ` +
+	`"codecs": [{"name": "bytes"}], "attributes": {}, "zarr_format": 3, "node_type": "array", "storage_transformers": []}`
+
+// Templates that let two chunks share a key are refused for new arrays.
+// The rule is checked against a search through coordinates around the
+// points where numbers gain a digit (9/10, 99/100, 999/1000): the chunks
+// of each accepted template have keys of their own, which parse back to
+// them, and each refused template gives two chunks the same key.
+func TestTemplateDistinctKeys(t *testing.T) {
+	values := []uint64{0, 1, 2, 9, 10, 11, 99, 100, 101, 1000, 1001}
+	cases := []struct {
+		template, separator string
+		ndim                int
+		clash               bool
+	}{
+		{"{0}{1}", "", 2, true},
+		{"{0:02}{1:02}", "", 2, true}, // padding is a minimum width
+		{"{0}1{1}", "", 2, true},      // a literal of digits only
+		{"{1}0{0}", "", 2, true},
+		{"{*}", "0", 2, true}, // a separator of digits only
+		{"k{*:03}.bin", "1", 3, true},
+		{"{0}{*}", "/", 3, true},
+		{"c/{*}{-1}", ".", 3, true},
+		{"{0}_{1}", "", 2, false},
+		{"{0}1x{1}", "", 2, false}, // a non-digit among digits
+		{"{0}x1{1}", "", 2, false},
+		{"{0:02}.{1:02}", "", 2, false},
+		{"5{0}/{1}5", "", 2, false}, // digits at either end
+		{"{*}", "0x", 2, false},
+		{"{*}", "0", 1, false},     // the separator is not used
+		{"{0}-{*}", "1", 2, false}, // nor here
+		{"{0}{{{1}", "", 2, false}, // a literal brace
+		{"{0}", "", 1, false},
+	}
+	for _, ex := range templateExamples {
+		cases = append(cases, struct {
+			template, separator string
+			ndim                int
+			clash               bool
+		}{ex.template, ex.separator, 3, false})
+	}
+	for _, c := range cases {
+		e := ChunkKeyEncoding{Name: "template", Template: c.template, Separator: c.separator}
+		if err := e.check(c.ndim); err != nil {
+			t.Errorf("%q (%q): %v", c.template, c.separator, err)
+			continue
+		}
+		err := e.uniqueKeys(c.ndim)
+		if (err != nil) != c.clash {
+			t.Errorf("%q (%q) in %d dimensions: got %v, want a clash: %v", c.template, c.separator, c.ndim, err, c.clash)
+		}
+		_, specErr := ArraySpec{Shape: make([]uint64, c.ndim), DataType: "int8", ChunkKeyEncoding: e}.Metadata()
+		if !errors.Is(specErr, err) && (specErr == nil || err == nil || specErr.Error() != err.Error()) {
+			t.Errorf("%q (%q): creating gave %v, not %v", c.template, c.separator, specErr, err)
+		}
+		seen := map[string][]uint64{}
+		clashed := ""
+		coords := make([]uint64, c.ndim)
+		var walk func(d int)
+		walk = func(d int) {
+			if d == c.ndim {
+				k := e.Key(coords)
+				if prev, ok := seen[k]; ok && clashed == "" {
+					clashed = fmt.Sprintf("%v and %v have the key %q", prev, coords, k)
+				}
+				seen[k] = slices.Clone(coords)
+				if got, ok := e.Parse(k, c.ndim); !c.clash && (!ok || !slices.Equal(got, coords)) {
+					t.Errorf("%q (%q): key %q of %v parsed as %v %v", c.template, c.separator, k, coords, got, ok)
+				}
+				return
+			}
+			for _, v := range values {
+				coords[d] = v
+				walk(d + 1)
+			}
+		}
+		walk(0)
+		switch {
+		case c.clash && clashed == "":
+			t.Errorf("%q (%q): refused, but no chunks share a key", c.template, c.separator)
+		case !c.clash && clashed != "":
+			t.Errorf("%q (%q): accepted, but %s", c.template, c.separator, clashed)
+		}
+	}
+}
+
+// An array stored with such a template opens and reads as zarr-python
+// reads it (both chunks read the value last written to their shared key),
+// but writing, appending and resizing are refused. Chunk sources that
+// address chunks by coordinates, not by key, can still write it.
+func TestTemplateClashReadOnly(t *testing.T) {
+	ctx := context.Background()
+	s := storeOf(map[string]string{"k/zarr.json": clashArray, "k/111": "\x09"})
+	before := (&faultStore{MemoryStore: s}).snapshot()
+	a, err := OpenArray(ctx, s, "k", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.GetCoordinates(ctx, []int64{1, 11}, []int64{11, 1})
+	if err != nil || !slices.Equal(got.Data, []byte{9, 9}) {
+		t.Fatalf("read %v, %v", got, err)
+	}
+	seven, _ := FromSlice([]uint64{}, []uint8{7})
+	ones, _ := FromSlice([]uint64{1}, []uint8{1})
+	row, _ := FromSlice([]uint64{1, 12}, make([]uint8, 12))
+	for name, op := range map[string]func() error{
+		"Set":            func() error { return a.Set(ctx, seven, Index(1), Index(11)) },
+		"Write":          func() error { return a.Write(ctx, []uint64{0, 0}, row) },
+		"SetCoordinates": func() error { return a.SetCoordinates(ctx, ones, []int64{0}, []int64{0}) },
+		"Resize":         func() error { return a.Resize(ctx, []uint64{2, 12}) },
+		"Resize/grow":    func() error { return a.Resize(ctx, []uint64{13, 12}) },
+		"Append":         func() error { return a.Append(ctx, row, 0) },
+	} {
+		err := op()
+		if !errors.Is(err, ErrReadOnly) || !strings.Contains(err.Error(), `chunk key template "{0}{1}" gives some chunks the same key: nothing but digits separates {0} from {1}`) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if after := (&faultStore{MemoryStore: s}).snapshot(); !slices.Equal(a.Shape(), []uint64{12, 12}) || len(diffKeys(after, before)) > 0 {
+		t.Fatalf("shape %v, store changed: %v", a.Shape(), diffKeys(after, before))
+	}
+	// Attributes do not involve chunk keys.
+	if err := a.SetAttributes(ctx, map[string]any{"x": 1}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewArray([]byte(clashArray), &mapChunks{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Set(ctx, seven, Index(1), Index(11)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := b.GetCoordinates(ctx, []int64{1, 11}, []int64{11, 1}); err != nil || !slices.Equal(got.Data, []byte{7, 0}) {
+		t.Fatalf("read %v, %v", got, err)
 	}
 }
