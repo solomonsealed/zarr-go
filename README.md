@@ -133,9 +133,12 @@ zarr-python does.
 
 **Hierarchies.** `CreateGroup`, `OpenGroup`, `Group.Members`, `Walk`,
 attributes, extra fields of Zarr v3 groups (objects with
-`"must_understand": false`, kept and written back), and consolidated
-metadata in both zarr-python formats (`ConsolidateMetadata`; opening a group
-uses it automatically). As in zarr-python, a group's members are the nodes
+`"must_understand": false`, kept and written back), and consolidated metadata
+in both zarr-python formats (`ConsolidateMetadata`; opening a group uses it
+automatically). Consolidating reads every node from the store, not from older
+consolidated metadata of the groups below, and a group opened with
+consolidated metadata lists only the members it holds, none if it holds none,
+both as zarr-python does. As in zarr-python, a group's members are the nodes
 of its Zarr format; `Open` finds either. Creating a node with `Overwrite`
 deletes everything under its path first, as zarr-python does, but only after
 validating the new node and checking that the path is not inside an array of

@@ -51,9 +51,15 @@ type Group struct {
 	// "must_understand": false), kept and written back unchanged.
 	extra jsonObject
 	// consolidated maps member paths (relative to the group) to their
-	// metadata, when the group has consolidated metadata.
+	// metadata, when the group has consolidated metadata (an empty map
+	// when it lists no members).
 	consolidated map[string]consolidatedEntry
-	opts         *Options
+	// rebuild ignores consolidated metadata, the group's and that of the
+	// groups below it, so that every member comes from the store: what
+	// ConsolidateMetadata gathers, as zarr-python does with
+	// use_consolidated_for_children=False.
+	rebuild bool
+	opts    *Options
 }
 
 type consolidatedEntry struct {
@@ -228,7 +234,7 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 			return nil, err
 		}
 		g.raw, _ = g.doc.get("attributes")
-		if c := raw.Consolidated; c != nil && c.Metadata != nil && len(c.Metadata) > 0 {
+		if c := raw.Consolidated; c != nil && c.Metadata != nil {
 			g.consolidated = map[string]consolidatedEntry{}
 			for k, v := range c.Metadata {
 				var probe struct {
@@ -329,7 +335,11 @@ func (g *Group) Member(ctx context.Context, name string) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openNode(ctx, g.store, full, n, g.opts)
+	node, err := openNode(ctx, g.store, full, n, g.opts)
+	if sub, ok := node.(*Group); ok && err == nil && g.rebuild {
+		sub.consolidated, sub.rebuild = nil, true
+	}
+	return node, err
 }
 
 // memberPath checks a member's relative path, which must name a node
@@ -798,8 +808,11 @@ func deleteNode(ctx context.Context, store WritableStore, p string) error {
 // ConsolidateMetadata gathers the metadata of every node below the group
 // at path into the group's metadata, in zarr-python's formats: inline
 // "consolidated_metadata" in zarr.json (Zarr v3) or .zmetadata (Zarr v2).
-// The store must be listable. Later changes are not reflected until it is
-// called again.
+// The nodes are read from the store, not from consolidated metadata stored
+// for the group or the groups below it, which may be older. The store must
+// be listable. Later changes are not reflected until it is called again:
+// a group opened with consolidated metadata lists only the members it
+// held, none if it held none.
 func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*Group, error) {
 	p, err := normalizePath(p)
 	if err != nil {
@@ -826,7 +839,7 @@ func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*G
 	if err != nil {
 		return nil, err
 	}
-	root.consolidated = nil
+	root.consolidated, root.rebuild = nil, true
 	type entry struct {
 		rel  string
 		node Node
