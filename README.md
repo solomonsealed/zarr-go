@@ -149,7 +149,10 @@ Stores) cannot show what is under the path, so creating over a node there
 fails with `ErrExists` even with `Overwrite`, before anything is deleted.
 Wrapping a store in a struct that embeds `WritableStore` hides its `List`;
 forward `List` and `ListDir` to keep `Overwrite` working. (zarr-python
-refuses `overwrite` on such stores even where no node is.)
+refuses `overwrite` on such stores even where no node is.) `SetAttributes`
+stores a copy of the attributes it is given, and `Attributes` returns a copy:
+changing either map afterwards, or the slices and maps in it, changes neither
+the node nor what it stores.
 
 **Stores.** `MemoryStore`, `LocalStore` (zarr-python's directory layout,
 atomic writes through temporary files named `.zarr-go-tmp-…`, a prefix no
