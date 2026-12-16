@@ -40,26 +40,29 @@ type rectilinearGrid struct {
 	starts [][]uint64 // cumulative starts (len = nchunks+1) for explicit dims
 }
 
-// newRectilinearGrid builds a grid from explicit edge lengths per
-// dimension; dimensions without edges repeat the regular step steps[d].
-func newRectilinearGrid(steps []uint64, chunks [][]uint64) (*rectilinearGrid, error) {
+// newRectilinearGrid builds the grid of a new array from its chunk edges
+// per dimension (see ArraySpec.ChunkEdges): nil repeats the regular step
+// steps[d], which is positive; a list must be non-empty, without zeros,
+// and sum to shape[d] unless that is 0, as zarr-python requires.
+func newRectilinearGrid(shape, steps []uint64, chunks [][]uint64) (*rectilinearGrid, error) {
 	g := &rectilinearGrid{step: make([]uint64, len(chunks)), starts: make([][]uint64, len(chunks))}
 	for d, edges := range chunks {
-		if len(edges) == 0 {
-			if d >= len(steps) || steps[d] == 0 {
-				return nil, fmt.Errorf("zarr: rectilinear dimension %d has neither edges nor a chunk size", d)
-			}
+		if edges == nil {
 			g.step[d] = steps[d]
 			continue
 		}
-		for _, e := range edges {
-			if e == 0 {
-				return nil, fmt.Errorf("zarr: rectilinear chunk edge 0 in dimension %d", d)
-			}
+		if len(edges) == 0 {
+			return nil, fmt.Errorf("zarr: chunk edges of dimension %d are empty (nil repeats the chunk size)", d)
 		}
 		starts := make([]uint64, len(edges)+1)
 		for i, e := range edges {
+			if e == 0 {
+				return nil, fmt.Errorf("zarr: rectilinear chunk edge 0 in dimension %d", d)
+			}
 			starts[i+1] = starts[i] + e
+		}
+		if sum := starts[len(edges)]; shape[d] > 0 && sum != shape[d] {
+			return nil, fmt.Errorf("zarr: chunk edges of dimension %d sum to %d, not the dimension's length %d", d, sum, shape[d])
 		}
 		g.starts[d] = starts
 	}

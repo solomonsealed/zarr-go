@@ -108,7 +108,11 @@ large for memory. `Append` checks its data before the array grows; if
 writing fails after that, the array keeps its new length.
 
 **Chunk grids and keys.** Regular and rectilinear (variable chunk sizes)
-grids. The `default` and `v2` chunk key encodings, and the zarr-extensions
+grids. New arrays refuse what zarr-python's `create_array` refuses: chunk
+and shard sizes of 0, and empty rectilinear edge lists (`nil` repeats the
+chunk size). Rectilinear edges must sum to the dimension's length, except
+that a dimension of length 0 takes any edges: the chunks it grows into.
+The `default` and `v2` chunk key encodings, and the zarr-extensions
 [`template`](https://github.com/zarr-developers/zarr-extensions/tree/main/chunk-key-encodings/template)
 encoding, which builds keys from a template such as `"{-1}/{*:03}.tif"`
 (`ChunkKeyEncoding{Name: "template", Template: ..., Separator: "_"}`). Its

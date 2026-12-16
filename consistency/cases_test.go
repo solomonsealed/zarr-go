@@ -359,6 +359,15 @@ func gridCases() []Case {
 		{Name: "rectilinear", ZarrFormat: 3, Shape: []uint64{10, 7}, Chunks: []uint64{3, 2}, ChunkEdges: [][]uint64{{3, 3, 4}, {2, 2, 2, 1}}, DataType: raw(`"int32"`), Compressors: none},
 		{Name: "rectilinear-step", ZarrFormat: 3, Shape: []uint64{10, 7}, Chunks: []uint64{3, 2}, ChunkEdges: [][]uint64{{1, 5, 4}, nil}, DataType: raw(`"float32"`), Compressors: none},
 		{Name: "rectilinear-beyond", ZarrFormat: 3, Shape: []uint64{10}, Chunks: []uint64{4}, ChunkEdges: [][]uint64{{4, 4, 4, 4}}, DataType: raw(`"float64"`), Compressors: none},
+		// A zero-length dimension keeps any edges: the chunks it grows into.
+		{Name: "rectilinear-empty-dim", ZarrFormat: 3, Shape: []uint64{0, 4}, Chunks: []uint64{1, 2}, ChunkEdges: [][]uint64{{2, 3}, {2, 2}}, DataType: raw(`"int16"`), Compressors: none},
+		{Name: "rectilinear-empty-dim-step", ZarrFormat: 3, Shape: []uint64{0, 4}, Chunks: []uint64{1, 2}, ChunkEdges: [][]uint64{nil, {2, 2}}, DataType: raw(`"int16"`), Compressors: none},
+		// New arrays refuse empty edge lists and zero sizes (both refuse).
+		{Name: "rectilinear-no-edges", ZarrFormat: 3, Shape: []uint64{4}, Chunks: []uint64{2}, ChunkEdges: [][]uint64{{}}, DataType: raw(`"int16"`), Compressors: none},
+		{Name: "rectilinear-edge-0", ZarrFormat: 3, Shape: []uint64{0}, Chunks: []uint64{1}, ChunkEdges: [][]uint64{{0}}, DataType: raw(`"int16"`), Compressors: none},
+		{Name: "chunk-0", ZarrFormat: 3, Shape: []uint64{4}, Chunks: []uint64{0}, DataType: raw(`"int16"`), Compressors: none},
+		{Name: "chunk-0-v2", ZarrFormat: 2, Shape: []uint64{4}, Chunks: []uint64{0}, DType: raw(`"<i2"`), Compressors: none},
+		{Name: "shard-0", ZarrFormat: 3, Shape: []uint64{4}, Chunks: []uint64{1}, Shards: []uint64{0}, DataType: raw(`"int16"`), Compressors: none},
 		{Name: "key-dot", ZarrFormat: 3, Shape: []uint64{5, 5}, Chunks: []uint64{2, 2}, DataType: raw(`"int8"`), ChunkKeyEncoding: raw(`{"name": "default", "configuration": {"separator": "."}}`), Compressors: none},
 		{Name: "key-v2-slash", ZarrFormat: 3, Shape: []uint64{5, 5}, Chunks: []uint64{2, 2}, DataType: raw(`"int8"`), ChunkKeyEncoding: raw(`{"name": "v2", "configuration": {"separator": "/"}}`), Compressors: none},
 		{Name: "key-v2-dot", ZarrFormat: 3, Shape: []uint64{5, 5}, Chunks: []uint64{2, 2}, DataType: raw(`"int8"`), ChunkKeyEncoding: raw(`{"name": "v2", "configuration": {"separator": "."}}`), Compressors: none},
@@ -375,6 +384,24 @@ func gridCases() []Case {
 func TestGridsAndKeys(t *testing.T) {
 	for _, c := range gridCases() {
 		run(t, c, 8, 8, true)
+	}
+}
+
+// TestRectilinearGrowsFromZero grows a zero-length dimension into the
+// chunk edges it was created with, then past them, writing all of it
+// each time.
+func TestRectilinearGrowsFromZero(t *testing.T) {
+	o := pythonOracle(t)
+	c := Case{Name: "grow", ZarrFormat: 3, Shape: []uint64{0, 4}, Chunks: []uint64{1, 2}, ChunkEdges: [][]uint64{{2, 3}, {2, 2}}, DataType: raw(`"int16"`), Compressors: compressors()}
+	h := newHarness(t, o, c, seedOf(t.Name()))
+	if !h.create() {
+		t.Fatal("both refused the case")
+	}
+	for _, n := range []uint64{3, 5, 7} {
+		shape := []uint64{n, 4}
+		h.resize(shape)
+		h.write(selection{Kind: "orthogonal"}, genDataSafe(h.rng, h.dt, shape, h.goArr.FillValue(), 0.1, h.c.Safe))
+		h.read(selection{Kind: "orthogonal"})
 	}
 }
 
