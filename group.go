@@ -69,9 +69,12 @@ type consolidatedEntry struct {
 	attrs  []byte // v2 .zattrs
 }
 
-func (g *Group) Path() string               { return g.path }
-func (g *Group) ZarrFormat() int            { return g.format }
-func (g *Group) Attributes() map[string]any { return g.attrs }
+func (g *Group) Path() string    { return g.path }
+func (g *Group) ZarrFormat() int { return g.format }
+
+// Attributes returns a copy of the user attributes, which the caller may
+// change.
+func (g *Group) Attributes() map[string]any { return copyAttributes(g.attrs) }
 
 // Consolidated reports whether the group was opened with consolidated
 // metadata, which then answers member lookups.
@@ -612,9 +615,11 @@ func (g *Group) SetAttributes(ctx context.Context, attrs map[string]any) error {
 	if !ok {
 		return ErrReadOnly
 	}
-	raw := attrsJSON(attrs)
+	raw, values, err := attributesSnapshot(attrs)
+	if err != nil {
+		return err
+	}
 	var docs map[string][]byte
-	var err error
 	if g.format == 3 {
 		cm, _ := g.doc.get("consolidated_metadata")
 		doc := groupDocument(raw, cm, g.extra)
@@ -630,9 +635,7 @@ func (g *Group) SetAttributes(ctx context.Context, attrs map[string]any) error {
 	if err := setDocs(ctx, ws, g.path, docs); err != nil {
 		return err
 	}
-	b, _ := marshalPython(raw, -1)
-	g.attrs, _ = decodeAttributes(b)
-	g.raw = raw
+	g.attrs, g.raw = values, raw
 	return nil
 }
 

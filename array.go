@@ -120,7 +120,9 @@ func (s *shardingCodec) setWriteEmpty(v bool) {
 	}
 }
 
-// Metadata returns the parsed metadata.
+// Metadata returns the parsed metadata. It is the array's own, not a copy:
+// callers must not change it (Attributes included), since the array reads
+// and writes by it. Array.Attributes returns a copy of the attributes.
 func (a *Array) Metadata() *Metadata { return a.meta }
 
 // Path returns the array's path in its store ("" for the root or for
@@ -142,8 +144,9 @@ func (a *Array) DataType() DataType { return a.meta.DataType }
 // FillValue returns the fill value as a 0-d array.
 func (a *Array) FillValue() *NDArray { return a.meta.FillValueArray() }
 
-// Attributes returns the user attributes.
-func (a *Array) Attributes() map[string]any { return a.meta.Attributes }
+// Attributes returns a copy of the user attributes, which the caller may
+// change.
+func (a *Array) Attributes() map[string]any { return copyAttributes(a.meta.Attributes) }
 
 // DimensionNames returns the dimension names ("" for unnamed dimensions).
 func (a *Array) DimensionNames() []string {

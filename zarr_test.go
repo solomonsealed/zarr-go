@@ -276,6 +276,59 @@ func TestPythonNonFinite(t *testing.T) {
 	}
 }
 
+// Attributes given as typed slices and maps, or json.RawMessage, are
+// copied when set: changing them afterwards changes neither the handle's
+// attributes nor what later writes store. Attributes returns copies.
+func TestAttributesSnapshot(t *testing.T) {
+	ctx := context.Background()
+	const want = `{"counts": {"x": 1}, "labels": ["a", "b"], "nested": {"inner": [1]}, "raw": [1, 2]}`
+	wantValues := map[string]any{
+		"counts": map[string]any{"x": int64(1)}, "labels": []any{"a", "b"},
+		"nested": map[string]any{"inner": []any{int64(1)}}, "raw": []any{int64(1), int64(2)},
+	}
+	check := func(t *testing.T, what string, raw any, values map[string]any) {
+		t.Helper()
+		if b, err := marshalPython(raw, -1); err != nil || string(b) != want {
+			t.Errorf("%s: stored as %s (%v), want %s", what, b, err, want)
+		}
+		if !reflect.DeepEqual(values, wantValues) {
+			t.Errorf("%s: attributes %#v", what, values)
+		}
+	}
+	for _, format := range []int{3, 2} {
+		t.Run(fmt.Sprintf("v%d", format), func(t *testing.T) {
+			st := NewMemoryStore()
+			g, err := CreateGroup(ctx, st, "", GroupSpec{ZarrFormat: format}, nil)
+			must(t, err)
+			a, err := CreateArray(ctx, st, "a", ArraySpec{ZarrFormat: format, Shape: []uint64{2}, DataType: "int8"}, nil)
+			must(t, err)
+			labels, counts, raw, inner := []string{"a", "b"}, map[string]int{"x": 1}, json.RawMessage(`[1, 2]`), []int{1}
+			attrs := func() map[string]any {
+				return map[string]any{"labels": labels, "counts": counts, "raw": raw, "nested": map[string]any{"inner": inner}}
+			}
+			must(t, a.SetAttributes(ctx, attrs()))
+			must(t, g.SetAttributes(ctx, attrs()))
+			labels[0], counts["x"], counts["y"], raw[1], inner[0] = "changed", 2, 3, '9', 9
+			must(t, a.Resize(ctx, []uint64{3}))
+			check(t, "array", arrayAttrs(a), a.Attributes())
+			check(t, "group", groupAttrs(g), g.Attributes())
+			// Attributes returns copies.
+			for _, n := range []Node{a, g} {
+				got := n.Attributes()
+				got["labels"].([]any)[0], got["counts"].(map[string]any)["y"], got["extra"] = "changed", 3, true
+			}
+			check(t, "array after changing a copy", arrayAttrs(a), a.Attributes())
+			check(t, "group after changing a copy", groupAttrs(g), g.Attributes())
+			a, err = OpenArray(ctx, st, "a", nil)
+			must(t, err)
+			check(t, "array reopened", arrayAttrs(a), a.Attributes())
+			g, err = OpenGroup(ctx, st, "", nil)
+			must(t, err)
+			check(t, "group reopened", groupAttrs(g), g.Attributes())
+		})
+	}
+}
+
 type celsius float32
 
 func TestFromValues(t *testing.T) {

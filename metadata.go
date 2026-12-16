@@ -546,6 +546,30 @@ func exactNumbers(v any, marks nonFiniteMarks) any {
 	return v
 }
 
+// copyAttributes returns a deep copy of attributes as decodeAttributes
+// returns them.
+func copyAttributes(attrs map[string]any) map[string]any {
+	return copyAttribute(attrs).(map[string]any)
+}
+
+func copyAttribute(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		m := make(map[string]any, len(x))
+		for k, e := range x {
+			m[k] = copyAttribute(e)
+		}
+		return m
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = copyAttribute(e)
+		}
+		return out
+	}
+	return v
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 
@@ -581,21 +605,30 @@ func (m *Metadata) documents() (map[string][]byte, error) {
 
 // setAttributes replaces the attributes.
 func (m *Metadata) setAttributes(attrs map[string]any) error {
-	if attrs == nil {
-		attrs = map[string]any{}
-	}
-	raw, err := marshalPython(attrsJSON(attrs), -1)
+	raw, values, err := attributesSnapshot(attrs)
 	if err != nil {
 		return err
 	}
-	if m.Attributes, err = decodeAttributes(raw); err != nil {
-		return err
-	}
-	m.rawAttrs = attrsJSON(attrs)
+	m.Attributes, m.rawAttrs = values, raw
 	if m.ZarrFormat == 3 {
-		m.doc.set("attributes", m.rawAttrs)
+		m.doc.set("attributes", raw)
 	}
 	return nil
+}
+
+// attributesSnapshot renders attrs as they are stored and reads them back,
+// giving the value documents hold and the values Attributes returns. Both
+// come from the same bytes and share no memory with attrs, whose slices,
+// maps and json.RawMessage values the caller may change afterwards.
+func attributesSnapshot(attrs map[string]any) (raw any, values map[string]any, err error) {
+	b, err := marshalPython(attrsJSON(attrs), -1)
+	if err != nil {
+		return nil, nil, err
+	}
+	if raw, err = parseOrdered(b); err == nil {
+		values, err = decodeAttributes(b)
+	}
+	return raw, values, err
 }
 
 // setShape changes the shape (resizing). A scalar's shape is stored as

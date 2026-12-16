@@ -260,6 +260,12 @@ func TestRejectedOperations(t *testing.T) {
 		{name: "Group.SetAttributes/canceled", canceled: true, op: func(ctx context.Context, s *MemoryStore) error {
 			return groupAt(s, "g").SetAttributes(ctx, map[string]any{"z": 3})
 		}},
+		{name: "Array.SetAttributes/not JSON", op: func(ctx context.Context, s *MemoryStore) error {
+			return arrayAt(s, "g/a").SetAttributes(ctx, map[string]any{"c": make(chan int)})
+		}},
+		{name: "Group.SetAttributes/not JSON", op: func(ctx context.Context, s *MemoryStore) error {
+			return groupAt(s, "v2/c").SetAttributes(ctx, map[string]any{"c": make(chan int)})
+		}},
 		{name: "ConsolidateMetadata/canceled", canceled: true, op: func(ctx context.Context, s *MemoryStore) error {
 			_, err := ConsolidateMetadata(ctx, s, "g")
 			return err
