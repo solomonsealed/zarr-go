@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -321,13 +322,24 @@ func TestLocalStoreEdges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Temporary files from interrupted writes are not keys.
+	// The files interrupted writes leave behind are not keys, and no key
+	// may be named like them. Other names are keys, even those of earlier
+	// versions' temporary files (".zarr.json.tmp123"), which were left out.
+	os.WriteFile(filepath.Join(s.Root(), "a", tempPrefix+"123"), nil, 0o644)
 	os.WriteFile(filepath.Join(s.Root(), "a", ".zarr.json.tmp123"), nil, 0o644)
-	if keys, _ := s.List(ctx, ""); !slices.Equal(keys, []string{"a/c/0", "a/c/1", "a/zarr.json", "b"}) {
+	if err := s.Set(ctx, "a/.part.tmp-0", nil); err != nil {
+		t.Fatal(err)
+	}
+	if keys, _ := s.List(ctx, ""); !slices.Equal(keys, []string{"a/.part.tmp-0", "a/.zarr.json.tmp123", "a/c/0", "a/c/1", "a/zarr.json", "b"}) {
 		t.Errorf("List = %v", keys)
 	}
-	if names, _ := s.ListDir(ctx, "a/"); !slices.Equal(names, []string{"c", "zarr.json"}) {
+	if names, _ := s.ListDir(ctx, "a/"); !slices.Equal(names, []string{".part.tmp-0", ".zarr.json.tmp123", "c", "zarr.json"}) {
 		t.Errorf("ListDir a/ = %v", names)
+	}
+	for _, k := range []string{tempPrefix + "1", "a/" + tempPrefix + "123", "a/" + tempPrefix + "x/0"} {
+		if _, ok, err := s.Get(ctx, k, ByteRange{}); ok || err == nil {
+			t.Errorf("Get(%q): ok=%v err=%v", k, ok, err)
+		}
 	}
 	if _, ok, err := s.Get(ctx, "a/c", ByteRange{}); ok || err != nil {
 		t.Errorf("Get(directory): ok=%v err=%v", ok, err)
@@ -335,7 +347,7 @@ func TestLocalStoreEdges(t *testing.T) {
 	if _, ok, err := s.Get(ctx, "b", ByteRange{Offset: 5}); err == nil || !ok {
 		t.Errorf("out of range: ok=%v err=%v", ok, err)
 	}
-	for _, bad := range []string{"/abs", "a//b", "a/./b", "a/../b", `a\b`} {
+	for _, bad := range []string{"/abs", "a//b", "a/./b", "a/../b", `a\b`, tempPrefix + "1", "a/" + tempPrefix + "x/0"} {
 		if err := s.Set(ctx, bad, nil); err == nil {
 			t.Errorf("Set(%q) accepted", bad)
 		}
@@ -343,11 +355,22 @@ func TestLocalStoreEdges(t *testing.T) {
 			t.Errorf("Delete(%q) accepted", bad)
 		}
 	}
+	// Temporary names do not grow with the key, so a name as long as the
+	// file system allows (255 bytes) can be written.
+	long := "l/" + strings.Repeat("x", 255)
+	if err := s.Set(ctx, long, []byte("v")); err != nil {
+		t.Error(err)
+	} else if v, ok, err := s.Get(ctx, long, ByteRange{}); !ok || err != nil || string(v) != "v" {
+		t.Errorf("Get(long) = %q, %v, %v", v, ok, err)
+	}
+	if err := s.Delete(ctx, "l"); err != nil {
+		t.Fatal(err)
+	}
 	// Deleting a directory removes everything below it, as zarr-python does.
 	if err := s.Delete(ctx, "a/c"); err != nil {
 		t.Fatal(err)
 	}
-	if keys, _ := s.List(ctx, ""); !slices.Equal(keys, []string{"a/zarr.json", "b"}) {
+	if keys, _ := s.List(ctx, ""); !slices.Equal(keys, []string{"a/.part.tmp-0", "a/.zarr.json.tmp123", "a/zarr.json", "b"}) {
 		t.Errorf("after deleting a/c: %v", keys)
 	}
 	if err := NewLocalStoreReadOnly(s.Root()).Delete(ctx, "b"); !errors.Is(err, ErrReadOnly) {
@@ -355,6 +378,41 @@ func TestLocalStoreEdges(t *testing.T) {
 	}
 	if _, ok, _ := s.Get(ctx, "b", ByteRange{}); !ok {
 		t.Error("read-only store deleted b")
+	}
+}
+
+// Overwrite deletes every chunk, whatever its name: chunks named like
+// earlier versions' temporary files (".part.tmp-0") were left out of
+// listings, so they outlived the array and became the new one's values.
+func TestLocalStoreOverwrite(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	spec := ArraySpec{Shape: []uint64{2}, ChunkShape: []uint64{1}, DataType: "uint8",
+		ChunkKeyEncoding: ChunkKeyEncoding{Name: "template", Template: ".part.tmp-{0}"}}
+	a, err := CreateArray(ctx, NewLocalStore(dir), "a", spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sevens, _ := FromSlice([]uint64{2}, []uint8{7, 7})
+	if err := a.Set(ctx, sevens); err != nil {
+		t.Fatal(err)
+	}
+	if keys, _ := NewLocalStore(dir).List(ctx, ""); !slices.Equal(keys, []string{"a/.part.tmp-0", "a/.part.tmp-1", "a/zarr.json", "zarr.json"}) {
+		t.Errorf("List = %v", keys)
+	}
+	if _, err := CreateArray(ctx, NewLocalStore(dir), "a", spec, &CreateOptions{Overwrite: true}); err != nil {
+		t.Fatal(err)
+	}
+	s := NewLocalStore(dir)
+	if keys, _ := s.List(ctx, ""); !slices.Equal(keys, []string{"a/zarr.json", "zarr.json"}) {
+		t.Errorf("after overwriting: %v", keys)
+	}
+	a, err = OpenArray(ctx, s, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.ReadAll(ctx); err != nil || !slices.Equal(got.Data, []byte{0, 0}) {
+		t.Errorf("new array reads %v, %v", got, err)
 	}
 }
 

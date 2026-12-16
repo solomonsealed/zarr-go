@@ -125,6 +125,17 @@ func TestRejectedOperations(t *testing.T) {
 			return arrayAt(s, "k").Append(ctx, row, 0)
 		}},
 
+		// A store that cannot list cannot show the chunks Overwrite must
+		// delete.
+		{name: "CreateArray/overwrite unlistable", op: func(ctx context.Context, s *MemoryStore) error {
+			_, err := CreateArray(ctx, unlistableStore{s}, "g/a", ArraySpec{Shape: []uint64{6, 4}, ChunkShape: []uint64{2, 2}, DataType: "int32"}, overwrite)
+			return err
+		}},
+		{name: "CreateGroup/overwrite unlistable", op: func(ctx context.Context, s *MemoryStore) error {
+			_, err := CreateGroup(ctx, unlistableStore{s}, "g", GroupSpec{}, overwrite)
+			return err
+		}},
+
 		// A Zarr v2 array under a Zarr v3 group document is still an array.
 		{name: "CreateGroup/mixed parent", op: func(ctx context.Context, s *MemoryStore) error {
 			_, err := CreateGroup(ctx, s, "m/0", GroupSpec{}, overwrite)

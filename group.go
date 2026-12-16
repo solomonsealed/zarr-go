@@ -29,11 +29,13 @@ type Node interface {
 type CreateOptions struct {
 	Options
 	// Overwrite deletes everything under the path first, whether or not a
-	// node is there, as zarr-python does (a store that cannot list loses
-	// only the node's metadata, and a DirDeleter deletes what its DeleteDir
-	// does). Without it, creating over an existing node fails with
-	// ErrExists. Either way, a path inside an array is refused before
-	// anything is deleted.
+	// node is there, as zarr-python does; a DirDeleter deletes what its
+	// DeleteDir does. Without it, creating over an existing node fails
+	// with ErrExists. A store that can neither list (ListableStore) nor
+	// delete a directory cannot find a node's chunks to delete them, so
+	// there creating over a node fails with ErrExists even with Overwrite.
+	// Either way, a path inside an array is refused before anything is
+	// deleted.
 	Overwrite bool
 }
 
@@ -684,10 +686,11 @@ func setDocs(ctx context.Context, store WritableStore, p string, docs map[string
 // prepareNode checks that p is free (or clears it when overwriting) and
 // creates missing parent groups, as zarr-python does. Overwriting deletes
 // everything under p, whether or not a node is there, as zarr-python
-// does. Unlike zarr-python (3.4.2), it refuses a p inside an array before
-// deleting anything, so the array's chunks survive: a parent is an array
-// if either format's documents say so, even where a document of the other
-// format would win when opening it.
+// does (see deleteNode for stores that cannot list). Unlike zarr-python
+// (3.4.2), it refuses a p inside an array before deleting anything, so
+// the array's chunks survive: a parent is an array if either format's
+// documents say so, even where a document of the other format would win
+// when opening it.
 func prepareNode(ctx context.Context, store WritableStore, p string, format int, opts *CreateOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -739,15 +742,25 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 	return nil
 }
 
-// deleteNode removes a node's metadata and, if the store can list,
-// everything below it: zarr-python's Store.delete_dir, unless the store
-// has its own (DirDeleter).
+// deleteNode removes everything under p: zarr-python's Store.delete_dir,
+// unless the store has its own (DirDeleter). A store that cannot list
+// shows only a node's metadata, and deleting that alone would leave
+// chunks for the next node at p to read, so it refuses p if a node is
+// there and otherwise removes just the metadata names.
 func deleteNode(ctx context.Context, store WritableStore, p string) error {
 	if dd, ok := store.(DirDeleter); ok {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		return dd.DeleteDir(ctx, p)
+	}
+	ls, listable := store.(ListableStore)
+	if !listable {
+		if _, err := readNode(ctx, store, p, 0); err == nil {
+			return fmt.Errorf("%w: %q, and the store cannot list the keys below it to delete them", ErrExists, p)
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
 	}
 	for _, k := range []string{"zarr.json", ".zarray", ".zgroup", ".zattrs", ".zmetadata"} {
 		if err := ctx.Err(); err != nil {
@@ -757,8 +770,7 @@ func deleteNode(ctx context.Context, store WritableStore, p string) error {
 			return err
 		}
 	}
-	ls, ok := store.(ListableStore)
-	if !ok {
+	if !listable {
 		return nil
 	}
 	prefix := p
