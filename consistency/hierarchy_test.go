@@ -109,6 +109,48 @@ func TestHierarchy(t *testing.T) {
 	}
 }
 
+// TestReconsolidation runs two sequences with both implementations and
+// compares every file and both listings of the consolidated root.
+// "stale": consolidating the root after adding a member below a group
+// consolidated before must list it (the group's own snapshot is older).
+// "empty": a snapshot listing no members stays a snapshot, so a member
+// added after it is not listed.
+func TestReconsolidation(t *testing.T) {
+	type step struct{ op, path string } // op: "group" or "consolidate"
+	seqs := []struct {
+		name  string
+		steps []step
+	}{
+		{"stale", []step{{"group", ""}, {"group", "sub/first"}, {"consolidate", "sub"}, {"group", "sub/second"}, {"consolidate", ""}}},
+		{"empty", []step{{"group", ""}, {"consolidate", ""}, {"group", "late"}}},
+	}
+	for _, format := range []int{3, 2} {
+		for _, seq := range seqs {
+			t.Run(fmt.Sprintf("v%d/%s", format, seq.name), func(t *testing.T) {
+				o := pythonOracle(t)
+				ctx := context.Background()
+				py, gd := t.TempDir(), t.TempDir()
+				gs := zarr.NewLocalStore(gd)
+				for _, s := range seq.steps {
+					var pyErr, goErr error
+					if s.op == "group" {
+						pyErr = o.call("create_group", map[string]any{"store": py, "path": s.path, "zarr_format": format}, nil)
+						_, goErr = zarr.CreateGroup(ctx, gs, s.path, zarr.GroupSpec{ZarrFormat: format}, nil)
+					} else {
+						pyErr = o.call("consolidate", map[string]any{"store": py, "path": s.path}, nil)
+						_, goErr = zarr.ConsolidateMetadata(ctx, gs, s.path)
+					}
+					if pyErr != nil || goErr != nil {
+						t.Fatalf("%s %q: python %v; go %v", s.op, s.path, pyErr, goErr)
+					}
+				}
+				compareDirs(t, py, gd, seq.name)
+				compareMembers(t, o, py, gd, true)
+			})
+		}
+	}
+}
+
 // buildMixedTree builds with Go a hierarchy whose root has Zarr format f,
 // with members of format f, nodes of the other format (an array, and a
 // group holding one of each format) and, at "both", an array of each

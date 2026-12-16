@@ -459,6 +459,78 @@ func TestGroupsAndConsolidation(t *testing.T) {
 	}
 }
 
+// Consolidating a group reads its descendants from the store, not from
+// consolidated metadata stored below it, which may be older; groups
+// opened on their own keep their snapshots. A snapshot that lists no
+// members is a snapshot too. zarr-python 3.4.2 does the same.
+func TestReconsolidate(t *testing.T) {
+	ctx := context.Background()
+	walk := func(g *Group) []string {
+		t.Helper()
+		var rels []string
+		if err := g.Walk(ctx, func(rel string, _ Node) error { rels = append(rels, rel); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return rels
+	}
+	for _, format := range []int{3, 2} {
+		t.Run(fmt.Sprintf("v%d", format), func(t *testing.T) {
+			st := NewMemoryStore()
+			spec := GroupSpec{ZarrFormat: format}
+			must := func(_ any, err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(CreateGroup(ctx, st, "sub/first", spec, nil))
+			must(ConsolidateMetadata(ctx, st, "sub"))
+			must(CreateGroup(ctx, st, "sub/second", spec, nil))
+			root, err := ConsolidateMetadata(ctx, st, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"sub", "sub/first", "sub/second"}
+			reopened, err := OpenGroup(ctx, st, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, g := range []*Group{root, reopened} {
+				if got := walk(g); !slices.Equal(got, want) {
+					t.Errorf("root lists %v, want %v", got, want)
+				}
+			}
+			sub, err := OpenGroup(ctx, st, "sub", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := walk(sub); !slices.Equal(got, []string{"first"}) {
+				t.Errorf("sub, opened with its own snapshot, lists %v", got)
+			}
+
+			st = NewMemoryStore()
+			must(CreateGroup(ctx, st, "", spec, nil))
+			empty, err := ConsolidateMetadata(ctx, st, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			must(CreateGroup(ctx, st, "late", spec, nil))
+			if reopened, err = OpenGroup(ctx, st, "", nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, g := range []*Group{empty, reopened} {
+				names, err := g.MemberNames(ctx)
+				if !g.Consolidated() || err != nil || len(names) != 0 {
+					t.Errorf("empty snapshot: consolidated %v, members %v, %v", g.Consolidated(), names, err)
+				}
+				if _, err := g.Member(ctx, "late"); !errors.Is(err, ErrNotFound) {
+					t.Errorf("a member added later: %v", err)
+				}
+			}
+		})
+	}
+}
+
 // NewArray serves arrays from any ChunkSource, as Icechunk does. Arrays
 // use their source from several goroutines at once.
 type mapChunks struct {
