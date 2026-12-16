@@ -20,6 +20,9 @@ import (
 // is set, as zarr-python does. For sharded arrays only the inner chunks
 // the selection touches are decoded and re-encoded.
 func (a *Array) Set(ctx context.Context, data *NDArray, sel ...DimSelector) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ds, err := normalizeSelection(sel, a.meta.Shape)
 	if err != nil {
 		return err
@@ -42,6 +45,9 @@ func (a *Array) Set(ctx context.Context, data *NDArray, sel ...DimSelector) erro
 // Write stores data at the region starting at start (data.Shape is the
 // region's extent).
 func (a *Array) Write(ctx context.Context, start []uint64, data *NDArray) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sel, err := a.regionSelection(start, data.Shape)
 	if err != nil {
 		return err
@@ -53,6 +59,9 @@ func (a *Array) Write(ctx context.Context, start []uint64, data *NDArray) error 
 // 1-D with one value per point, or a single value. With repeated points
 // the last value wins.
 func (a *Array) SetCoordinates(ctx context.Context, data *NDArray, coords ...[]int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	points, err := a.points(coords)
 	if err != nil {
 		return err
@@ -67,6 +76,9 @@ func (a *Array) SetCoordinates(ctx context.Context, data *NDArray, coords ...[]i
 
 // SetMask writes the elements where mask is true (see GetMask).
 func (a *Array) SetMask(ctx context.Context, data *NDArray, mask *NDArray) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	coords, err := a.maskCoords(mask)
 	if err != nil {
 		return err
@@ -76,6 +88,9 @@ func (a *Array) SetMask(ctx context.Context, data *NDArray, mask *NDArray) error
 
 // SetBlocks writes whole chunks selected by chunk index (see GetBlocks).
 func (a *Array) SetBlocks(ctx context.Context, data *NDArray, sel ...DimSelector) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s, err := a.blockSelection(sel)
 	if err != nil {
 		return err
@@ -523,6 +538,9 @@ func forEachOutside(oldGrid, newGrid []uint64, fn func(coords []uint64) bool) {
 // yourself). A shape the array could not be opened with is refused, and
 // so is a shrink that cannot be carried out, before anything changes.
 func (a *Array) Resize(ctx context.Context, shape []uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(shape) != a.NDim() {
@@ -583,6 +601,9 @@ func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 // array keeps its new length, with fill values where data was not
 // written: reopen it and check its shape before appending again.
 func (a *Array) Append(ctx context.Context, data *NDArray, axis int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if data == nil {
 		return fmt.Errorf("zarr: no data to write")
 	}

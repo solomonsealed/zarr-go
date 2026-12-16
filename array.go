@@ -212,6 +212,9 @@ func (a *Array) checkCoords(coords []uint64) error {
 // selectors select all of the remaining dimensions). Index selectors drop
 // their dimension, so selecting a single element returns a 0-d array.
 func (a *Array) Get(ctx context.Context, sel ...DimSelector) (*NDArray, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ds, err := normalizeSelection(sel, a.meta.Shape)
 	if err != nil {
 		return nil, err
@@ -256,6 +259,9 @@ func (a *Array) SelectionShape(sel ...DimSelector) ([]uint64, error) {
 
 // Read reads the region starting at start with extent count.
 func (a *Array) Read(ctx context.Context, start, count []uint64) (*NDArray, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sel, err := a.regionSelection(start, count)
 	if err != nil {
 		return nil, err
@@ -286,6 +292,9 @@ func (a *Array) regionSelection(start, count []uint64) ([]DimSelector, error) {
 // dimension, all of the same length (a list of length 1 is broadcast).
 // The result is 1-D, in the order of the points.
 func (a *Array) GetCoordinates(ctx context.Context, coords ...[]int64) (*NDArray, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	points, err := a.points(coords)
 	if err != nil {
 		return nil, err
@@ -300,6 +309,9 @@ func (a *Array) GetCoordinates(ctx context.Context, coords ...[]int64) (*NDArray
 // GetMask reads the elements where mask (a bool array of the array's
 // shape) is true, in C order (zarr-python's get_mask_selection).
 func (a *Array) GetMask(ctx context.Context, mask *NDArray) (*NDArray, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	coords, err := a.maskCoords(mask)
 	if err != nil {
 		return nil, err
@@ -311,6 +323,9 @@ func (a *Array) GetMask(ctx context.Context, mask *NDArray) (*NDArray, error) {
 // chunk index: Index or Slice (step 1) per dimension (zarr-python's
 // get_block_selection). No dimension is dropped.
 func (a *Array) GetBlocks(ctx context.Context, sel ...DimSelector) (*NDArray, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s, err := a.blockSelection(sel)
 	if err != nil {
 		return nil, err
@@ -322,6 +337,9 @@ func (a *Array) GetBlocks(ctx context.Context, sel ...DimSelector) (*NDArray, er
 // including any part beyond the array's edge. Missing chunks are returned
 // filled with the fill value.
 func (a *Array) ReadChunk(ctx context.Context, coords []uint64) (*NDArray, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := a.checkCoords(coords); err != nil {
 		return nil, err
 	}

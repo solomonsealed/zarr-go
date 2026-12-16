@@ -168,6 +168,29 @@ optional byte range (including suffix ranges), plus `Set`/`Delete` and
 its own `DeleteDir`, zarr-python's `delete_dir`, which `Overwrite` then
 calls to clear the path, as zarr-python does.
 
+**Cancellation.** Every call taking a `context.Context` fails with its
+error once it is done, before anything else, even with nothing to do (an
+empty selection) and whether or not the store looks at the context. Calls
+also stop between steps: before each chunk they read, write or delete, each
+key they delete or document they write, and each node `Walk` visits. What
+a call canceled part way leaves:
+
+- Writes (`Set` and the like): each chunk holds its old or its new values.
+- Creating a node: missing parent groups may exist; the node's own
+  documents are written with the one that makes it a node (`zarr.json`,
+  `.zarray`, `.zgroup`) last, so it appears only once complete. With
+  `Overwrite` the old node's metadata is deleted first (unless the store
+  has its own `DeleteDir`), so the old node is gone even if some of its
+  chunks remain.
+- `Resize` deletes the chunks outside the new shape before storing it, so
+  an interrupted shrink keeps the old shape, with fill values where chunks
+  were deleted.
+- `Append` keeps its new length once it has grown the array: check the
+  shape before appending again.
+- `ConsolidateMetadata` reads every node before writing anything.
+
+Otherwise, running the call again with a live context finishes it.
+
 ## Values
 
 `NDArray` holds an array in C order: fixed-size elements little-endian in
@@ -238,7 +261,9 @@ the operation again must give what it gives without failures (except for
 `Append`, which keeps its new length when writing fails after it has grown
 the array). `TestRejectedOperations` checks that operations refused by
 validation, or started with a canceled context, leave every key and value
-as it was. The stores'
+as it was, and `TestCanceledContext` that every call taking a context
+fails with its error when it is canceled beforehand, even with nothing to
+do, leaving memory and local stores unchanged. The stores'
 own error paths (file permissions, broken archives, HTTP and S3 failures)
 have tests of their own.
 
