@@ -1,7 +1,9 @@
 package zarr
 
 import (
+	"context"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"sort"
@@ -464,14 +466,10 @@ func dimChunks(g chunkGrid, dim int, s dimSel) ([]uint64, []dimProj) {
 		// Strided: walk chunk by chunk.
 		i := uint64(0)
 		for i < n {
-			pos := s.start + i*s.step
-			ci := g.index(dim, pos)
-			cstart, csize := g.span(dim, ci)
-			cend := cstart + csize
-			last := min(n-1, (cend-1-s.start)/s.step)
+			ci, p := stridedChunk(g, dim, s, i)
 			idx = append(idx, ci)
-			projs = append(projs, dimProj{start: pos - cstart, step: s.step, n: last - i + 1, out: i})
-			i = last + 1
+			projs = append(projs, p)
+			i += p.n
 		}
 		return idx, projs
 	}
@@ -496,34 +494,64 @@ func dimChunks(g chunkGrid, dim int, s dimSel) ([]uint64, []dimProj) {
 	return idx, projs
 }
 
-// orthoTasks splits an orthogonal selection into per-chunk tasks.
-func orthoTasks(g chunkGrid, sel []dimSel) []chunkTask {
-	nd := len(sel)
-	idx := make([][]uint64, nd)
-	projs := make([][]dimProj, nd)
-	for d := range sel {
-		idx[d], projs[d] = dimChunks(g, d, sel[d])
-		if len(idx[d]) == 0 {
-			return nil
+// stridedChunk projects the part of s in the chunk containing its ith element.
+func stridedChunk(g chunkGrid, dim int, s dimSel, i uint64) (uint64, dimProj) {
+	pos := s.start + i*s.step
+	ci := g.index(dim, pos)
+	cstart, csize := g.span(dim, ci)
+	last := min(s.count-1, (cstart+csize-1-s.start)/s.step)
+	return ci, dimProj{start: pos - cstart, step: s.step, n: last - i + 1, out: i}
+}
+
+// orthoTasks yields per-chunk tasks in C order. Explicit index lists must
+// be grouped once per dimension; strided dimensions can be visited directly.
+func orthoTasks(ctx context.Context, g chunkGrid, sel []dimSel) iter.Seq[chunkTask] {
+	return func(yield func(chunkTask) bool) {
+		for _, s := range sel {
+			if s.len() == 0 {
+				return
+			}
 		}
-	}
-	var tasks []chunkTask
-	counts := make([]uint64, nd)
-	for d := range counts {
-		counts[d] = uint64(len(idx[d]))
-	}
-	forEachIndex(counts, func(_ uint64, k []uint64) bool {
-		t := chunkTask{coords: make([]uint64, nd)}
-		p := make(orthoProj, nd)
-		for d := range k {
-			t.coords[d] = idx[d][k[d]]
-			p[d] = projs[d][k[d]]
+		nd := len(sel)
+		idx := make([][]uint64, nd)
+		projs := make([][]dimProj, nd)
+		for d, s := range sel {
+			if ctx.Err() != nil {
+				return
+			}
+			if s.list != nil {
+				idx[d], projs[d] = dimChunks(g, d, s)
+			}
 		}
-		t.proj = p
-		tasks = append(tasks, t)
-		return true
-	})
-	return tasks
+		coords := make([]uint64, nd)
+		proj := make(orthoProj, nd)
+		var walk func(int) bool
+		walk = func(d int) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			if d == nd {
+				return yield(chunkTask{coords: slices.Clone(coords), proj: slices.Clone(proj)}) && ctx.Err() == nil
+			}
+			if sel[d].list != nil {
+				for i, ci := range idx[d] {
+					coords[d], proj[d] = ci, projs[d][i]
+					if !walk(d + 1) {
+						return false
+					}
+				}
+				return true
+			}
+			for i := uint64(0); i < sel[d].count; i += proj[d].n {
+				coords[d], proj[d] = stridedChunk(g, d, sel[d], i)
+				if !walk(d + 1) {
+					return false
+				}
+			}
+			return true
+		}
+		walk(0)
+	}
 }
 
 // pointTasks splits a coordinate selection (points[i] holds the nd

@@ -409,9 +409,11 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 	}
 	if nested != nil {
 		for _, nd := range needs {
-			p.do(func() error {
+			if !p.do(func() error {
 				return nested.readPartial(p.ctx, subSource(src, int64(nd.off), int64(nd.n)), innerSpec, nd.proj, out, outStrides, 1)
-			})
+			}) {
+				break
+			}
 		}
 		return p.wait()
 	}
@@ -426,7 +428,7 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 			j++
 		}
 		group, start := needs[i:j], needs[i].off
-		p.do(func() error {
+		if !p.do(func() error {
 			data, ok, err := src(p.ctx, ByteRange{Offset: int64(start), Length: int64(end - start)})
 			if err != nil || !ok {
 				return err
@@ -440,7 +442,9 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 				}
 			}
 			return nil
-		})
+		}) {
+			break
+		}
 		i = j
 	}
 	return p.wait()
