@@ -10,6 +10,7 @@ package httpstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,8 +25,10 @@ import (
 var _ zarr.Store = (*HTTP)(nil)
 
 // HTTP reads a Zarr hierarchy over HTTP(S), with Range requests for
-// partial reads. It cannot list keys, so groups need consolidated
-// metadata to enumerate their members.
+// partial reads, or, from NewObject, one object at exactly its URL. It
+// cannot list keys, so groups need consolidated metadata to enumerate
+// their members. Its errors leave out the URL's user info and the values
+// of its query.
 type HTTP struct {
 	base   *url.URL // without a fragment
 	client *http.Client
@@ -33,6 +36,10 @@ type HTTP struct {
 	Header http.Header
 
 	mu sync.Mutex
+
+	// For a store from NewObject: the object's URL, and the key it
+	// answers to.
+	object, key string
 }
 
 // New returns a store reading keys below baseURL. Each key goes into the
@@ -66,10 +73,17 @@ func (s *HTTP) url(key string) string {
 }
 
 func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url(key), nil)
+	u := s.object
+	if u == "" {
+		u = s.url(key)
+	} else if key != s.key {
+		return nil, false, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, false, err
 	}
+	shown := redact(req.URL) // in errors
 	for k, v := range s.Header {
 		req.Header[k] = v
 	}
@@ -84,6 +98,9 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
+		if ue, ok := errors.AsType[*url.Error](err); ok {
+			ue.URL = shown
+		}
 		return nil, false, err
 	}
 	defer resp.Body.Close()
@@ -105,19 +122,19 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 			return nil, true, err
 		}
 		if err := checkRange(r, resp.Header.Get("Content-Range"), len(data)); err != nil {
-			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
+			return nil, true, fmt.Errorf("httpstore: GET %s: %w", shown, err)
 		}
 		return data, true, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 		data, err := notSatisfiable(r, resp.Header.Get("Content-Range"))
 		if err != nil {
-			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
+			return nil, true, fmt.Errorf("httpstore: GET %s: %w", shown, err)
 		}
 		return data, true, nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return nil, false, &HTTPError{URL: req.URL.String(), Status: resp.StatusCode, Body: string(bytes.TrimSpace(body))}
+	return nil, false, &HTTPError{URL: shown, Status: resp.StatusCode, Body: string(bytes.TrimSpace(body))}
 }
 
 // checkRange checks that a 206 response of n bytes with the given
@@ -204,7 +221,7 @@ func parseContentRange(s string) (first, last, size int64, ok bool) {
 
 // HTTPError is an unexpected HTTP response.
 type HTTPError struct {
-	URL    string
+	URL    string // without its user info or the values of its query
 	Status int
 	Body   string
 }
