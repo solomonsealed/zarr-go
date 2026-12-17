@@ -50,3 +50,6 @@ jobs:
       # so that the output of a failing test is never cut off.
       - run: ZARR_PYTHON=.venv/bin/python go test ./consistency/ -zarr.cases=300 -v 2>&1 | grep -v -E '^\s*(=== (RUN|PAUSE|CONT|NAME)|--- (PASS|SKIP))'
         shell: bash
+      # internal/xz against Python's lzma module and numcodecs. The path is
+      # absolute because the tests run Python from a temporary directory.
+      - run: ZARR_PYTHON="$PWD/.venv/bin/python" go test -count=1 -run Python -v ./internal/xz

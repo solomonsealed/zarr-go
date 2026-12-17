@@ -5,6 +5,8 @@ name: fuzz
 # workflow only replays the seeds: f.Add calls and testdata/fuzz.
 # Pull requests that change this file run it for a minute per target.
 # TestFuzzWorkflow checks that the matrix lists every fuzz target.
+# The random-seed job runs the consistency suite's random cases against
+# zarr-python with another seed each time; the ci workflow uses seed 1.
 on:
   schedule:
     - cron: "23 4 * * *"
@@ -73,3 +75,23 @@ jobs:
           name: fuzz-${{ matrix.target.id }}
           path: failing/
           if-no-files-found: ignore
+
+  random-seed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m venv .venv && .venv/bin/pip install -r consistency/requirements.txt
+      # The seeded tests, with the run number as the seed: a re-run repeats
+      # it, and the command below with that seed reproduces a failure.
+      - name: Random cases, -zarr.seed=${{ github.run_number }}
+        run: ZARR_PYTHON=.venv/bin/python go test ./consistency/ -run '^(TestRandomCases|TestAttributeJSON|TestDatetimeConversions)$' -zarr.cases=300 -zarr.seed="$SEED" -v 2>&1 | grep -v -E '^\s*(=== (RUN|PAUSE|CONT|NAME)|--- (PASS|SKIP))'
+        shell: bash
+        env:
+          SEED: ${{ github.run_number }}
