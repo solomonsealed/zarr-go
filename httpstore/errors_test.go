@@ -199,7 +199,7 @@ func TestHTTPErrors(t *testing.T) {
 		t.Errorf("503: %v", err)
 	}
 
-	for _, u := range []string{"ftp://host/x", "http://[::1", "relative/path"} {
+	for _, u := range []string{"ftp://host/x", "http://[::1", "relative/path", "http:opaque", "https:///no-host"} {
 		if _, err := New(u, nil); err == nil {
 			t.Errorf("New(%q) accepted", u)
 		}
