@@ -713,7 +713,7 @@ func TestByteRange(t *testing.T) {
 		{ByteRange{Offset: 11}, "bytes 11-", false, "!"},
 		{ByteRange{Offset: 8, Length: 3}, "bytes 8-10", false, "!"},
 		{ByteRange{Offset: -11}, "last 11 bytes", false, "!"},
-		{ByteRange{Offset: 1, Length: math.MaxInt64}, fmt.Sprintf("bytes 1-%d", math.MaxInt64), false, "!"},
+		{ByteRange{Offset: 1, Length: math.MaxInt64}, fmt.Sprintf("bytes 1-%d", int64(math.MaxInt64)), false, "!"},
 	} {
 		if s := tc.r.String(); s != tc.str {
 			t.Errorf("%#v.String() = %q, want %q", tc.r, s, tc.str)

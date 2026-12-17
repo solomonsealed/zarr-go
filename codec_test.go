@@ -123,6 +123,32 @@ func TestNewCodecErrors(t *testing.T) {
 	}
 }
 
+// TestLZMAExtremePreset: Python's lzma.PRESET_EXTREME is 2^31, beyond a
+// 32-bit int, and such arrays must still open on 32-bit platforms.
+func TestLZMAExtremePreset(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	// As numcodecs writes LZMA(preset=9 | lzma.PRESET_EXTREME).
+	st.Set(ctx, "a/.zarray", []byte(`{"zarr_format": 2, "shape": [3], "chunks": [3], "dtype": "<i2",
+		"compressor": {"id": "lzma", "format": 1, "check": -1, "preset": 2147483657, "filters": null},
+		"fill_value": 0, "order": "C", "filters": null}`))
+	a, err := OpenArray(ctx, st, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := FromSlice([]uint64{3}, []int16{1, -2, 300})
+	if err := a.Set(ctx, data); err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.ReadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := got.Values(); !slices.Equal(v.([]int16), []int16{1, -2, 300}) {
+		t.Errorf("read back %v", v)
+	}
+}
+
 func TestCodecSpecJSON(t *testing.T) {
 	for _, tc := range []struct {
 		spec CodecSpec
