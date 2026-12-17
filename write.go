@@ -58,7 +58,7 @@ func (a *Array) Set(ctx context.Context, data *NDArray, sel ...DimSelector) erro
 			strides = expanded
 		}
 	}
-	return a.writeTasks(ctx, orthoTasks(a.meta.grid, ds), data, strides)
+	return a.writeTasks(ctx, orthoTasks(ctx, a.meta.grid, ds), data, strides)
 }
 
 // Write stores data at the region starting at start (data.Shape is the
@@ -93,7 +93,7 @@ func (a *Array) SetCoordinates(ctx context.Context, data *NDArray, coords ...[]i
 	if err != nil {
 		return err
 	}
-	return a.writeTasks(ctx, pointTasks(a.meta.grid, a.NDim(), points), data, strides)
+	return a.writeTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points)), data, strides)
 }
 
 // SetMask writes the elements where mask is true (see GetMask).
@@ -158,20 +158,25 @@ func broadcastStrides(data *NDArray, shape []uint64) ([]uint64, error) {
 }
 
 // writeTasks applies a write chunk by chunk.
-func (a *Array) writeTasks(ctx context.Context, tasks []chunkTask, data *NDArray, dataStrides []uint64) error {
+func (a *Array) writeTasks(ctx context.Context, tasks iter.Seq[chunkTask], data *NDArray, dataStrides []uint64) error {
 	w, err := a.chunkWriter()
 	if err != nil {
 		return err
 	}
-	if len(tasks) == 0 {
-		return nil
+	var p *pool
+	for t := range tasks {
+		if p == nil {
+			if err := a.storeRepair(ctx); err != nil {
+				return err
+			}
+			p = newPool(ctx, a.concurrency)
+		}
+		if !p.do(func() error { return a.writeChunk(p.ctx, w, t, data, dataStrides) }) {
+			break
+		}
 	}
-	if err := a.storeRepair(ctx); err != nil {
-		return err
-	}
-	p := newPool(ctx, a.concurrency)
-	for _, t := range tasks {
-		p.do(func() error { return a.writeChunk(p.ctx, w, t, data, dataStrides) })
+	if p == nil {
+		return ctx.Err()
 	}
 	return p.wait()
 }
@@ -633,8 +638,7 @@ func (a *Array) Resize(ctx context.Context, shape []uint64) error {
 	}
 	p := newPool(ctx, a.concurrency)
 	for c := range outside {
-		p.do(func() error { return w.DeleteChunk(p.ctx, c) })
-		if p.ctx.Err() != nil {
+		if !p.do(func() error { return w.DeleteChunk(p.ctx, c) }) {
 			break // a failed deletion cancels the rest
 		}
 	}

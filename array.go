@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"iter"
 	"slices"
 	"sync"
 )
@@ -235,7 +236,7 @@ func (a *Array) Get(ctx context.Context, sel ...DimSelector) (*NDArray, error) {
 		return nil, fmt.Errorf("zarr: selection of shape %v is too large", squeezed)
 	}
 	out := newFilled(shape, a.meta.DataType, a.meta.fill)
-	if err := a.readTasks(ctx, orthoTasks(a.meta.grid, ds), out, stridesOf(shape)); err != nil {
+	if err := a.readTasks(ctx, orthoTasks(ctx, a.meta.grid, ds), out, stridesOf(shape)); err != nil {
 		return nil, err
 	}
 	if squeezed == nil {
@@ -304,7 +305,7 @@ func (a *Array) GetCoordinates(ctx context.Context, coords ...[]int64) (*NDArray
 		return nil, err
 	}
 	out := newFilled([]uint64{uint64(len(points))}, a.meta.DataType, a.meta.fill)
-	if err := a.readTasks(ctx, pointTasks(a.meta.grid, a.NDim(), points), out, []uint64{1}); err != nil {
+	if err := a.readTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points)), out, []uint64{1}); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -340,7 +341,7 @@ func (a *Array) GetMask(ctx context.Context, mask *NDArray) (*NDArray, error) {
 		return nil, err
 	}
 	out := newFilled(shape, a.meta.DataType, a.meta.fill)
-	if err := a.readTasks(ctx, tasks, out, []uint64{1}); err != nil {
+	if err := a.readTasks(ctx, slices.Values(tasks), out, []uint64{1}); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -395,17 +396,14 @@ func (a *Array) ReadChunk(ctx context.Context, coords []uint64) (*NDArray, error
 }
 
 // readTasks reads the selected parts of chunks into out.
-func (a *Array) readTasks(ctx context.Context, tasks []chunkTask, out *NDArray, outStrides []uint64) error {
-	if len(tasks) == 0 {
-		return nil
-	}
+func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *NDArray, outStrides []uint64) error {
 	p := newPool(ctx, a.concurrency)
 	sc := a.pipe.sharding()
 	// The pools of a shard's read nest in this one, so their store calls
 	// share one limit.
 	io := make(limiter, max(a.concurrency, 1))
-	for _, t := range tasks {
-		p.do(func() error {
+	for t := range tasks {
+		if !p.do(func() error {
 			_, spec := a.chunkSpec(t.coords)
 			if sc != nil {
 				// Separate pool inside: waiting on the outer one from a
@@ -425,7 +423,9 @@ func (a *Array) readTasks(ctx context.Context, tasks []chunkTask, out *NDArray, 
 			}
 			gather(out, outStrides, c, t.proj)
 			return nil
-		})
+		}) {
+			break
+		}
 	}
 	return p.wait()
 }
@@ -652,7 +652,8 @@ type pool struct {
 	parent context.Context
 	ctx    context.Context
 	cancel context.CancelFunc
-	sem    chan struct{}
+	tasks  chan func() error
+	left   int
 	wg     sync.WaitGroup
 	once   sync.Once
 	err    error
@@ -660,33 +661,51 @@ type pool struct {
 
 func newPool(parent context.Context, n int) *pool {
 	ctx, cancel := context.WithCancel(parent)
-	return &pool{parent: parent, ctx: ctx, cancel: cancel, sem: make(chan struct{}, max(n, 1))}
+	return &pool{parent: parent, ctx: ctx, cancel: cancel, tasks: make(chan func() error), left: max(n, 1)}
 }
 
-func (p *pool) do(task func() error) {
-	select {
-	case p.sem <- struct{}{}:
-	case <-p.ctx.Done():
-		p.fail(p.ctx.Err())
-		return
+// do hands a task to an idle worker, starting one if needed and within the
+// limit. The producer waits when all workers are busy.
+func (p *pool) do(task func() error) bool {
+	if p.ctx.Err() != nil {
+		return false
 	}
-	p.wg.Add(1)
-	go func() {
-		defer func() { <-p.sem; p.wg.Done() }()
-		// A panic here would take down the whole program (in a Worker: the
-		// isolate serving every in-flight request).
-		defer func() {
-			if r := recover(); r != nil {
-				p.fail(fmt.Errorf("zarr: panic while processing a chunk: %v", r))
-			}
-		}()
+	select {
+	case p.tasks <- task:
+		return true
+	default:
+	}
+	if p.left > 0 {
+		p.left--
+		p.wg.Add(1)
+		go p.work()
+	}
+	select {
+	case p.tasks <- task:
+		return true
+	case <-p.ctx.Done():
+		return false
+	}
+}
+
+func (p *pool) work() {
+	defer p.wg.Done()
+	// A panic here would take down the whole program (in a Worker: the
+	// isolate serving every in-flight request).
+	defer func() {
+		if r := recover(); r != nil {
+			p.fail(fmt.Errorf("zarr: panic while processing a chunk: %v", r))
+		}
+	}()
+	for task := range p.tasks {
 		if p.ctx.Err() != nil {
 			return
 		}
 		if err := task(); err != nil {
 			p.fail(err)
+			return
 		}
-	}()
+	}
 }
 
 func (p *pool) fail(err error) {
@@ -699,6 +718,7 @@ func (p *pool) fail(err error) {
 // wait returns the first error, or the caller's context's: once that is
 // done, tasks are skipped, and callers stop adding them.
 func (p *pool) wait() error {
+	close(p.tasks)
 	p.wg.Wait()
 	p.cancel()
 	if p.err == nil {
