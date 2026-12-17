@@ -1,9 +1,11 @@
 package zarr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -167,6 +169,122 @@ func TestRepairStoredBeforeFirstWrite(t *testing.T) {
 			t.Errorf("valid metadata replaced by\n%s", doc)
 		}
 	})
+}
+
+// Before its first write, an array whose repair is pending refuses stored
+// metadata that another writer replaced with metadata describing other
+// chunks, or deleted: nothing is stored, and a new reader of the array
+// reads it (#29). Other changes are kept.
+func TestRepairRefusesChangedMetadata(t *testing.T) {
+	ctx := context.Background()
+	le := `[{"name": "bytes", "configuration": {"endian": "little"}}]`
+	v3 := v3ArrayDoc(`[6]`, regularGridJSON(`[0]`), le)
+	v3Valid := v3ArrayDoc(`[6]`, regularGridJSON(`[1]`), le)
+	v2 := v2ArrayDoc(`[6]`, `[0]`)
+	v2Valid := v2ArrayDoc(`[6]`, `[1]`)
+	for _, c := range []struct {
+		name, opened string // the array's document when opened
+		key, now     string // the document stored at key before writing; "" deletes it
+		refused      bool
+	}{
+		{"v3 checksum added", v3, "zarr.json", v3ArrayDoc(`[6]`, regularGridJSON(`[1]`), `[{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}]`), true},
+		{"v3 byte order", v3, "zarr.json", strings.Replace(v3Valid, "little", "big", 1), true},
+		{"v3 data type", v3, "zarr.json", strings.Replace(v3Valid, `"int16"`, `"uint16"`, 1), true},
+		{"v3 fill value", v3, "zarr.json", strings.Replace(v3Valid, `"fill_value": 0`, `"fill_value": 5`, 1), true},
+		{"v3 chunk key encoding", v3, "zarr.json", strings.Replace(v3Valid, `"separator": "/"`, `"separator": "."`, 1), true},
+		{"v3 shape", v3, "zarr.json", v3ArrayDoc(`[4]`, regularGridJSON(`[1]`), le), true},
+		{"v3 deleted", v3, "zarr.json", "", true},
+		{"v3 attributes", v3, "zarr.json", strings.Replace(v3, `"attributes": {}`, `"attributes": {"title": "kept"}`, 1), false},
+		{"v3 dimension names", v3, "zarr.json", strings.Replace(v3Valid, `"attributes"`, `"dimension_names": ["x"], "attributes"`, 1), false},
+		{"v2 compressor added", v2, ".zarray", strings.Replace(v2Valid, `"compressor": null`, `"compressor": {"id": "zlib", "level": 1}`, 1), true},
+		{"v2 byte order", v2, ".zarray", strings.Replace(v2Valid, `"<i2"`, `">i2"`, 1), true},
+		{"v2 fill value", v2, ".zarray", strings.Replace(v2Valid, `"fill_value": 0`, `"fill_value": 5`, 1), true},
+		{"v2 dimension separator", v2, ".zarray", strings.Replace(v2Valid, `"compressor": null`, `"compressor": null, "dimension_separator": "/"`, 1), true},
+		{"v2 deleted", v2, ".zarray", "", true},
+		{"v2 attributes", v2, ".zattrs", `{"title": "kept"}`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewMemoryStore()
+			doc := "a/zarr.json"
+			if strings.Contains(c.opened, `"zarr_format": 2`) {
+				doc = "a/.zarray"
+			}
+			s.Set(ctx, doc, []byte(c.opened))
+			a, err := OpenArray(ctx, s, "a", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.now == "" {
+				s.Delete(ctx, "a/"+c.key)
+			} else {
+				s.Set(ctx, "a/"+c.key, []byte(c.now))
+			}
+			before := maps.Clone(s.data)
+			one, _ := FromSlice([]uint64{1}, []int16{7})
+			err = a.Set(ctx, one, Index(1))
+			if !c.refused {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err == nil {
+					t.Error("written")
+				}
+				if !maps.EqualFunc(s.data, before, bytes.Equal) {
+					t.Errorf("%v: stored %v", err, slices.Sorted(maps.Keys(s.data)))
+				}
+			}
+			if c.now == "" {
+				if !errors.Is(err, ErrNotFound) {
+					t.Errorf("got %v, want ErrNotFound", err)
+				}
+				return
+			}
+			// A new reader decodes the chunk written, or reads none.
+			b, err := OpenArray(ctx, s, "a", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := b.Get(ctx, Index(1))
+			want := b.FillValue().Data
+			if !c.refused {
+				want = one.Data
+			}
+			if err != nil || !bytes.Equal(got.Data, want) {
+				t.Errorf("a new reader reads %v, %v; want %v", got, err, want)
+			}
+			if !c.refused && b.Metadata().RepairPending() {
+				t.Error("repair not stored")
+			}
+			if !c.refused && strings.Contains(c.now, "kept") && b.Attributes()["title"] != "kept" {
+				t.Errorf("attributes %v", b.Attributes())
+			}
+		})
+	}
+
+	// Another writer storing the repair is no change, though it writes
+	// the compressor's settings in another key order.
+	s := NewMemoryStore()
+	s.Set(ctx, "a/.zarray", []byte(`{"chunks": [0], "compressor": {"blocksize": 0, "clevel": 5, "cname": "lz4", "id": "blosc", "shuffle": 1}, "dtype": "<i2", "fill_value": 0, "filters": null, "order": "C", "shape": [6], "zarr_format": 2}`))
+	first, err := OpenArray(ctx, s, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := OpenArray(ctx, s, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, a := range []*Array{second, first} {
+		v, _ := FromSlice([]uint64{1}, []int16{int16(i + 1)})
+		if err := a.Set(ctx, v, Index(int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a, err := OpenArray(ctx, s, "a", nil); err != nil {
+		t.Fatal(err)
+	} else if got, err := a.ReadAll(ctx); err != nil || !slices.Equal(got.Data, []byte{1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0}) {
+		t.Errorf("read %v, %v", got, err)
+	}
 }
 
 func TestConsolidatedMetadataKeepsStoredDocument(t *testing.T) {

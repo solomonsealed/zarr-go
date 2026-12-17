@@ -259,6 +259,14 @@ Icechunk repositories.
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.
 - Concurrent writes to the same chunk are not coordinated, as in zarr-python.
+- An `Array` keeps the metadata it was opened with, as zarr-python's does,
+  and writes chunks by it after another writer has changed the stored
+  metadata. The exception is an array whose repair moves chunks
+  (`Metadata.RepairPending`): before its first write it reads the stored
+  metadata again, and refuses to write if it was deleted or now describes
+  other chunks (another shape, data type, grid, chunk key encoding, fill
+  value or codecs). Another writer can still change it between that check
+  and the chunks written after it.
 - Attributes written from Go maps have sorted keys.
 - A JSON string escape of a lone surrogate (`"\ud800"`, which Python
   keeps) is read as U+FFFD, so attributes holding one are written back

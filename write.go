@@ -184,9 +184,12 @@ func (a *Array) writeTasks(ctx context.Context, tasks []chunkTask, data *NDArray
 // storeRepair stores the repaired metadata of an array read from a stored
 // document whose repair moves chunks (see Metadata.RepairPending), before
 // chunks are written under it, as zarr-python does. The stored document is
-// read again, since another writer may have replaced it: if that one lays
-// out chunks differently, the write fails and nothing is stored; if it
-// needs no repair, it is kept.
+// read again, since another writer may have replaced or deleted it: if it
+// is gone, or describes chunks that the array would write differently (see
+// sameChunks), the write fails and nothing is stored; if it needs no
+// repair, it is kept. The check narrows the race with other writers but
+// does not close it: one can still replace the document between the check
+// and the chunks written after it.
 func (a *Array) storeRepair(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -211,53 +214,110 @@ func (a *Array) storeRepair(ctx context.Context) error {
 			stored[n] = b
 		}
 	}
-	if doc, ok := stored[names[0]]; ok {
-		var cur *Metadata
-		var err error
-		if a.meta.ZarrFormat == 2 {
-			cur, err = ParseMetadataV2(doc, stored[".zattrs"])
-		} else {
-			cur, err = parseV3Metadata(doc)
-		}
+	doc, ok := stored[names[0]]
+	if !ok {
+		return fmt.Errorf("%w: array %q: its metadata was deleted after the array was opened (nothing was stored)", ErrNotFound, a.path)
+	}
+	var cur *Metadata
+	var err error
+	if a.meta.ZarrFormat == 2 {
+		cur, err = ParseMetadataV2(doc, stored[".zattrs"])
+	} else {
+		cur, err = parseV3Metadata(doc)
+	}
+	if err != nil {
+		return fmt.Errorf("zarr: array %q: %w", a.path, err)
+	}
+	if !sameChunks(cur, a.meta) {
+		return fmt.Errorf("zarr: array %q: the metadata stored has changed since the array was opened; reopen the array to write to it (nothing was stored)", a.path)
+	}
+	if cur.stored != nil {
+		docs, err := cur.documents()
 		if err != nil {
-			return fmt.Errorf("zarr: array %q: %w", a.path, err)
+			return err
 		}
-		if chunkLayout(cur) != chunkLayout(a.meta) {
-			return fmt.Errorf("zarr: array %q: the metadata stored has changed since the array was opened; reopen the array to write to it (nothing was stored)", a.path)
+		for n, b := range docs {
+			if old, ok := stored[n]; ok && sameJSON(old, b) {
+				delete(docs, n)
+			}
 		}
-		if cur.stored != nil {
-			docs, err := cur.documents()
-			if err != nil {
-				return err
-			}
-			for n, b := range docs {
-				if old, ok := stored[n]; ok && sameJSON(old, b) {
-					delete(docs, n)
-				}
-			}
-			if err := setDocs(ctx, ws, a.path, docs); err != nil {
-				return err
-			}
+		if err := setDocs(ctx, ws, a.path, docs); err != nil {
+			return err
 		}
 	}
 	a.meta.stored = nil
 	return nil
 }
 
-// chunkLayout describes how an array's chunks are laid out: its chunk grid
-// and, if sharded, the inner chunk shape.
-func chunkLayout(m *Metadata) string {
-	g, _ := marshalPython(m.grid.json(), -1)
-	for _, c := range m.Codecs {
-		if c.Name == "sharding_indexed" {
-			var cfg struct {
-				ChunkShape json.RawMessage `json:"chunk_shape"`
-			}
-			json.Unmarshal(c.Configuration, &cfg)
-			return string(g) + " " + string(cfg.ChunkShape)
-		}
+// sameChunks reports whether the arrays a and b describe keep the same
+// chunks under the same keys, encoded the same way, so that chunks written
+// for one read back unchanged through the other: whether they agree in
+// shape, data type (and the byte order of a Zarr v2 dtype), chunk grid,
+// chunk key encoding, fill value and codecs (Zarr v2's order, filters and
+// compressor). Attributes, dimension names and extra fields may differ.
+func sameChunks(a, b *Metadata) bool {
+	bigEndian := func(m *Metadata) bool { return m.BigEndian && len(m.DataType.swapUnits()) > 0 }
+	grid := func(m *Metadata) string {
+		g, _ := marshalPython(m.grid.json(), -1)
+		return string(g)
 	}
-	return string(g)
+	compressor := func(m *Metadata) []CodecSpec {
+		if m.Compressor == nil {
+			return nil
+		}
+		return []CodecSpec{*m.Compressor}
+	}
+	ka, kb := a.ChunkKeyEncoding, b.ChunkKeyEncoding
+	return slices.Equal(a.Shape, b.Shape) &&
+		a.DataType.Equal(b.DataType) && bigEndian(a) == bigEndian(b) &&
+		grid(a) == grid(b) &&
+		ka.Name == kb.Name && ka.separator() == kb.separator() && ka.Template == kb.Template &&
+		bytes.Equal(a.fill.fixed, b.fill.fixed) && a.fill.str == b.fill.str &&
+		sameCodecs(a.Codecs, b.Codecs) &&
+		a.Order == b.Order && sameCodecs(a.Filters, b.Filters) && sameCodecs(compressor(a), compressor(b))
+}
+
+// sameCodecs reports whether two codec chains list the same codecs,
+// configured alike: configurations are compared as JSON values whatever
+// their key order, and an empty one is the same as none.
+func sameCodecs(x, y []CodecSpec) bool {
+	config := func(raw json.RawMessage) string {
+		if len(raw) == 0 || string(raw) == "null" {
+			return "{}"
+		}
+		v, err := parseOrdered(raw)
+		if err != nil {
+			return string(raw)
+		}
+		b, err := marshalPython(unordered(v), -1)
+		if err != nil {
+			return string(raw)
+		}
+		return string(b)
+	}
+	return slices.EqualFunc(x, y, func(c, d CodecSpec) bool {
+		return c.Name == d.Name && config(c.Configuration) == config(d.Configuration)
+	})
+}
+
+// unordered returns v, as parseOrdered decodes it, with its objects as
+// maps, which marshalPython writes with sorted keys.
+func unordered(v any) any {
+	switch x := v.(type) {
+	case jsonObject:
+		m := make(map[string]any, len(x))
+		for _, e := range x {
+			m[e.Key] = unordered(e.Value)
+		}
+		return m
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = unordered(e)
+		}
+		return out
+	}
+	return v
 }
 
 // sameJSON reports whether two JSON documents hold the same value, as
