@@ -12,6 +12,7 @@ import (
 	"hash/adler32"
 	"hash/crc32"
 	"io"
+	"runtime"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -441,6 +442,13 @@ var (
 	zstdErr  error
 )
 
+// lowEncoderMem makes zstd encoders keep smaller buffers in WebAssembly,
+// where memory is scarce. In Node, an encoder for 1000 x 1000 int32 or
+// float32 chunks then keeps 8 MB less, for the same output and no
+// measurable cost in time. Chunks over 8 MiB, zstd's window, take longer:
+// the history is moved for every 128 KiB block.
+const lowEncoderMem = runtime.GOARCH == "wasm"
+
 func unzstd(in []byte) ([]byte, error) {
 	zstdOnce.Do(func() {
 		zstdDec, zstdErr = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(1<<34))
@@ -534,6 +542,7 @@ func zstdBytes(in []byte, level int, checksum bool) ([]byte, error) {
 			zstd.WithEncoderLevel(lvl),
 			zstd.WithEncoderCRC(checksum),
 			zstd.WithEncoderConcurrency(1),
+			zstd.WithLowerEncoderMem(lowEncoderMem),
 			zstd.WithZeroFrames(true))
 	})
 	if e.err != nil {

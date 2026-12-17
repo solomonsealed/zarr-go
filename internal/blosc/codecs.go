@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 
 	"github.com/klauspost/compress/snappy"
@@ -164,6 +165,12 @@ func zlibDecompress(src, dst []byte) error {
 // ---------------------------------------------------------------------------
 // Zstd (ZSTD_compress / ZSTD_decompress).
 
+// lowEncoderMem makes zstd encoders keep smaller buffers in WebAssembly,
+// where memory is scarce: 8 MB less per encoder, for the same output and
+// no measurable cost in time, since blocks are far smaller than zstd's
+// window.
+const lowEncoderMem = runtime.GOARCH == "wasm"
+
 var zstdEncoders [23]struct {
 	once sync.Once
 	enc  *zstd.Encoder
@@ -181,6 +188,7 @@ func zstdEncoder(level int) (*zstd.Encoder, error) {
 			// matches (klauspost skips this below SpeedBetterCompression,
 			// which makes e.g. shuffled text incompressible).
 			zstd.WithAllLitEntropyCompression(true),
+			zstd.WithLowerEncoderMem(lowEncoderMem),
 			zstd.WithEncoderConcurrency(1))
 	})
 	return e.enc, e.err
