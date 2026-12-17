@@ -205,11 +205,14 @@ func NewCodec(spec CodecSpec, in ChunkSpec) (any, error) {
 	return newCodec(spec, in, false)
 }
 
+// parseConfig decodes a codec configuration. Numbers in it may be
+// Python's bare NaN, Infinity and -Infinity, which reach json.RawMessage
+// and json.Number fields as written; a float64 field refuses them.
 func parseConfig(cfg json.RawMessage, v any) error {
 	if len(cfg) == 0 || string(cfg) == "null" {
 		return nil
 	}
-	return json.Unmarshal(cfg, v)
+	return unmarshalPython(cfg, v)
 }
 
 // ---------------------------------------------------------------------------

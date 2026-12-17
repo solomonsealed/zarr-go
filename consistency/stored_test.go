@@ -180,6 +180,21 @@ func storedCases() []storedCase {
 		// Non-finite attributes, which Python's json writes bare.
 		v3("v3-attributes-non-finite", strings.Replace(v3Doc(`[5]`, `"float32"`, regular(`[2]`), `0.0`, bytesLE, ``), `"attributes": {}`, `"attributes": {"i": Infinity, "m": [-Infinity], "n": NaN}`, 1)),
 		{name: "v2-attributes-non-finite", docs: map[string]string{".zarray": v2Doc(`[5]`, `[2]`, `"<f4"`, `"NaN"`, ``), ".zattrs": `{"i": Infinity, "m": [-Infinity], "n": NaN}`}},
+		// Bare non-finite fill values and codec configurations: fill values
+		// are written back as strings, configurations as stored.
+		v3("v3-fill-bare-nan", v3Doc(`[5]`, `"float32"`, regular(`[2]`), `NaN`, bytesLE, ``)),
+		v3("v3-fill-bare-infinity", v3Doc(`[5]`, `"float64"`, regular(`[2]`), `-Infinity`, bytesLE, ``)),
+		v3("v3-fill-bare-complex", v3Doc(`[5]`, `"complex64"`, regular(`[2]`), `[NaN, Infinity]`, bytesLE, ``)),
+		v3("v3-fill-bare-struct", v3Doc(`[5]`, `{"name": "struct", "configuration": {"fields": [{"name": "a", "data_type": "int32"}, {"name": "b", "data_type": "float64"}]}}`, regular(`[2]`), `{"a": 1, "b": NaN}`, bytesLE, ``)),
+		refused(v3("v3-fill-bare-int", v3Doc(`[5]`, `"int32"`, regular(`[2]`), `NaN`, bytesLE, ``))),
+		v2("v2-fill-bare-nan", v2Doc(`[5]`, `[2]`, `"<f8"`, `NaN`, ``)),
+		v2("v2-fill-bare-infinity", v2Doc(`[5]`, `[2]`, `">f4"`, `Infinity`, ``)),
+		v2("v2-fill-bare-complex", v2Doc(`[5]`, `[2]`, `"<c16"`, `[NaN, 0.0]`, ``)),
+		refused(v2("v2-fill-bare-int", v2Doc(`[5]`, `[2]`, `"<i4"`, `NaN`, ``))),
+		refused(v2("v2-fill-bare-struct", v2Doc(`[5]`, `[2]`, `[["a", "<i4"], ["b", "<f8"]]`, `NaN`, ``))),
+		v3("v3-scale-offset-bare", v3Doc(`[5]`, `"float64"`, regular(`[2]`), `0.0`, `[{"name": "scale_offset", "configuration": {"offset": NaN, "scale": 2}}, {"name": "bytes", "configuration": {"endian": "little"}}]`, ``)),
+		v3("v3-fixedscaleoffset-bare", v3Doc(`[5]`, `"float64"`, regular(`[2]`), `0.0`, `[{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 0, "scale": -Infinity, "dtype": "<f8"}}, {"name": "bytes", "configuration": {"endian": "little"}}]`, ``)),
+		v2("v2-fixedscaleoffset-bare", `{"zarr_format": 2, "shape": [5], "chunks": [2], "dtype": "<f8", "fill_value": 0.0, "order": "C", "filters": [{"id": "fixedscaleoffset", "scale": 10, "offset": NaN, "dtype": "<f8", "astype": "<f8"}], "compressor": null}`),
 	}
 }
 

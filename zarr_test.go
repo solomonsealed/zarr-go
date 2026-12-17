@@ -275,6 +275,17 @@ func TestPythonNonFinite(t *testing.T) {
 	if err := unmarshalPython([]byte(`{"shape": [NaN]}`), &shape); err == nil {
 		t.Errorf("shape [NaN] read as %v", shape.Shape)
 	}
+	// json.Number values hold the tokens too (codec configurations, #41),
+	// which strconv.ParseFloat reads; float64 values refuse them.
+	var nums struct{ N, I, M json.Number }
+	must(t, unmarshalPython([]byte(`{"N": NaN, "I": -Infinity, "M": 1E+999999990}`), &nums))
+	if got := fmt.Sprint(nums.N, " ", nums.I, " ", nums.M); got != "NaN -Infinity 1E+999999990" {
+		t.Errorf("numbers read as %s", got)
+	}
+	var f struct{ F float64 }
+	if err := unmarshalPython([]byte(`{"F": NaN}`), &f); err == nil {
+		t.Errorf("float64 read NaN as %v", f.F)
+	}
 }
 
 // Attributes given as typed slices and maps, or json.RawMessage, are

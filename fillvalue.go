@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -87,7 +88,7 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 		putUint(out, bits)
 	case KindComplex:
 		var parts []json.RawMessage
-		if json.Unmarshal(raw, &parts) != nil || len(parts) != 2 {
+		if unmarshalPython(raw, &parts) != nil || len(parts) != 2 {
 			return bad()
 		}
 		h := d.Size / 2
@@ -133,7 +134,7 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 		return fillValue{str: string(b)}, nil
 	case KindStruct:
 		var fields map[string]json.RawMessage
-		if json.Unmarshal(raw, &fields) == nil {
+		if unmarshalPython(raw, &fields) == nil {
 			for name, v := range fields {
 				f, ok := d.Field(name)
 				if !ok {
@@ -207,11 +208,16 @@ func canonicalNaN(d DataType) uint64 {
 	return d.floatFormat().nan(false)
 }
 
-// parseFloatFill returns the bits of one float component of d.
+// parseFloatFill returns the bits of one float component of d. Python's
+// json writes non-finite floats bare (NaN, Infinity, -Infinity), and
+// zarr-python reads those as it reads the strings.
 func parseFloatFill(raw json.RawMessage, d DataType) (uint64, bool) {
 	size := d.componentSize()
 	var f float64
 	var s string
+	if t := string(bytes.TrimSpace(raw)); slices.Contains(nonFiniteTokens[:], t) {
+		raw = json.RawMessage(strconv.Quote(t))
+	}
 	if json.Unmarshal(raw, &s) == nil {
 		switch s {
 		case "NaN":

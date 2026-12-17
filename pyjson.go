@@ -88,7 +88,8 @@ func parseOrderedStrict(raw []byte) (any, error) {
 
 // unmarshalPython is json.Unmarshal for documents Python's json wrote:
 // it also accepts bare NaN, Infinity and -Infinity, which json.RawMessage
-// values in v then hold as written.
+// and json.Number values in v then hold as written (strconv.ParseFloat
+// reads all three).
 func unmarshalPython(doc []byte, v any) error {
 	err := json.Unmarshal(doc, v)
 	if err == nil {
@@ -198,11 +199,22 @@ func (m nonFiniteMarks) float(n json.Number) (float64, bool) {
 	return 0, false
 }
 
-var rawMessageType = reflect.TypeFor[json.RawMessage]()
+var (
+	rawMessageType = reflect.TypeFor[json.RawMessage]()
+	numberType     = reflect.TypeFor[json.Number]()
+)
 
-// restore puts the original tokens back into the json.RawMessage values
-// in v, which json.Unmarshal filled.
+// restore puts the original tokens back into the json.RawMessage and
+// json.Number values in v, which json.Unmarshal filled.
 func (m nonFiniteMarks) restore(v reflect.Value) {
+	if v.Type() == numberType {
+		for i, mark := range m {
+			if v.String() == mark {
+				v.SetString(nonFiniteTokens[i])
+			}
+		}
+		return
+	}
 	if v.Type() == rawMessageType {
 		b := v.Bytes()
 		for i, mark := range m {
