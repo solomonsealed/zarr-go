@@ -42,6 +42,10 @@ err = arr.Write(ctx, []uint64{0, 0, 0}, day)
 sub, err := arr.Get(ctx, zarr.Index(10), zarr.SliceStep(0, zarr.End, 4), zarr.Indices(0, 720))
 vals, _ := sub.Values() // []float32
 
+// Or read a region straight into a Go slice (and write one from a slice).
+temps := make([]float32, 720*1440)
+err = zarr.ReadInto(ctx, arr, []uint64{10, 0, 0}, []uint64{1, 720, 1440}, temps)
+
 // Open an existing array or group (format 2 or 3).
 arr, err = zarr.OpenArray(ctx, store, "temperature", nil)
 root, err := zarr.OpenGroup(ctx, store, "", nil)
@@ -207,6 +211,19 @@ every data type, e.g. `[]time.Time` for datetimes or `[]float64` for bfloat16.
 Times and datetime counts convert as NumPy casts between units, rounding down
 (before 1970 and with scale factors too); a count beyond int64, or equal to
 NaT's, is refused instead of wrapping.
+
+`ReadInto`, `ReadSlice` and `WriteFrom` read and write a region (start and
+count) as a Go slice in C order, without an `NDArray`: `ReadInto` copies
+each decoded chunk straight into the caller's slice and `WriteFrom` writes
+from it without copying it first (on little-endian machines; big-endian ones
+copy), so neither allocates a buffer for the region (chunk buffers are still
+allocated), and neither converts element by element as `Convert` and
+`FromSlice` do (`BenchmarkTypedSlices` compares them). The element type must
+be the array's own, one of the fixed-width numbers `int8`–`int64`,
+`uint8`–`uint64`, `float32`, `float64`, `complex64` and `complex128` (named
+types such as `type Celsius float32` included), or `int64` counts for
+datetimes and timedeltas; anything else is an error, and `Read` with
+`Convert` converts.
 
 ## Other storage systems
 

@@ -382,7 +382,7 @@ func checkSelections(t *testing.T, specIndex int, ops []byte) {
 		}
 	}
 	for op := 0; len(in.b) > 0 && op < 64; op++ {
-		switch in.intn(9) {
+		switch in.intn(10) {
 		case 0, 1: // orthogonal read
 			sel, choices := randSelection(in, ref.shape)
 			got, err := a.Get(ctx, sel...)
@@ -529,6 +529,47 @@ func checkSelections(t *testing.T, specIndex int, ops []byte) {
 				all[i] = uint64(i)
 			}
 			check("ReadAll", got, err, ref.shape, all)
+		case 9: // a region as a Go slice
+			if dt.Name != "int32" {
+				continue
+			}
+			start, count := make([]uint64, len(ref.shape)), make([]uint64, len(ref.shape))
+			for d, n := range ref.shape {
+				start[d] = uint64(in.rangeIn(0, int64(n)))
+				count[d] = uint64(in.rangeIn(0, int64(n-start[d])))
+			}
+			var pos []uint64
+			st := ref.strides()
+			forEachIndex(count, func(_ uint64, k []uint64) bool {
+				var p uint64
+				for d := range k {
+					p += (start[d] + k[d]) * st[d]
+				}
+				pos = append(pos, p)
+				return true
+			})
+			vals := make([]int32, len(pos))
+			if in.intn(2) == 0 {
+				if err := ReadInto(ctx, a, start, count, vals); err != nil {
+					t.Fatalf("ReadInto(%v, %v): %v", start, count, err)
+				}
+				for i, p := range pos {
+					if int64(vals[i]) != ref.vals[p] {
+						t.Fatalf("ReadInto(%v, %v): element %d is %d, want %d", start, count, i, vals[i], ref.vals[p])
+					}
+				}
+				continue
+			}
+			for i := range vals {
+				next++
+				vals[i] = int32(next)
+			}
+			if err := WriteFrom(ctx, a, start, count, vals); err != nil {
+				t.Fatalf("WriteFrom(%v, %v): %v", start, count, err)
+			}
+			for i, p := range pos {
+				ref.vals[p] = int64(vals[i])
+			}
 		}
 	}
 }

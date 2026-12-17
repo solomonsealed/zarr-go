@@ -68,6 +68,35 @@ func ExampleArray_Set_sharded() {
 	// Output: [8 8] [64 64] [0 42 0]
 }
 
+func ExampleReadInto() {
+	ctx := context.Background()
+	arr, _ := zarr.CreateArray(ctx, zarr.NewMemoryStore(), "temperature", zarr.ArraySpec{
+		Shape: []uint64{2, 3, 4}, ChunkShape: []uint64{1, 2, 2}, DataType: "float32", FillValue: "NaN",
+	}, nil)
+
+	// Write day 0 from a Go slice, in C (row-major) order.
+	day := []float32{10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33}
+	if err := zarr.WriteFrom(ctx, arr, []uint64{0, 0, 0}, []uint64{1, 3, 4}, day); err != nil {
+		log.Fatal(err)
+	}
+
+	// Read rows 1-2, columns 1-3 of both days into memory the application
+	// owns; day 1 was never written, so it holds the fill value.
+	type forecast struct{ Temperature []float32 }
+	f := forecast{Temperature: make([]float32, 2*2*3)}
+	if err := zarr.ReadInto(ctx, arr, []uint64{0, 1, 1}, []uint64{2, 2, 3}, f.Temperature); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(f.Temperature)
+
+	// The element type must match the array's: float64 here is an error.
+	_, err := zarr.ReadSlice[float64](ctx, arr, []uint64{0, 0, 0}, []uint64{1, 1, 1})
+	fmt.Println(err)
+	// Output:
+	// [21 22 23 31 32 33 NaN NaN NaN NaN NaN NaN]
+	// zarr: float64 elements for an array of float32
+}
+
 func ExampleFromValues() {
 	// Types without a Go equivalent are built from Go values.
 	t0 := time.Date(2024, 3, 1, 12, 0, 0, 0, time.UTC)
