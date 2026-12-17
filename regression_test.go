@@ -1,8 +1,10 @@
 package zarr
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
@@ -448,5 +450,104 @@ func TestShardWriteToMissingShard(t *testing.T) {
 	one, _ := FromSlice([]uint64{}, []int8{1})
 	if err := a.Set(context.Background(), one, Index(1)); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestNewGridChecks checks the chunk grids of new arrays against what
+// zarr-python 3.4.2's create_array accepts (with array.rectilinear_chunks
+// on). Stored metadata is read more leniently (see TestRepair): a chunk
+// size of 0 there is read as 1, and rectilinear edges may overrun the
+// array.
+func TestNewGridChecks(t *testing.T) {
+	u := func(v ...uint64) []uint64 { return v }
+	e := func(v ...[]uint64) [][]uint64 { return v }
+	empty := []uint64{} // not u(), which is nil
+	cases := []struct {
+		name string
+		spec ArraySpec
+		grid string // the compact chunk_grid (Zarr v3) or chunks (Zarr v2)
+		err  string // or a part of the error
+	}{
+		// nil repeats the chunk size; zarr-python spells it as a number.
+		{"nil", ArraySpec{Shape: u(4), ChunkShape: u(2), ChunkEdges: e(nil)}, `{"name":"regular","configuration":{"chunk_shape":[2]}}`, ""},
+		{"nil beside edges", ArraySpec{Shape: u(4, 4), ChunkShape: u(2, 4), ChunkEdges: e(nil, u(2, 2))}, `{"name":"rectilinear","configuration":{"kind":"inline","chunk_shapes":[2,[[2,2]]]}}`, ""},
+		{"0-d", ArraySpec{Shape: u(), ChunkEdges: [][]uint64{}}, `{"name":"regular","configuration":{"chunk_shape":[]}}`, ""},
+		{"too many dimensions", ArraySpec{Shape: u(4), ChunkEdges: e(nil, nil)}, "", "chunk edges for 2 dimensions"},
+		// An empty list: "Chunk specification must not be empty".
+		{"empty", ArraySpec{Shape: u(4), ChunkEdges: e(empty)}, "", "dimension 0 are empty"},
+		{"empty, length 0", ArraySpec{Shape: u(0), ChunkEdges: e(empty)}, "", "dimension 0 are empty"},
+		{"empty beside edges", ArraySpec{Shape: u(0, 4), ChunkEdges: e(empty, u(2, 2))}, "", "dimension 0 are empty"},
+		{"empty beside nil", ArraySpec{Shape: u(4, 4), ChunkEdges: e(nil, empty)}, "", "dimension 1 are empty"},
+		// Edges must sum to the length, but a zero-length dimension keeps
+		// any edges: the chunks it grows into.
+		{"short", ArraySpec{Shape: u(4, 4), ChunkEdges: e(u(2, 1), u(2, 2))}, "", "sum to 3"},
+		{"long", ArraySpec{Shape: u(4, 4), ChunkEdges: e(u(2, 3), u(2, 2))}, "", "sum to 5"},
+		{"length 0", ArraySpec{Shape: u(0), ChunkEdges: e(u(1))}, `{"name":"rectilinear","configuration":{"kind":"inline","chunk_shapes":[[1]]}}`, ""},
+		{"length 0, more edges", ArraySpec{Shape: u(0), ChunkEdges: e(u(2, 2))}, `{"name":"rectilinear","configuration":{"kind":"inline","chunk_shapes":[[[2,2]]]}}`, ""},
+		{"lengths 0", ArraySpec{Shape: u(0, 0), ChunkEdges: e(u(1), u(2))}, `{"name":"rectilinear","configuration":{"kind":"inline","chunk_shapes":[[1],[2]]}}`, ""},
+		{"length 0 nil beside edges", ArraySpec{Shape: u(0, 4), ChunkEdges: e(nil, u(2, 2))}, `{"name":"rectilinear","configuration":{"kind":"inline","chunk_shapes":[1,[[2,2]]]}}`, ""},
+		{"edges beside length 0 nil", ArraySpec{Shape: u(4, 0), ChunkEdges: e(u(4), nil)}, `{"name":"rectilinear","configuration":{"kind":"inline","chunk_shapes":[[4],1]}}`, ""},
+		{"overflow", ArraySpec{Shape: u(1), ChunkEdges: e(u(math.MaxUint64, 2))}, "", "overflow"},
+		// "All chunk sizes must be positive".
+		{"edge 0", ArraySpec{Shape: u(4, 4), ChunkEdges: e(u(0, 4), u(2, 2))}, "", "edge 0"},
+		{"edge 0, length 0", ArraySpec{Shape: u(0), ChunkEdges: e(u(0))}, "", "edge 0"},
+		// "Chunk size must be positive or -1, got 0", in both formats.
+		{"chunk 0", ArraySpec{Shape: u(4), ChunkShape: u(0)}, "", "size of 0"},
+		{"chunk 0, length 0", ArraySpec{Shape: u(0), ChunkShape: u(0)}, "", "size of 0"},
+		{"chunk 0 beside 2", ArraySpec{Shape: u(0, 4), ChunkShape: u(0, 2)}, "", "size of 0"},
+		{"chunk 0 beside edges", ArraySpec{Shape: u(0, 4), ChunkShape: u(0, 2), ChunkEdges: e(nil, u(2, 2))}, "", "size of 0"},
+		{"v2 chunk 0", ArraySpec{ZarrFormat: 2, Shape: u(4), ChunkShape: u(0)}, "", "size of 0"},
+		{"v2 chunk 0, length 0", ArraySpec{ZarrFormat: 2, Shape: u(0), ChunkShape: u(0)}, "", "size of 0"},
+		{"shard 0", ArraySpec{Shape: u(4), ChunkShape: u(1), ShardShape: u(0)}, "", "shard shape [0] has a size of 0"},
+		{"shard 0, length 0", ArraySpec{Shape: u(0), ChunkShape: u(1), ShardShape: u(0)}, "", "shard shape [0] has a size of 0"},
+		{"chunk 0 in a shard", ArraySpec{Shape: u(4), ChunkShape: u(0), ShardShape: u(4)}, "", "size of 0"},
+		// A zero-length dimension gets chunks of 1 by default.
+		{"default, length 0", ArraySpec{Shape: u(0, 4)}, `{"name":"regular","configuration":{"chunk_shape":[1,4]}}`, ""},
+		{"v2 default, length 0", ArraySpec{ZarrFormat: 2, Shape: u(0, 4)}, `[1,4]`, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.spec.DataType = "int32"
+			if c.spec.ZarrFormat == 2 {
+				c.spec.DataType = "<i4"
+			}
+			var doc []byte
+			var err error
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						err = fmt.Errorf("panic: %v", p)
+					}
+				}()
+				doc, err = c.spec.Metadata()
+			}()
+			if c.err != "" {
+				if err == nil || !strings.Contains(err.Error(), c.err) {
+					t.Fatalf("got %v, want an error with %q", err, c.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var d struct {
+				ChunkGrid json.RawMessage `json:"chunk_grid"`
+				Chunks    json.RawMessage `json:"chunks"`
+			}
+			if err := json.Unmarshal(doc, &d); err != nil {
+				t.Fatal(err)
+			}
+			grid := d.ChunkGrid
+			if c.spec.ZarrFormat == 2 {
+				grid = d.Chunks
+			}
+			var b bytes.Buffer
+			if err := json.Compact(&b, grid); err != nil {
+				t.Fatal(err)
+			}
+			if b.String() != c.grid {
+				t.Errorf("grid %s, want %s", b.String(), c.grid)
+			}
+		})
 	}
 }

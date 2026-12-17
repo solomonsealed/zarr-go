@@ -15,12 +15,15 @@ type ArraySpec struct {
 	ZarrFormat int
 	Shape      []uint64
 	// ChunkShape is the chunk shape (the inner chunk shape when sharded);
-	// nil means one chunk for the whole array.
+	// nil means one chunk for the whole array. Sizes must be positive.
 	ChunkShape []uint64
-	// ChunkEdges, if set, makes a rectilinear chunk grid (Zarr v3):
-	// explicit chunk lengths per dimension, or nil to repeat
-	// ChunkShape[d]. zarr-python needs the array.rectilinear_chunks option
-	// to read these.
+	// ChunkEdges, if set, makes a rectilinear chunk grid (Zarr v3): one
+	// entry per dimension, either nil to repeat ChunkShape[d] or the
+	// dimension's chunk lengths. The lengths must be positive and sum to
+	// the dimension's length, except that a dimension of length 0 takes any
+	// lengths (the chunks it grows into); an empty, non-nil list is refused,
+	// as zarr-python refuses one. zarr-python needs the
+	// array.rectilinear_chunks option to read these grids.
 	ChunkEdges [][]uint64
 	// DataType is a Zarr v3 data type name such as "float32" or "string",
 	// or for Zarr v2 a NumPy type string such as ">i4". Type is used
@@ -261,6 +264,11 @@ func (s ArraySpec) build() (*Metadata, error) {
 	if len(chunks) != len(shape) {
 		return nil, fmt.Errorf("zarr: chunk shape %v does not match shape %v", chunks, shape)
 	}
+	// Stored metadata with a chunk size of 0 is read as 1 (see repair.go),
+	// but zarr-python refuses one in a new array, in both formats.
+	if slices.Contains(chunks, 0) {
+		return nil, fmt.Errorf("zarr: chunk shape %v has a size of 0", chunks)
+	}
 	fill, err := fillFromGo(dt, s.FillValue)
 	if err != nil {
 		return nil, err
@@ -296,6 +304,9 @@ func (s ArraySpec) build() (*Metadata, error) {
 		if len(s.ShardShape) != len(shape) {
 			return nil, fmt.Errorf("zarr: shard shape %v does not match shape %v", s.ShardShape, shape)
 		}
+		if slices.Contains(s.ShardShape, 0) {
+			return nil, fmt.Errorf("zarr: shard shape %v has a size of 0", s.ShardShape)
+		}
 		if s.ChunkEdges != nil {
 			return nil, fmt.Errorf("zarr: sharding with a rectilinear grid is not supported")
 		}
@@ -306,26 +317,14 @@ func (s ArraySpec) build() (*Metadata, error) {
 		codecs = []CodecSpec{Sharding(chunks, codecs, idx, s.IndexLocation)}
 		grid = regularGrid(s.ShardShape)
 	}
-	explicit := false
-	for _, e := range s.ChunkEdges {
-		explicit = explicit || e != nil
+	if s.ChunkEdges != nil && len(s.ChunkEdges) != len(shape) {
+		return nil, fmt.Errorf("zarr: chunk edges for %d dimensions, array has %d", len(s.ChunkEdges), len(shape))
 	}
-	if explicit { // all-regular dimensions make a regular grid, as in zarr-python
-		if len(s.ChunkEdges) != len(shape) {
-			return nil, fmt.Errorf("zarr: chunk edges for %d dimensions, array has %d", len(s.ChunkEdges), len(shape))
-		}
-		g, err := newRectilinearGrid(chunks, s.ChunkEdges)
+	// All-regular dimensions make a regular grid, as in zarr-python.
+	if slices.ContainsFunc(s.ChunkEdges, func(e []uint64) bool { return e != nil }) {
+		g, err := newRectilinearGrid(shape, chunks, s.ChunkEdges)
 		if err != nil {
 			return nil, err
-		}
-		for d, edges := range s.ChunkEdges {
-			if edges == nil {
-				continue
-			}
-			if sum := g.starts[d][len(g.starts[d])-1]; sum != shape[d] {
-				// zarr-python requires an exact cover when creating.
-				return nil, fmt.Errorf("zarr: chunk edges of dimension %d sum to %d, not the dimension's length %d", d, sum, shape[d])
-			}
 		}
 		grid = g
 	}
