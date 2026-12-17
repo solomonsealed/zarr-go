@@ -227,7 +227,7 @@ func (a *Array) Get(ctx context.Context, sel ...DimSelector) (*NDArray, error) {
 			squeezed = append(squeezed, s.len())
 		}
 	}
-	if !fitsInMemory(shape, a.meta.DataType) {
+	if !canAllocate(shape, a.meta.DataType) {
 		return nil, fmt.Errorf("zarr: selection of shape %v is too large", squeezed)
 	}
 	out := newFilled(shape, a.meta.DataType, a.meta.fill)

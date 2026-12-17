@@ -54,7 +54,7 @@ func ReadSlice[T Element](ctx context.Context, a *Array, start, count []uint64) 
 	if _, err := a.regionSelection(start, count); err != nil {
 		return nil, err
 	}
-	if !fitsInMemory(count, a.meta.DataType) {
+	if !canAllocate(count, a.meta.DataType) {
 		return nil, fmt.Errorf("zarr: selection of shape %v is too large", count)
 	}
 	n, _ := countElements(count)

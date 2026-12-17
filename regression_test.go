@@ -100,6 +100,57 @@ func TestHugeSelectionIsAnError(t *testing.T) {
 	}
 }
 
+// Selections whose size fits in an int, but which the Go runtime cannot
+// allocate, are an error, not a panic (#43).
+func TestUnallocatableSelectionIsAnError(t *testing.T) {
+	if !canAllocate([]uint64{maxAlloc}, MustDataType("int8")) || canAllocate([]uint64{maxAlloc + 1}, MustDataType("int8")) {
+		t.Fatalf("canAllocate is not exact at maxAlloc = %d bytes", maxAlloc)
+	}
+	if canAllocate([]uint64{maxAlloc/16 + 1}, MustDataType("string")) {
+		t.Errorf("canAllocate counts fewer than 16 bytes per string")
+	}
+	ctx := context.Background()
+	for _, c := range []struct {
+		dt string
+		n  uint64
+	}{
+		{"int8", maxAlloc + 1},
+		{"int8", 1 << 62},
+		{"string", maxAlloc/16 + 1},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", c.dt, c.n), func(t *testing.T) {
+			a, err := CreateArray(ctx, NewMemoryStore(), "a", ArraySpec{Shape: []uint64{1 << 62}, ChunkShape: []uint64{1 << 20}, DataType: c.dt}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			one := a.FillValue()
+			region := []uint64{c.n}
+			for name, op := range map[string]func() error{
+				"Get":       func() error { _, err := a.Get(ctx, Slice(0, int64(c.n))); return err },
+				"Read":      func() error { _, err := a.Read(ctx, []uint64{0}, region); return err },
+				"GetBlocks": func() error { _, err := a.GetBlocks(ctx, Slice(0, int64(c.n>>20+1))); return err },
+				"ReadSlice": func() error { _, err := ReadSlice[int8](ctx, a, []uint64{0}, region); return err },
+				"Set":       func() error { return a.Set(ctx, one, Slice(0, int64(c.n))) },
+			} {
+				if name == "ReadSlice" && c.dt != "int8" {
+					continue
+				}
+				err := func() (err error) {
+					defer func() {
+						if r := recover(); r != nil {
+							err = fmt.Errorf("panic: %v", r)
+						}
+					}()
+					return op()
+				}()
+				if err == nil || !strings.Contains(err.Error(), "too large") {
+					t.Errorf("%s of %d elements: %v", name, c.n, err)
+				}
+			}
+		})
+	}
+}
+
 // Size headers in chunks are checked against the bytes that follow them
 // before anything that size is allocated.
 func TestChunkSizeHeadersAreBounded(t *testing.T) {
