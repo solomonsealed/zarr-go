@@ -280,3 +280,82 @@ func TestShardedReadConcurrency(t *testing.T) {
 		}
 	}
 }
+
+// A new array's sharding codec must split every chunk of the array's grid
+// as stored, before any transpose, as zarr-python 3.4.2 requires to create
+// or open it (#40). Stored arrays Go can read are still read.
+func TestShardEdgeChecks(t *testing.T) {
+	ctx := context.Background()
+	shard := func(inner ...uint64) CodecSpec { return Sharding(inner, []CodecSpec{BytesLE()}, nil, "end") }
+	transposed := func(inner ...uint64) ArraySpec {
+		return ArraySpec{Shape: []uint64{4, 6}, ChunkShape: []uint64{4, 6}, DataType: "int16", Codecs: []CodecSpec{Transpose([]int{1, 0}), shard(inner...)}}
+	}
+	for _, c := range []struct {
+		name string
+		spec ArraySpec
+		err  string
+	}{
+		// zarr-python refuses it; Go created it.
+		{"transposed 3×2", transposed(3, 2), "chunk edge length 4 in dimension 0 is not divisible by the shard's inner chunk size 3"},
+		// zarr-python creates it, and loses the last row of each chunk.
+		{"transposed 2×3", transposed(2, 3), "shard shape [6 4] is not a multiple of inner chunk shape [2 3]"},
+		{"transposed 2×2", transposed(2, 2), ""},
+		// zarr-python refuses it; Go created it, then could not write the
+		// second chunk.
+		{"rectilinear", ArraySpec{Shape: []uint64{6}, ChunkShape: []uint64{4}, ChunkEdges: [][]uint64{{4, 2}}, DataType: "int16", Codecs: []CodecSpec{shard(4)}},
+			"chunk edge length 2 in dimension 0 is not divisible by the shard's inner chunk size 4"},
+		{"rectilinear 2", ArraySpec{Shape: []uint64{6}, ChunkShape: []uint64{4}, ChunkEdges: [][]uint64{{4, 2}}, DataType: "int16", Codecs: []CodecSpec{shard(2)}}, ""},
+		// Inside a shard, zarr-python checks the shape a codec receives.
+		{"nested transposed 3×2", ArraySpec{Shape: []uint64{4, 6}, ChunkShape: []uint64{4, 6}, DataType: "int16",
+			Codecs: []CodecSpec{Sharding([]uint64{4, 6}, []CodecSpec{Transpose([]int{1, 0}), shard(3, 2)}, nil, "end")}}, ""},
+		{"transposed in shards", ArraySpec{Shape: []uint64{4, 6}, ChunkShape: []uint64{3, 2}, ShardShape: []uint64{3, 6}, DataType: "int16", Filters: []CodecSpec{Transpose([]int{1, 0})}}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewMemoryStore()
+			a, err := CreateArray(ctx, s, "a", c.spec, nil)
+			if c.err != "" {
+				if err == nil || !strings.Contains(err.Error(), c.err) {
+					t.Fatalf("got %v, want an error containing %q", err, c.err)
+				}
+				if keys := storeKeys(t, s); len(keys) != 0 {
+					t.Fatalf("stored %v", keys)
+				}
+				return
+			}
+			must(t, err)
+			checkRoundTrip(t, a)
+		})
+	}
+
+	// Stored by another program, the 3×2 layout opens, writes and reads.
+	s := NewMemoryStore()
+	must(t, s.Set(ctx, "a/zarr.json", []byte(`{"zarr_format": 3, "node_type": "array", "shape": [4, 6], "data_type": "int16",
+		"chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 6]}},
+		"chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+		"codecs": [{"name": "transpose", "configuration": {"order": [1, 0]}}, {"name": "sharding_indexed", "configuration": {"chunk_shape": [3, 2],
+			"codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+			"index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}],
+		"attributes": {}}`)))
+	a, err := OpenArray(ctx, s, "a", nil)
+	must(t, err)
+	checkRoundTrip(t, a)
+}
+
+// checkRoundTrip writes distinct values to all of a and reads them back.
+func checkRoundTrip(t *testing.T, a *Array) {
+	t.Helper()
+	ctx := context.Background()
+	shape := a.Shape()
+	vals := make([]int16, numElements(shape))
+	for i := range vals {
+		vals[i] = int16(i + 1)
+	}
+	data, err := FromSlice(shape, vals)
+	must(t, err)
+	must(t, a.Set(ctx, data))
+	got, err := ReadSlice[int16](ctx, a, make([]uint64, len(shape)), shape)
+	must(t, err)
+	if !slices.Equal(got, vals) {
+		t.Fatalf("read %v, want %v", got, vals)
+	}
+}

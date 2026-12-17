@@ -654,6 +654,26 @@ def op_known_issue(req):
         a[:] = np.full(2, np.nan)
         stored = os.path.exists(os.path.join(req["store"], "a", "c", "0"))
         return {"occurs": not stored, "detail": f"reads back as {int(a[:1].view('<u8')[0]):#x}"}
+    if name == "sharding_transposed_chunk":
+        # The sharding codec's inner chunks are checked against the chunk
+        # before the transpose, not against the transposed chunk it splits:
+        # (3, 2) is refused for (4, 6) chunks, and (2, 3) is taken, which
+        # covers only 6 by 3 of the transposed 6 by 4.
+        from zarr.codecs import BytesCodec, ShardingCodec, TransposeCodec
+
+        def create(inner, path):
+            return zarr.create_array(store, name=path, shape=(4, 6), chunks=(4, 6), dtype="i2", filters=[TransposeCodec(order=(1, 0))],
+                                     serializer=ShardingCodec(chunk_shape=inner, codecs=[BytesCodec()]), compressors=None)
+
+        try:
+            create((3, 2), "a")
+            refused = "(3, 2) created"
+        except ValueError as e:
+            refused = f"(3, 2) refused: {e}"
+        a = create((2, 3), "b")
+        a[:] = np.arange(1, 25, dtype="i2").reshape(4, 6)
+        got = a[:]
+        return {"occurs": got[3].tolist() != list(range(19, 25)), "detail": f"{refused}; (2, 3) reads row 3 as {got[3].tolist()}"}
     if name == "empty_buffers":
         failing = []
         for c in [numcodecs.LZ4(), numcodecs.Zstd(), numcodecs.Blosc()]:

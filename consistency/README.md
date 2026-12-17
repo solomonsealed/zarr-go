@@ -113,6 +113,13 @@ The comparison works around these; Go handles each case correctly.
   lose their payload when read, and signaling NaNs are quieted. Go keeps
   the bits and writes the hex pattern back. Arrays with such fill values
   are compared after putting it back in zarr-python's documents.
+- A sharding codec after a `transpose` has its inner chunk shape checked
+  against the array's chunk shape, not against the transposed chunk it
+  splits. For 4 × 6 chunks transposed to 6 × 4, inner chunks of 3 × 2 are
+  refused, and arrays stored with them cannot be opened; 2 × 3 is taken,
+  covers only 6 × 3, and the last row reads as the first. Go requires both:
+  it refuses to create either, and reads stored arrays whose inner chunks
+  split the transposed chunk.
 - A Zarr v3 hex fill value is read by its number of digits (4, 8 or 16 as
   float16, float32 or float64), not by the data type: `"0x3c00"` is 1.0 in
   a float32 array, where TensorStore reads it zero-extended. Go refuses hex

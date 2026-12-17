@@ -339,6 +339,15 @@ func shardingCases() []Case {
 			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
 		{Name: "nested-checksum-write-empty", Shape: []uint64{8, 8}, Chunks: []uint64{4, 4}, DataType: raw(`"uint16"`), Compressors: none, WriteEmptyChunks: true,
 			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 4], "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}, {"name": "crc32c"}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "start"}}`)},
+		// Inner chunks must split every chunk of the grid as stored, before
+		// a transpose (both refuse; see TestKnownPythonIssues).
+		{Name: "transpose-outside-indivisible", Shape: []uint64{4, 6}, Chunks: []uint64{4, 6}, DataType: raw(`"int16"`), Compressors: none,
+			Filters:    rawList(`{"name": "transpose", "configuration": {"order": [1, 0]}}`),
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [3, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
+		{Name: "rectilinear", Shape: []uint64{6, 4}, Chunks: []uint64{4, 4}, ChunkEdges: [][]uint64{{4, 2}, nil}, DataType: raw(`"int16"`), Compressors: none,
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
+		{Name: "rectilinear-indivisible", Shape: []uint64{6, 4}, Chunks: []uint64{4, 4}, ChunkEdges: [][]uint64{{4, 2}, nil}, DataType: raw(`"int16"`), Compressors: none,
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [4, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
 	}
 	for i := range cases {
 		cases[i].ZarrFormat = 3
