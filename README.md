@@ -379,6 +379,27 @@ keeps the `<package>/testdata/fuzz/<target>/` path) and run
 a descriptive name and commit it: it then runs as a seed with every
 `go test`.
 
+### Mutation testing
+
+Use Gremlins for a focused local run in a disposable checkout. For a
+branch under review, scope the trial to its changes. Keep the tool and
+results outside the module.
+
+```sh
+tool_dir=$(mktemp -d)
+GOBIN="$tool_dir" GOWORK=off GOTOOLCHAIN=auto \
+  go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.7.0
+GOWORK=off "$tool_dir/gremlins" unleash . --diff origin/main \
+  --workers 3 --test-cpu 2 --output "$tool_dir/mutations.json"
+```
+
+An initial trial on six comparisons in codec handling, selection indexing,
+and metadata repair killed 13 of 14 generated mutations. The survivor was
+`stop > start` changed to `stop >= start` in `normalizeSlice`. The
+additional equality case still computes zero selected positions for every
+valid positive step, so this boundary change is equivalent. Add a
+regression test for any survivor that changes observable behavior.
+
 ## License
 
 MIT; see [LICENSE](LICENSE), which also holds the licenses of zarr-python and
