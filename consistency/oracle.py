@@ -191,8 +191,18 @@ def store_at(path, mode="r"):
     return LocalStore(path, read_only=mode == "r")
 
 
+def consolidated_node(store, path, mode):
+    """The node at path as the root group's consolidated metadata describes
+    it: a handle opened from that metadata, not from the node's own."""
+    root = zarr.open_group(store, mode=mode, use_consolidated=True)
+    return root[path] if path else root
+
+
 def open_array(req):
-    return zarr.open_array(LocalStore(req["store"]), path=req.get("path", ""), mode="r+", config={"write_empty_chunks": bool(req.get("write_empty_chunks", False))})
+    config = {"write_empty_chunks": bool(req.get("write_empty_chunks", False))}
+    if req.get("consolidated"):
+        return consolidated_node(LocalStore(req["store"]), req["path"], "r+").with_config(config)
+    return zarr.open_array(LocalStore(req["store"]), path=req.get("path", ""), mode="r+", config=config)
 
 
 def op_versions(req):
@@ -312,7 +322,10 @@ def op_read(req):
 def op_read_all(req):
     store = store_at(req["store"])
     try:
-        arr = zarr.open_array(store, path=req.get("path", ""), mode="r")
+        if req.get("consolidated"):
+            arr = consolidated_node(store, req["path"], "r")
+        else:
+            arr = zarr.open_array(store, path=req.get("path", ""), mode="r")
         return to_wire(np.asarray(arr[...], dtype=arr.dtype), is_bytes_array(arr))  # 0-d reads are scalars
     finally:
         store.close()
@@ -359,6 +372,8 @@ def op_consolidate(req):
 
 
 def open_node(req, mode):
+    if req.get("consolidated"):
+        return consolidated_node(LocalStore(req["store"]), req.get("path", ""), mode)
     return zarr.open(LocalStore(req["store"]), path=req.get("path", ""), mode=mode)
 
 
@@ -686,6 +701,13 @@ def op_known_issue(req):
         except Exception:
             failing.append("Fletcher32")
         return {"occurs": bool(failing), "detail": ", ".join(failing)}
+    if name == "append_axis":
+        # Array.append with a negative axis, an axis past the last, or on a
+        # 0-d array writes the data over the array instead of appending it.
+        a = zarr.create_array(store, name="a", shape=(2, 3), chunks=(2, 2), dtype="i2", compressors=None)
+        a[...] = np.arange(6, dtype="i2").reshape(2, 3)
+        a.append(np.full((2, 3), 9, dtype="i2"), axis=-1)
+        return {"occurs": a.shape == (2, 3), "detail": f"axis -1: shape {a.shape}, values {a[...].tolist()}"}
     raise ValueError(f"unknown issue {name}")
 
 

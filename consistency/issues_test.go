@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	zarr "github.com/solomonsealed/zarr-go"
@@ -183,6 +184,22 @@ func TestKnownPythonIssues(t *testing.T) {
 				if dec, err := bc.Decode(enc); err != nil || len(dec) != 0 {
 					t.Fatalf("%s: %v", spec, err)
 				}
+			}
+		}},
+		{"append_axis", "Array.append with a negative axis, an axis past the last, or on a 0-d array writes the data over the array instead of appending it", func(t *testing.T) {
+			a := newArray(t, zarr.ArraySpec{Shape: []uint64{2, 3}, ChunkShape: []uint64{2, 2}, DataType: "int16"})
+			v, _ := zarr.FromSlice([]uint64{2, 3}, []int16{9, 9, 9, 9, 9, 9})
+			must(t, a.Append(ctx, v, -1))
+			if !slices.Equal(a.Shape(), []uint64{2, 6}) {
+				t.Fatalf("go appended along axis -1 to shape %v", a.Shape())
+			}
+			if err := a.Append(ctx, v, 2); err == nil {
+				t.Fatal("go appended along axis 2 of a 2-d array")
+			}
+			s := newArray(t, zarr.ArraySpec{Shape: []uint64{}, DataType: "int16"})
+			one, _ := zarr.FromSlice([]uint64{}, []int16{5})
+			if err := s.Append(ctx, one, 0); err == nil {
+				t.Fatal("go appended to a 0-d array")
 			}
 		}},
 	}
