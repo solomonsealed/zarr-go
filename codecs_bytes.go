@@ -115,7 +115,7 @@ func init() {
 		c := struct {
 			Format  int             `json:"format"`
 			Check   int             `json:"check"`
-			Preset  *int            `json:"preset"`
+			Preset  *int64          `json:"preset"`
 			Filters json.RawMessage `json:"filters"`
 		}{Format: 1, Check: -1}
 		if err := parseConfig(cfg, &c); err != nil {
@@ -125,7 +125,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		preset := -1
+		preset := int64(-1)
 		if c.Preset != nil {
 			preset = *c.Preset
 		}

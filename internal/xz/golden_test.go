@@ -18,7 +18,7 @@ import (
 type goldenCompress struct {
 	Format  int              `json:"format"`
 	Check   int              `json:"check"`
-	Preset  *int             `json:"preset"`
+	Preset  *int64           `json:"preset"`
 	Filters []map[string]any `json:"filters"`
 }
 
@@ -227,7 +227,7 @@ func TestGoldenRoundTrip(t *testing.T) {
 }
 
 func compressGolden(t testing.TB, in []byte, c *goldenCompress) ([]byte, error) {
-	preset := -1
+	preset := int64(-1)
 	if c.Preset != nil {
 		preset = *c.Preset
 	}

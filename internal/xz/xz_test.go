@@ -56,7 +56,7 @@ func TestRoundTripMatrix(t *testing.T) {
 		name    string
 		format  int
 		check   int
-		preset  int
+		preset  int64
 		filters []Filter
 	}
 	cfgs := []cfg{
@@ -169,7 +169,7 @@ func TestCompressArgErrors(t *testing.T) {
 		name    string
 		format  int
 		check   int
-		preset  int
+		preset  int64
 		filters []Filter
 		want    error
 	}{
@@ -192,7 +192,7 @@ func TestCompressArgErrors(t *testing.T) {
 		{"alone with lzma2", FormatAlone, -1, -1, []Filter{lz2(nil)}, ErrUnsupported},
 		{"alone with delta", FormatAlone, -1, -1, []Filter{delta(1), lz1(nil)}, ErrUnsupported},
 		{"dict too small", FormatXZ, -1, -1, []Filter{lz2(map[string]any{"dict_size": 4000})}, ErrUnsupported},
-		{"dict too large", FormatXZ, -1, -1, []Filter{lz2(map[string]any{"dict_size": 1<<31 + 0})}, ErrUnsupported},
+		{"dict too large", FormatXZ, -1, -1, []Filter{lz2(map[string]any{"dict_size": int64(1<<31 + 0)})}, ErrUnsupported},
 		{"lc+lp", FormatXZ, -1, -1, []Filter{lz2(map[string]any{"lc": 4, "lp": 1})}, ErrUnsupported},
 		{"pb", FormatRaw, -1, -1, []Filter{lz1(map[string]any{"pb": 5})}, ErrUnsupported},
 		{"bad mode", FormatXZ, -1, -1, []Filter{lz2(map[string]any{"mode": 3})}, ErrUnsupported},
@@ -240,7 +240,7 @@ func TestDecompressArgs(t *testing.T) {
 	if _, err := Decompress([]byte("not xz at all, really"), FormatXZ, nil); !errors.Is(err, ErrFormat) {
 		t.Fatalf("not xz: %v", err)
 	}
-	if _, err := Decompress(xzData, FormatRaw, []Filter{lz2(map[string]any{"dict_size": 1 << 31})}); !errors.Is(err, ErrMemLimit) {
+	if _, err := Decompress(xzData, FormatRaw, []Filter{lz2(map[string]any{"dict_size": int64(1 << 31)})}); !errors.Is(err, ErrMemLimit) {
 		t.Fatalf("raw dict 2 GiB: %v", err)
 	}
 }

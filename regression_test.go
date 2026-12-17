@@ -438,7 +438,7 @@ func TestConcurrentUse(t *testing.T) {
 // numcodecs.shuffle with a huge elementsize from the metadata used to loop
 // that many times over an empty buffer.
 func TestShuffleOfEmptyBuffer(t *testing.T) {
-	c, err := NewCodec(Codec("numcodecs.shuffle", map[string]any{"elementsize": int64(1) << 40}), ChunkSpec{Shape: []uint64{1}, DataType: MustDataType("uint8")})
+	c, err := NewCodec(Codec("numcodecs.shuffle", map[string]any{"elementsize": math.MaxInt}), ChunkSpec{Shape: []uint64{1}, DataType: MustDataType("uint8")})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -124,6 +124,6 @@ func lzmaDecompress(in []byte, format int, filters []lzmaFilter) ([]byte, error)
 	return out, nil
 }
 
-func lzmaCompress(in []byte, format, check, preset int, filters []lzmaFilter) ([]byte, error) {
+func lzmaCompress(in []byte, format, check int, preset int64, filters []lzmaFilter) ([]byte, error) {
 	return xz.Compress(in, format, check, preset, filters)
 }

@@ -50,7 +50,7 @@ type pyReq struct {
 	Data    string           `json:"data"`
 	Format  int              `json:"format"`
 	Check   int              `json:"check"`
-	Preset  *int             `json:"preset"`
+	Preset  *int64           `json:"preset"`
 	Filters []map[string]any `json:"filters"`
 }
 
@@ -104,7 +104,7 @@ func filterMaps(fs []Filter) []map[string]any {
 	return ms
 }
 
-func intPtr(i int) *int { return &i }
+func int64Ptr(i int64) *int64 { return &i }
 
 // liveInputs are the inputs for the live checks: text, numeric arrays,
 // incompressible data, BCJ-heavy data and a >2 MiB input (several LZMA2
@@ -154,7 +154,7 @@ type liveCfg struct {
 	name    string
 	format  int
 	check   int
-	preset  int
+	preset  int64
 	filters []Filter
 	inputs  []string
 }
@@ -162,7 +162,7 @@ type liveCfg struct {
 func liveConfigs() []liveCfg {
 	small := []string{"empty", "one", "text", "rand", "f32"}
 	var cs []liveCfg
-	add := func(name string, format, check, preset int, filters []Filter, inputs ...string) {
+	add := func(name string, format, check int, preset int64, filters []Filter, inputs ...string) {
 		if inputs == nil {
 			inputs = small
 		}
@@ -173,8 +173,8 @@ func liveConfigs() []liveCfg {
 		add(fmt.Sprintf("xz-check%d", chk), FormatXZ, chk, -1, nil)
 	}
 	for lvl := 0; lvl <= 9; lvl++ {
-		add(fmt.Sprintf("xz-preset%d", lvl), FormatXZ, -1, lvl, nil, "text", "f32")
-		add(fmt.Sprintf("xz-preset%de", lvl), FormatXZ, -1, lvl|PresetExtreme, nil, "text")
+		add(fmt.Sprintf("xz-preset%d", lvl), FormatXZ, -1, int64(lvl), nil, "text", "f32")
+		add(fmt.Sprintf("xz-preset%de", lvl), FormatXZ, -1, int64(lvl)|PresetExtreme, nil, "text")
 	}
 	for _, d := range []int{1, 2, 4, 8, 256} {
 		add(fmt.Sprintf("xz-delta%d", d), FormatXZ, -1, -1, []Filter{delta(d), lz2(map[string]any{"preset": 1})})
@@ -191,7 +191,7 @@ func liveConfigs() []liveCfg {
 			add("raw-"+b.name+"-lzma1", FormatRaw, -1, -1, []Filter{bcj(b.id, 4096), lz1(nil)}, "branchy")
 		}
 	}
-	add("xz-chain3", FormatXZ, CheckSHA256, -1, []Filter{bcj(FilterX86, 0), delta(4), lz2(map[string]any{"preset": 9 | PresetExtreme})}, "branchy", "f32")
+	add("xz-chain3", FormatXZ, CheckSHA256, -1, []Filter{bcj(FilterX86, 0), delta(4), lz2(map[string]any{"preset": int64(9 | PresetExtreme)})}, "branchy", "f32")
 	add("xz-lclppb", FormatXZ, -1, -1, []Filter{lz2(map[string]any{"lc": 0, "lp": 4, "pb": 0, "dict_size": 1 << 16})})
 	add("xz-dict4k", FormatXZ, -1, -1, []Filter{lz2(map[string]any{"dict_size": 4096})}, "text", "rand", "mixed")
 	add("alone-default", FormatAlone, -1, -1, nil, "empty", "one", "text", "rand", "f32", "mixed")
@@ -238,9 +238,9 @@ func TestPythonDecodesGo(t *testing.T) {
 			// numcodecs decodes with its own configuration; it can't decode
 			// .xz/.lzma when filters are configured (see Decompress).
 			if c.format == FormatRaw || c.filters == nil {
-				var preset *int
+				var preset *int64
 				if c.preset != -1 {
-					preset = intPtr(c.preset)
+					preset = int64Ptr(c.preset)
 				}
 				reqs = append(reqs, pyReq{Op: "numcodecs_decode", Data: enc, Format: c.format, Check: c.check,
 					Preset: preset, Filters: filterMaps(c.filters)})
@@ -310,9 +310,9 @@ func TestPythonEncodesGoDecodes(t *testing.T) {
 			continue // Python's lzma module cannot encode ARM64
 		}
 		for _, inName := range c.inputs {
-			var preset *int
+			var preset *int64
 			if c.preset != -1 {
-				preset = intPtr(c.preset)
+				preset = int64Ptr(c.preset)
 			}
 			reqs = append(reqs, pyReq{Op: "compress", Data: base64.StdEncoding.EncodeToString(inputs[inName]),
 				Format: c.format, Check: c.check, Preset: preset, Filters: filterMaps(c.filters)})
