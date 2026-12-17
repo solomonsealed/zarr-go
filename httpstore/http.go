@@ -158,7 +158,7 @@ func readIgnoredRange(body io.Reader, r zarr.ByteRange, limit int64) ([]byte, er
 		return nil, err
 	}
 	if limit >= 0 && int64(len(data)) > limit {
-		return nil, fmt.Errorf("the server ignored the range (%v), and the value is longer than MaxIgnoredRange (%d bytes)", r, limit)
+		return nil, fmt.Errorf("httpstore: the server ignored the range (%v), and the value is longer than MaxIgnoredRange (%d bytes)", r, limit)
 	}
 	return r.Slice(data)
 }
