@@ -189,7 +189,10 @@ in both zarr-python formats (`ConsolidateMetadata`; opening a group uses it
 automatically). Consolidating reads every node from the store, not from older
 consolidated metadata of the groups below, and a group opened with
 consolidated metadata lists only the members it holds, none if it holds none,
-both as zarr-python does. As in zarr-python, a group's members are the nodes
+both as zarr-python does. Setting a consolidated group's attributes stores
+the consolidated metadata it holds with them, as zarr-python does: in a
+group opened from its parent's, the part below it, so that opened on its
+own it lists the same members. As in zarr-python, a group's members are the nodes
 of its Zarr format (other entries, such as a `README.txt` beside them, are
 skipped); `Open` finds either. Creating a node with `Overwrite`
 deletes everything under its path first, as zarr-python does, but only after
