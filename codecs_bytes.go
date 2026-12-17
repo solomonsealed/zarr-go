@@ -28,6 +28,9 @@ type bytesFuncs struct {
 	enc  func([]byte) ([]byte, error)
 	// overhead, if >= 0, is the fixed number of bytes encoding adds.
 	overhead int
+	// fresh is true if dec always returns a new buffer, never its input
+	// or part of it.
+	fresh bool
 }
 
 func (c bytesFuncs) Decode(in []byte) ([]byte, error) { return c.dec(in) }
@@ -64,7 +67,7 @@ func init() {
 		if c.Level < 0 || c.Level > 9 {
 			return nil, fmt.Errorf("gzip level %d out of range", c.Level)
 		}
-		return bytesFuncs{name: name, dec: gunzip, enc: func(in []byte) ([]byte, error) { return gzipBytes(in, c.Level) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: gunzip, enc: func(in []byte) ([]byte, error) { return gzipBytes(in, c.Level) }}, nil
 	})
 	registerBytes([]string{"numcodecs.zlib"}, func(cfg json.RawMessage, _ ChunkSpec, name string) (BytesCodec, error) {
 		c := struct {
@@ -73,7 +76,7 @@ func init() {
 		if err := parseConfig(cfg, &c); err != nil {
 			return nil, err
 		}
-		return bytesFuncs{name: name, dec: unzlib, enc: func(in []byte) ([]byte, error) { return zlibBytes(in, c.Level) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: unzlib, enc: func(in []byte) ([]byte, error) { return zlibBytes(in, c.Level) }}, nil
 	})
 	registerBytes([]string{"zstd", "numcodecs.zstd"}, func(cfg json.RawMessage, _ ChunkSpec, name string) (BytesCodec, error) {
 		var c struct {
@@ -83,7 +86,7 @@ func init() {
 		if err := parseConfig(cfg, &c); err != nil {
 			return nil, err
 		}
-		return bytesFuncs{name: name, dec: unzstd, enc: func(in []byte) ([]byte, error) { return zstdBytes(in, c.Level, c.Checksum) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: unzstd, enc: func(in []byte) ([]byte, error) { return zstdBytes(in, c.Level, c.Checksum) }}, nil
 	})
 	registerBytes([]string{"blosc", "numcodecs.blosc"}, func(cfg json.RawMessage, in ChunkSpec, name string) (BytesCodec, error) {
 		// numcodecs takes the type size from the buffer it is given:
@@ -97,7 +100,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		return bytesFuncs{name: name, dec: bloscDecompress, enc: func(b []byte) ([]byte, error) { return bloscCompress(b, o) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: bloscDecompress, enc: func(b []byte) ([]byte, error) { return bloscCompress(b, o) }}, nil
 	})
 	registerBytes([]string{"numcodecs.bz2"}, func(cfg json.RawMessage, _ ChunkSpec, name string) (BytesCodec, error) {
 		c := struct {
@@ -109,7 +112,7 @@ func init() {
 		if c.Level < 1 || c.Level > 9 {
 			return nil, fmt.Errorf("bz2 level %d out of range", c.Level)
 		}
-		return bytesFuncs{name: name, dec: unbzip2, enc: func(in []byte) ([]byte, error) { return bz2Compress(in, c.Level) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: unbzip2, enc: func(in []byte) ([]byte, error) { return bz2Compress(in, c.Level) }}, nil
 	})
 	registerBytes([]string{"numcodecs.lzma"}, func(cfg json.RawMessage, _ ChunkSpec, name string) (BytesCodec, error) {
 		c := struct {
@@ -129,7 +132,7 @@ func init() {
 		if c.Preset != nil {
 			preset = *c.Preset
 		}
-		return bytesFuncs{name: name,
+		return bytesFuncs{name: name, fresh: true,
 			dec: func(in []byte) ([]byte, error) { return lzmaDecompress(in, c.Format, filters) },
 			enc: func(in []byte) ([]byte, error) { return lzmaCompress(in, c.Format, c.Check, preset, filters) },
 		}, nil
@@ -141,13 +144,13 @@ func init() {
 		if err := parseConfig(cfg, &c); err != nil {
 			return nil, err
 		}
-		return bytesFuncs{name: name, dec: unlz4Numcodecs, enc: func(in []byte) ([]byte, error) {
+		return bytesFuncs{name: name, fresh: true, dec: unlz4Numcodecs, enc: func(in []byte) ([]byte, error) {
 			out := binary.LittleEndian.AppendUint32(nil, uint32(len(in)))
 			return append(out, lz4CompressFast(in, c.Acceleration)...), nil
 		}}, nil
 	})
 	registerBytes([]string{"numcodecs.base64"}, func(json.RawMessage, ChunkSpec, string) (BytesCodec, error) {
-		return bytesFuncs{name: "base64",
+		return bytesFuncs{name: "base64", fresh: true,
 			dec: func(in []byte) ([]byte, error) {
 				out := make([]byte, base64.StdEncoding.DecodedLen(len(in)))
 				n, err := base64.StdEncoding.Decode(out, in)

@@ -2,7 +2,9 @@ package zarr
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -182,5 +184,131 @@ func TestFloat64s(t *testing.T) {
 	bad := &NDArray{Shape: []uint64{3}, DataType: MustDataType("int16"), Data: make([]byte, 4)}
 	if _, err := bad.Float64s(); err == nil {
 		t.Error("4 bytes accepted as 3 int16 values")
+	}
+}
+
+// identityCodec is a bytes-to-bytes codec that returns its input.
+type identityCodec struct{}
+
+func (identityCodec) Encode(in []byte) ([]byte, error) { return in, nil }
+func (identityCodec) Decode(in []byte) ([]byte, error) { return in, nil }
+
+// oneChunk returns an n × n array of one chunk with the given data type
+// and codecs, over a source that hands out the bytes it stores, holding a
+// smooth field (i for uint8).
+func oneChunk(t testing.TB, n int, dtype, codecs string) (*Array, *mapChunks, *NDArray) {
+	doc := fmt.Sprintf(`{"zarr_format":3,"node_type":"array","shape":[%[1]d,%[1]d],"data_type":%[2]q,
+		"chunk_grid":{"name":"regular","configuration":{"chunk_shape":[%[1]d,%[1]d]}},
+		"chunk_key_encoding":{"name":"default"},"fill_value":0,"codecs":%[3]s}`, n, dtype, codecs)
+	src := &mapChunks{}
+	a, err := NewArray([]byte(doc), src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shape := []uint64{uint64(n), uint64(n)}
+	var data *NDArray
+	if dtype == "uint8" {
+		vals := make([]uint8, n*n)
+		for i := range vals {
+			vals[i] = uint8(i)
+		}
+		data, err = FromSlice(shape, vals)
+	} else {
+		vals := make([]float32, n*n)
+		for i := range vals {
+			y, x := float64(i/n), float64(i%n)
+			vals[i] = float32(500 + 120*math.Sin(x/90)*math.Cos(y/130) + float64(i*7919%13)/16)
+		}
+		data, err = FromSlice(shape, vals)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Write(context.Background(), []uint64{0, 0}, data); err != nil {
+		t.Fatal(err)
+	}
+	return a, src, data
+}
+
+// A decoded chunk never shares the bytes a store or codec holds, and is
+// not copied again when a decompressor made it.
+func TestDecodedChunkOwnership(t *testing.T) {
+	ctx := context.Background()
+	RegisterBytesCodec("test.identity", func(json.RawMessage, int) (BytesCodec, error) { return identityCodec{}, nil })
+	const zstd = `{"name":"zstd","configuration":{"level":0,"checksum":false}}`
+	for _, tc := range []struct {
+		name, dtype, codecs string
+		// decompressed: the last codec to decode is a decompressor, so
+		// its output is not copied: reading the chunk allocates less than
+		// twice its size.
+		decompressed bool
+	}{
+		{"bytes", "float32", `[{"name":"bytes","configuration":{"endian":"little"}}]`, false},
+		{"big endian", "float32", `[{"name":"bytes","configuration":{"endian":"big"}}]`, false},
+		// No byte order to swap.
+		{"big endian uint8", "uint8", `[{"name":"bytes","configuration":{"endian":"big"}}]`, false},
+		{"crc32c", "float32", `[{"name":"bytes"},{"name":"crc32c"}]`, false},
+		{"shuffle of bytes", "uint8", `[{"name":"bytes"},{"name":"numcodecs.shuffle","configuration":{"elementsize":1}}]`, false},
+		{"other codec", "float32", `[{"name":"bytes"},{"name":"test.identity"}]`, false},
+		{"other codec, zstd", "float32", `[{"name":"bytes"},{"name":"test.identity"},` + zstd + `]`, false},
+		{"zstd", "float32", `[{"name":"bytes"},` + zstd + `]`, true},
+		{"zstd, crc32c", "float32", `[{"name":"bytes"},` + zstd + `,{"name":"crc32c"}]`, true},
+		{"crc32c, zstd", "float32", `[{"name":"bytes"},{"name":"crc32c"},` + zstd + `]`, true},
+		{"big endian zstd", "float32", `[{"name":"bytes","configuration":{"endian":"big"}},` + zstd + `]`, true},
+		{"big endian uint8 zstd", "uint8", `[{"name":"bytes","configuration":{"endian":"big"}},` + zstd + `]`, true},
+		{"blosc", "float32", `[{"name":"bytes"},{"name":"blosc","configuration":{"cname":"lz4","clevel":5,"shuffle":"shuffle","typesize":4,"blocksize":0}}]`, true},
+		{"zstd, other codec", "float32", `[{"name":"bytes"},` + zstd + `,{"name":"test.identity"}]`, true},
+	} {
+		a, src, want := oneChunk(t, 512, tc.dtype, tc.codecs)
+		before := slices.Clone(src.m["[0 0]"])
+		var c *NDArray
+		var err error
+		n := allocated(func() { c, err = a.ReadChunk(ctx, []uint64{0, 0}) })
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !slices.Equal(c.Data, want.Data) {
+			t.Fatalf("%s: read other values", tc.name)
+		}
+		for i := range c.Data {
+			c.Data[i] ^= 0xff
+		}
+		if !slices.Equal(src.m["[0 0]"], before) {
+			t.Errorf("%s: changing the chunk read changed the stored chunk", tc.name)
+		}
+		if size := uint64(len(c.Data)); tc.decompressed && n >= 2*size {
+			t.Errorf("%s: reading a %d-byte chunk allocated %d bytes", tc.name, size, n)
+		}
+	}
+}
+
+func BenchmarkDecodeChunk(b *testing.B) {
+	ctx := context.Background()
+	for _, bc := range []struct{ name, codecs string }{
+		{"bytes", `[{"name":"bytes"}]`},
+		{"zstd", `[{"name":"bytes"},{"name":"zstd","configuration":{"level":0,"checksum":false}}]`},
+		{"gzip", `[{"name":"bytes"},{"name":"gzip","configuration":{"level":5}}]`},
+		{"blosc", `[{"name":"bytes"},{"name":"blosc","configuration":{"cname":"lz4","clevel":5,"shuffle":"shuffle","typesize":4,"blocksize":0}}]`},
+	} {
+		a, _, data := oneChunk(b, 1000, "float32", bc.codecs)
+		b.Run(bc.name+"/ReadChunk", func(b *testing.B) {
+			b.SetBytes(int64(len(data.Data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := a.ReadChunk(ctx, []uint64{0, 0}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		dst := make([]float32, 1000*1000)
+		b.Run(bc.name+"/ReadInto", func(b *testing.B) {
+			b.SetBytes(int64(len(data.Data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := ReadInto(ctx, a, []uint64{0, 0}, []uint64{1000, 1000}, dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

@@ -147,21 +147,30 @@ func (d DataType) swapUnits() [][2]int {
 // byteSwap returns data (whole elements of d) with the byte order of every
 // multi-byte number reversed; data itself is not modified.
 func byteSwap(d DataType, data []byte) []byte {
-	units := d.swapUnits()
-	if len(units) == 0 || d.Size == 0 {
+	if len(d.swapUnits()) == 0 || d.Size == 0 {
 		return data
 	}
 	out := make([]byte, len(data))
 	copy(out, data)
-	for e := 0; e+d.Size <= len(out); e += d.Size {
+	swapInPlace(d, out)
+	return out
+}
+
+// swapInPlace reverses the byte order of every multi-byte number in data
+// (whole elements of d).
+func swapInPlace(d DataType, data []byte) {
+	units := d.swapUnits()
+	if len(units) == 0 || d.Size == 0 {
+		return
+	}
+	for e := 0; e+d.Size <= len(data); e += d.Size {
 		for _, u := range units {
-			b := out[e+u[0] : e+u[0]+u[1]]
+			b := data[e+u[0] : e+u[0]+u[1]]
 			for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
 				b[i], b[j] = b[j], b[i]
 			}
 		}
 	}
-	return out
 }
 
 // ParseDataType parses a Zarr v3 data type name such as "float32".
