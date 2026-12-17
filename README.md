@@ -286,6 +286,12 @@ Icechunk repositories.
   place, so a file already at the path is unchanged until then. After
   `Close` every call fails with `fs.ErrClosed` (zarr-python reopens the
   archive and keeps later writes).
+- `httpstore.New` reads the whole value a server sends when it ignores
+  `Range` only up to the end of the range asked for, and no further than
+  `MaxIgnoredRange` (64 MiB by default). Past that, and for a suffix or
+  open-ended range of a longer value (such as a shard index at its end),
+  `Get` fails rather than read the whole value, with an error that is not
+  a `*RangeError`.
 
 ## Testing
 

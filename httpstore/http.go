@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -31,6 +32,14 @@ type HTTP struct {
 	client *http.Client
 	// Header is added to every request (e.g. Authorization).
 	Header http.Header
+	// MaxIgnoredRange bounds what Get reads when a server ignores Range and
+	// answers a ranged request with the whole value (a 200). Get reads the
+	// body only up to the end of the range, and no further than
+	// MaxIgnoredRange bytes, so a range ending past that, or a suffix or an
+	// open-ended range of a longer value, is an error. Zero means
+	// DefaultMaxIgnoredRange, and a negative value no limit. Reads of
+	// whole values are not limited.
+	MaxIgnoredRange int64
 
 	mu sync.Mutex
 }
@@ -86,13 +95,23 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		io.Copy(io.Discard, resp.Body)
 		return nil, false, nil
 	case http.StatusOK:
-		data, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, true, err
+		if r.IsFull() {
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return nil, true, err
+			}
+			return data, true, nil
 		}
-		// The server ignored the range.
-		b, err := r.Slice(data)
-		return b, true, err
+		// The server ignored the range and is sending the whole value.
+		limit := s.MaxIgnoredRange
+		if limit == 0 {
+			limit = DefaultMaxIgnoredRange
+		}
+		b, err := readIgnoredRange(resp.Body, r, limit)
+		if err != nil {
+			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
+		}
+		return b, true, nil
 	case http.StatusPartialContent:
 		data, err := io.ReadAll(resp.Body)
 		if err != nil {
@@ -112,6 +131,36 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	return nil, false, &HTTPError{URL: req.URL.String(), Status: resp.StatusCode, Body: string(bytes.TrimSpace(body))}
+}
+
+// DefaultMaxIgnoredRange is the MaxIgnoredRange of a store that leaves it
+// zero.
+const DefaultMaxIgnoredRange = 64 << 20
+
+// readIgnoredRange returns r of the value in body, which a server sent
+// whole, ignoring Range. It reads the body only up to the end of r, and no
+// further than limit bytes (none if negative): a suffix or an open-ended
+// range needs the whole value. A range outside the value is read to the
+// value's end, so its *zarr.RangeError has the value's size.
+func readIgnoredRange(body io.Reader, r zarr.ByteRange, limit int64) ([]byte, error) {
+	n := int64(-1) // the bytes to read, or -1 for all
+	if r.Offset >= 0 && r.Length > 0 {
+		n = r.Offset + r.Length
+	}
+	if limit >= 0 && limit < math.MaxInt64 && (n < 0 || n > limit) {
+		n = limit + 1 // to tell a value of limit bytes from a longer one
+	}
+	if n >= 0 {
+		body = io.LimitReader(body, n)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	if limit >= 0 && int64(len(data)) > limit {
+		return nil, fmt.Errorf("the server ignored the range (%v), and the value is longer than MaxIgnoredRange (%d bytes)", r, limit)
+	}
+	return r.Slice(data)
 }
 
 // checkRange checks that a 206 response of n bytes with the given
