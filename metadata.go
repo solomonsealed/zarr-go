@@ -309,7 +309,7 @@ func ParseMetadataV2(zarray, zattrs []byte) (*Metadata, error) {
 	if repaired != nil {
 		zarray = repaired
 	}
-	if err := json.Unmarshal(zarray, &raw); err != nil {
+	if err := unmarshalPython(zarray, &raw); err != nil {
 		return nil, fmt.Errorf("zarr: invalid .zarray: %w", err)
 	}
 	if raw.ZarrFormat != 2 {
@@ -350,7 +350,7 @@ func ParseMetadataV2(zarray, zattrs []byte) (*Metadata, error) {
 	m.ChunkKeyEncoding = ChunkKeyEncoding{Name: "v2", Separator: sep}
 	parseNumcodec := func(r json.RawMessage) (CodecSpec, error) {
 		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(r, &obj); err != nil {
+		if err := unmarshalPython(r, &obj); err != nil {
 			return CodecSpec{}, fmt.Errorf("zarr: invalid codec %s", r)
 		}
 		var id string
@@ -469,7 +469,7 @@ func parseV2Fill(raw json.RawMessage, d DataType) (fillValue, error) {
 	}
 	// Hex bit patterns are Zarr v3's, for floats and complex components.
 	var parts []json.RawMessage
-	if d.Kind != KindComplex || json.Unmarshal(raw, &parts) != nil {
+	if d.Kind != KindComplex || unmarshalPython(raw, &parts) != nil {
 		parts = []json.RawMessage{raw}
 	}
 	for _, p := range parts {

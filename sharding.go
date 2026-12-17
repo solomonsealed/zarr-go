@@ -39,7 +39,7 @@ func newShardingCodec(raw json.RawMessage, in ChunkSpec) (*shardingCodec, error)
 		IndexCodecs   []CodecSpec `json:"index_codecs"`
 		IndexLocation string      `json:"index_location"`
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	if err := unmarshalPython(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("zarr: sharding_indexed: %w", err)
 	}
 	if len(cfg.ChunkShape) != len(in.Shape) && in.Shape != nil {
