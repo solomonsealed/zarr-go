@@ -144,6 +144,32 @@ type DirDeleter interface {
 	DeleteDir(ctx context.Context, prefix string) error
 }
 
+// SetIfNotExister is a WritableStore that can store a value only where
+// its key has none, as zarr-python's stores do with set_if_not_exists.
+// SetIfNotExists stores value under key if the key is absent, and
+// otherwise keeps the stored value; it returns nil either way. Checking
+// for the key and storing the value must be one step, with respect to
+// other calls on the store. Creating a node stores the parent groups it
+// creates with SetIfNotExists, so that a parent another caller creates at
+// the same time is kept; with other stores it reads the key first, which
+// a concurrent writer can still race.
+type SetIfNotExister interface {
+	WritableStore
+	SetIfNotExists(ctx context.Context, key string, value []byte) error
+}
+
+// setIfNotExists stores value under key unless the key has a value: in
+// one step if the store can (SetIfNotExister), else after reading the key.
+func setIfNotExists(ctx context.Context, store WritableStore, key string, value []byte) error {
+	if s, ok := store.(SetIfNotExister); ok {
+		return s.SetIfNotExists(ctx, key, value)
+	}
+	if _, ok, err := store.Get(ctx, key, ByteRange{}); err != nil || ok {
+		return err
+	}
+	return store.Set(ctx, key, value)
+}
+
 // ListableStore is a Store that can enumerate its keys.
 type ListableStore interface {
 	Store
@@ -232,6 +258,17 @@ func (m *MemoryStore) Set(_ context.Context, key string, value []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.data[key] = slices.Clone(value)
+	return nil
+}
+
+// SetIfNotExists stores value under key unless the key has a value, which
+// it keeps.
+func (m *MemoryStore) SetIfNotExists(_ context.Context, key string, value []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.data[key]; !ok {
+		m.data[key] = slices.Clone(value)
+	}
 	return nil
 }
 

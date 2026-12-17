@@ -84,31 +84,84 @@ func (s *LocalStore) Set(_ context.Context, key string, value []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+	tmp, err := writeTemp(name, value)
+	if err != nil {
 		return err
+	}
+	if err := os.Rename(tmp, name); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// SetIfNotExists stores value under key unless the key has a value, which
+// it keeps, as zarr-python's LocalStore does with an exclusive create. The
+// value is written to a temporary file and then hard-linked into place,
+// which fails if a file is there, so readers never see part of it. Where
+// the file system has no hard links, the file is created exclusively and
+// written in place.
+func (s *LocalStore) SetIfNotExists(_ context.Context, key string, value []byte) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
+	name, err := s.file(key)
+	if err != nil {
+		return err
+	}
+	tmp, err := writeTemp(name, value)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	err = linkFile(tmp, name)
+	if err == nil || errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(value)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(name)
+	}
+	return err
+}
+
+// linkFile is os.Link, which tests replace.
+var linkFile = os.Link
+
+// writeTemp writes value to a new temporary file beside name (creating
+// its directory), readable by all, and returns the file's name.
+func writeTemp(name string, value []byte) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		return "", err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(name), tempPrefix+"*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if _, err := tmp.Write(value); err != nil {
 		tmp.Close()
 		os.Remove(tmp.Name())
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmp.Name())
-		return err
+		return "", err
 	}
 	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
 		os.Remove(tmp.Name())
-		return err
+		return "", err
 	}
-	if err := os.Rename(tmp.Name(), name); err != nil {
-		os.Remove(tmp.Name())
-		return err
-	}
-	return nil
+	return tmp.Name(), nil
 }
 
 // Delete removes a key; deleting a directory removes everything below it,

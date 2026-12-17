@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // int16Type is the int16 data type name for a Zarr format.
@@ -651,5 +653,66 @@ func TestSiblingFiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// slowGets delays every Get by a millisecond, as stores with latency do,
+// which widens the time between a node's checks and its writes.
+type slowGets struct{ WritableStore }
+
+func (s slowGets) Get(ctx context.Context, key string, r ByteRange) ([]byte, bool, error) {
+	time.Sleep(time.Millisecond)
+	return s.WritableStore.Get(ctx, key, r)
+}
+
+func (s slowGets) SetIfNotExists(ctx context.Context, key string, value []byte) error {
+	return s.WritableStore.(SetIfNotExister).SetIfNotExists(ctx, key, value)
+}
+
+// Creating a node keeps a parent group that another caller creates at the
+// same time, attributes and all, on the stores that can store a key only
+// where it is absent (#52).
+func TestCreateKeepsParentCreatedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	for name, newStore := range map[string]func() WritableStore{
+		"MemoryStore": func() WritableStore { return slowGets{NewMemoryStore()} },
+		"LocalStore":  func() WritableStore { return slowGets{NewLocalStore(t.TempDir())} },
+	} {
+		for _, format := range []int{3, 2} {
+			t.Run(fmt.Sprintf("%s v%d", name, format), func(t *testing.T) {
+				created, lost := 0, 0
+				for range 20 {
+					s := newStore()
+					var arrErr, grpErr error
+					var wg sync.WaitGroup
+					wg.Go(func() {
+						_, arrErr = CreateArray(ctx, s, "a/x", ArraySpec{Shape: []uint64{2}, ChunkShape: []uint64{2}, DataType: int16Type(format), ZarrFormat: format}, nil)
+					})
+					wg.Go(func() {
+						_, grpErr = CreateGroup(ctx, s, "a", GroupSpec{Attributes: map[string]any{"title": "kept?"}, ZarrFormat: format}, nil)
+					})
+					wg.Wait()
+					if arrErr != nil {
+						t.Fatal(arrErr)
+					}
+					if errors.Is(grpErr, ErrExists) {
+						continue // the parent was created first
+					} else if grpErr != nil {
+						t.Fatal(grpErr)
+					}
+					created++
+					g, err := OpenGroup(ctx, s, "a", nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if g.Attributes()["title"] != "kept?" {
+						lost++
+					}
+				}
+				if lost > 0 || created == 0 {
+					t.Errorf("CreateGroup returned nil %d times, and its attributes were lost in %d", created, lost)
+				}
+			})
+		}
 	}
 }

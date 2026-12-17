@@ -725,6 +725,11 @@ func writeMetadata(ctx context.Context, store WritableStore, p string, m *Metada
 // leaves no node, and can be retried. It stops at the first document once
 // ctx is done, whether or not the store looks at ctx.
 func setDocs(ctx context.Context, store WritableStore, p string, docs map[string][]byte) error {
+	return putDocs(ctx, p, docs, store.Set)
+}
+
+// putDocs is setDocs storing each document with put.
+func putDocs(ctx context.Context, p string, docs map[string][]byte, put func(context.Context, string, []byte) error) error {
 	names := make([]string, 0, len(docs))
 	for n := range docs {
 		names = append(names, n)
@@ -740,7 +745,7 @@ func setDocs(ctx context.Context, store WritableStore, p string, docs map[string
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := store.Set(ctx, joinKey(p, n), docs[n]); err != nil {
+		if err := put(ctx, joinKey(p, n), docs[n]); err != nil {
 			return err
 		}
 	}
@@ -748,7 +753,9 @@ func setDocs(ctx context.Context, store WritableStore, p string, docs map[string
 }
 
 // prepareNode checks that p is free (or clears it when overwriting) and
-// creates missing parent groups, as zarr-python does. Overwriting deletes
+// creates missing parent groups, as zarr-python does: with
+// SetIfNotExists, so that a parent another caller created since it was
+// found missing is kept, attributes and all. Overwriting deletes
 // everything under p, whether or not a node is there, as zarr-python
 // does (see deleteNode for stores that cannot list). Unlike zarr-python
 // (3.4.2), it refuses a p inside an array before deleting anything, so
@@ -799,7 +806,10 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 		if err != nil {
 			return err
 		}
-		if err := setDocs(ctx, store, parent, docs); err != nil {
+		err = putDocs(ctx, parent, docs, func(ctx context.Context, key string, value []byte) error {
+			return setIfNotExists(ctx, store, key, value)
+		})
+		if err != nil {
 			return err
 		}
 	}

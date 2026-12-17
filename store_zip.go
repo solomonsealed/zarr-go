@@ -147,6 +147,20 @@ func (s *ZipStore) Set(ctx context.Context, key string, value []byte) error {
 	return s.mem.Set(ctx, key, value)
 }
 
+// SetIfNotExists stores value under key unless the key has a value, which
+// it keeps.
+func (s *ZipStore) SetIfNotExists(ctx context.Context, key string, value []byte) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	switch {
+	case s.closed:
+		return errZipClosed
+	case s.mem == nil:
+		return ErrReadOnly
+	}
+	return s.mem.SetIfNotExists(ctx, key, value)
+}
+
 func (s *ZipStore) Delete(ctx context.Context, key string) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
