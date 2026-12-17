@@ -278,6 +278,11 @@ types such as `type Celsius float32` included), or `int64` counts for
 datetimes and timedeltas; anything else is an error, and `Read` with
 `Convert` converts.
 
+`Array.StreamChunks` reads a region one chunk or shard at a time. It yields
+each intersection in chunk-coordinate order with its absolute start and
+an owned `NDArray`, including fill values for missing chunks. Break out
+of the loop to stop before the next chunk is read.
+
 ## Other storage systems
 
 `NewArray(doc, src, opts)` opens an array from its metadata document and a
