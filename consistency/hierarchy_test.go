@@ -318,16 +318,13 @@ func compareMembers(t *testing.T, o *oracle, py, gd string, consolidated bool) {
 
 // TestHierarchyFixtures replays the recorded hierarchies without Python.
 func TestHierarchyFixtures(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join(fixtureDir, "hierarchy.json"))
-	if os.IsNotExist(err) || *record {
-		t.Skip("no recorded hierarchies")
+	if *record {
+		return // TestFixtures writes the hierarchy fixtures in recording mode.
 	}
+	path := filepath.Join(fixtureDir, "hierarchy.json")
+	listings, err := readHierarchy(path)
 	if err != nil {
-		t.Fatal(err)
-	}
-	var listings map[string]string
-	if err := json.Unmarshal(b, &listings); err != nil {
-		t.Fatal(err)
+		t.Fatal(fixtureError(path, err))
 	}
 	for _, format := range []int{3, 2} {
 		t.Run(fmt.Sprintf("v%d", format), func(t *testing.T) {
@@ -347,6 +344,23 @@ func TestHierarchyFixtures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func readHierarchy(path string) (map[string]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var listings map[string]string
+	if err := json.Unmarshal(b, &listings); err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"hierarchy-v2", "hierarchy-v2-consolidated", "hierarchy-v3", "hierarchy-v3-consolidated"} {
+		if !json.Valid([]byte(listings[name])) {
+			return nil, fmt.Errorf("missing or invalid listing %q", name)
+		}
+	}
+	return listings, nil
 }
 
 // recordHierarchies records zarr-python's hierarchies and listings.
