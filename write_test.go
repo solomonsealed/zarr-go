@@ -554,9 +554,13 @@ func TestConsolidatedGroupAttributes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			a, err := root.OpenGroup(ctx, "A")
-			if err != nil {
-				t.Fatal(err)
+			members, err := root.Members(ctx)
+			if err != nil || len(members) != 1 {
+				t.Fatalf("root members: %v, %v", members, err)
+			}
+			a, ok := members[0].(*Group)
+			if !ok {
+				t.Fatalf("root member: got %T, want *Group", members[0])
 			}
 			if err := a.SetAttributes(ctx, map[string]any{"p": "A", "set": true}); err != nil {
 				t.Fatal(err)
@@ -564,6 +568,9 @@ func TestConsolidatedGroupAttributes(t *testing.T) {
 			a, err = OpenGroup(ctx, st, "A", nil)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !a.Consolidated() {
+				t.Fatal("A reopened without consolidated metadata")
 			}
 			if names, err := a.MemberNames(ctx); err != nil || !slices.Equal(names, []string{"sub"}) || a.Attributes()["set"] != true {
 				t.Errorf("A reopened: members %v (%v), attributes %v", names, err, a.Attributes())

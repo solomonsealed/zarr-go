@@ -34,6 +34,17 @@ jobs:
       - run: GOOS=js GOARCH=wasm go build ./...
       - run: GOOS=wasip1 GOARCH=wasm go build ./...
 
+  test-386:
+    # A 32-bit int (linux/arm has one too). The race detector needs 64 bits.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: GOARCH=386 go vet ./...
+      - run: GOARCH=386 go test ./...
+
   consistency:
     # Live comparison with zarr-python (see consistency/README.md).
     runs-on: ubuntu-latest
@@ -50,3 +61,6 @@ jobs:
       # so that the output of a failing test is never cut off.
       - run: ZARR_PYTHON=.venv/bin/python go test ./consistency/ -zarr.cases=300 -v 2>&1 | grep -v -E '^\s*(=== (RUN|PAUSE|CONT|NAME)|--- (PASS|SKIP))'
         shell: bash
+      # internal/xz against Python's lzma module and numcodecs. The path is
+      # absolute because the tests run Python from a temporary directory.
+      - run: ZARR_PYTHON="$PWD/.venv/bin/python" go test -count=1 -run Python -v ./internal/xz

@@ -198,3 +198,105 @@ func TestNaNFillKept(t *testing.T) {
 		}
 	}
 }
+
+// Python's json writes non-finite floats bare, and zarr-python 3.4.2 reads
+// them in fill values and codec configurations (#41): fill values as the
+// strings "NaN", "Infinity" and "-Infinity", which both write back, and
+// codec configurations as numbers, which both write back bare.
+func TestBareNonFiniteMetadata(t *testing.T) {
+	ctx := context.Background()
+	bytesLE := `{"name": "bytes", "configuration": {"endian": "little"}}`
+	v3 := func(dataType, fill, codecs string) map[string]string {
+		return map[string]string{"zarr.json": `{"zarr_format": 3, "node_type": "array", "shape": [2], "data_type": ` + dataType +
+			`, "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}}, "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": ` +
+			fill + `, "codecs": [` + codecs + `], "attributes": {}}`}
+	}
+	v2 := func(dtype, fill, filters string) map[string]string {
+		return map[string]string{".zarray": `{"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": ` + dtype + `, "fill_value": ` + fill +
+			`, "order": "C", "filters": ` + filters + `, "compressor": null}`}
+	}
+	scaleOffset := func(cfg string) string { return `{"name": "scale_offset", "configuration": ` + cfg + `}, ` + bytesLE }
+	struct2 := `{"name": "struct", "configuration": {"fields": [{"name": "a", "data_type": "int32"}, {"name": "b", "data_type": "float64"}]}}`
+	for _, c := range []struct {
+		name string
+		docs map[string]string
+		fill string // the fill value's bytes, in hex
+		// written is a part of the document written back after a
+		// resize, spaces removed; err the error refusing the array.
+		written, err string
+	}{
+		{"v3 NaN", v3(`"float32"`, `NaN`, bytesLE), "0000c07f", `"fill_value":"NaN"`, ""},
+		{"v3 Infinity", v3(`"float64"`, ` Infinity`, bytesLE), "000000000000f07f", `"fill_value":"Infinity"`, ""},
+		{"v3 -Infinity", v3(`"float16"`, `-Infinity`, bytesLE), "00fc", `"fill_value":"-Infinity"`, ""},
+		{"v3 complex", v3(`"complex64"`, `[NaN, -Infinity]`, bytesLE), "0000c07f000080ff", `"fill_value":["NaN","-Infinity"]`, ""},
+		{"v3 struct field", v3(struct2, `{"a": 1, "b": NaN}`, bytesLE), "01000000000000000000f87f", `"fill_value":{"a":1,"b":"NaN"}`, ""},
+		{"v3 int32", v3(`"int32"`, `NaN`, bytesLE), "", "", "invalid fill_value NaN for int32"},
+		{"v3 int32 Infinity", v3(`"int32"`, `-Infinity`, bytesLE), "", "", "invalid fill_value -Infinity for int32"},
+		{"v3 bool", v3(`"bool"`, `Infinity`, bytesLE), "", "", "invalid fill_value Infinity for bool"},
+		{"v2 NaN", v2(`"<f8"`, `NaN`, `null`), "000000000000f87f", `"fill_value":"NaN"`, ""},
+		{"v2 Infinity", v2(`">f4"`, `Infinity`, `null`), "0000807f", `"fill_value":"Infinity"`, ""},
+		{"v2 complex", v2(`"<c16"`, `[NaN, 0.0]`, `null`), "000000000000f87f0000000000000000", `"fill_value":["NaN",0.0]`, ""},
+		// zarr-python: "Expected a dict or base64-encoded string".
+		{"v2 struct", v2(`[["a", "<i4"], ["b", "<f8"]]`, `NaN`, `null`), "", "", "invalid fill_value NaN for struct"},
+		{"v2 int32", v2(`"<i4"`, `NaN`, `null`), "", "", "invalid fill_value NaN for int32"},
+		{"scale_offset", v3(`"float64"`, `0.0`, scaleOffset(`{"offset": NaN, "scale": 2}`)), "0000000000000000", `"offset":NaN,"scale":2`, ""},
+		{"scale_offset scale", v3(`"float32"`, `0.0`, scaleOffset(`{"offset": 1, "scale": -Infinity}`)), "00000000", `"offset":1,"scale":-Infinity`, ""},
+		{"fixedscaleoffset", v3(`"float64"`, `0.0`, `{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 0, "scale": Infinity, "dtype": "<f8"}}, `+bytesLE),
+			"0000000000000000", `"offset":0,"scale":Infinity`, ""},
+		{"cast_value", v3(`"float64"`, `0.0`, `{"name": "cast_value", "configuration": {"data_type": "int8", "out_of_range": "clamp", "scalar_map": {"encode": [[NaN, 0]], "decode": [[0, NaN]]}}}, {"name": "bytes"}`),
+			"0000000000000000", `"encode":[[NaN,0]],"decode":[[0,NaN]]`, ""},
+		{"inside a shard", v3(`"float64"`, `0.0`, `{"name": "sharding_indexed", "configuration": {"chunk_shape": [1], "codecs": [`+scaleOffset(`{"offset": NaN, "scale": 2}`)+`], "index_codecs": [`+bytesLE+`], "index_location": "end"}}`),
+			"0000000000000000", `"offset":NaN,"scale":2`, ""},
+		{"v2 fixedscaleoffset", v2(`"<f8"`, `0.0`, `[{"id": "fixedscaleoffset", "offset": NaN, "scale": 10, "dtype": "<f8"}]`),
+			"0000000000000000", `{"id":"fixedscaleoffset","scale":10,"offset":NaN,"dtype":"<f8","astype":"<f8"}`, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewMemoryStore()
+			for name, doc := range c.docs {
+				must(t, s.Set(ctx, "a/"+name, []byte(doc)))
+			}
+			a, err := OpenArray(ctx, s, "a", nil)
+			if c.err != "" {
+				if err == nil || !strings.Contains(err.Error(), c.err) {
+					t.Fatalf("got %v, want an error containing %q", err, c.err)
+				}
+				return
+			}
+			must(t, err)
+			if got := hex.EncodeToString(a.FillValue().Data); got != c.fill {
+				t.Errorf("fill value %s, want %s", got, c.fill)
+			}
+			if _, err := a.ReadAll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if a.DataType().Kind == KindFloat {
+				// Values pass through the codecs (NaN after them all,
+				// here, as in zarr-python).
+				must(t, a.Set(ctx, a.FillValue(), Index(0)))
+			}
+			must(t, a.Resize(ctx, []uint64{3}))
+			for name := range c.docs {
+				doc, _, _ := s.Get(ctx, "a/"+name, ByteRange{})
+				if !strings.Contains(strings.Join(strings.Fields(string(doc)), ""), c.written) {
+					t.Errorf("wrote back\n%s\nwithout %s", doc, c.written)
+				}
+			}
+			if _, err := OpenArray(ctx, s, "a", nil); err != nil {
+				t.Errorf("reopening: %v", err)
+			}
+		})
+	}
+
+	// NaN in a numcodecs configuration is Python's, without the payload
+	// of math.NaN: values encoded with it are stored as zarr-python stores
+	// them.
+	s := NewMemoryStore()
+	must(t, s.Set(ctx, "a/.zarray", []byte(v2(`"<f8"`, `0.0`, `[{"id": "fixedscaleoffset", "offset": NaN, "scale": 10, "dtype": "<f8"}]`)[".zarray"])))
+	a, err := OpenArray(ctx, s, "a", nil)
+	must(t, err)
+	data, _ := FromSlice([]uint64{2}, []float64{1, 2})
+	must(t, a.Set(ctx, data))
+	if chunk, _, _ := s.Get(ctx, "a/0", ByteRange{}); hex.EncodeToString(chunk) != "000000000000f87f000000000000f87f" {
+		t.Errorf("stored %x", chunk)
+	}
+}

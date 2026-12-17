@@ -205,11 +205,14 @@ func NewCodec(spec CodecSpec, in ChunkSpec) (any, error) {
 	return newCodec(spec, in, false)
 }
 
+// parseConfig decodes a codec configuration. Numbers in it may be
+// Python's bare NaN, Infinity and -Infinity, which reach json.RawMessage
+// and json.Number fields as written; a float64 field refuses them.
 func parseConfig(cfg json.RawMessage, v any) error {
 	if len(cfg) == 0 || string(cfg) == "null" {
 		return nil
 	}
-	return json.Unmarshal(cfg, v)
+	return unmarshalPython(cfg, v)
 }
 
 // ---------------------------------------------------------------------------
@@ -316,16 +319,25 @@ func (p *pipeline) resolve(in ChunkSpec) ([]ChunkSpec, error) {
 
 func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDArray, error) {
 	var err error
+	// data may be shared (a stored value, a cache entry, part of a
+	// shard); a decompressor's output is not, and need not be copied.
+	owned := false
 	for i := len(p.bb) - 1; i >= 0; i-- {
 		if data, err = p.bb[i].Decode(data); err != nil {
 			return nil, err
 		}
+		owned = decodesOwned(p.bb[i], owned)
 	}
 	specs, err := p.resolve(in)
 	if err != nil {
 		return nil, err
 	}
-	a, err := p.ab.Decode(ctx, data, specs[len(p.aa)])
+	var a *NDArray
+	if bc, ok := p.ab.(*bytesCodec); ok {
+		a, err = bc.decode(data, specs[len(p.aa)], owned)
+	} else {
+		a, err = p.ab.Decode(ctx, data, specs[len(p.aa)])
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +351,20 @@ func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDAr
 	}
 	a.Shape, a.DataType = in.Shape, in.DataType
 	return a, nil
+}
+
+// decodesOwned reports whether the output of c's Decode belongs to the
+// caller alone, given whether its input did. The built-in codecs return a
+// new buffer (compressors) or their input or part of it (checksums,
+// shuffle); other codecs might return a buffer they keep.
+func decodesOwned(c BytesCodec, inputOwned bool) bool {
+	switch c := c.(type) {
+	case bytesFuncs:
+		return c.fresh || inputOwned
+	case sizedBytesFuncs:
+		return c.fresh || inputOwned
+	}
+	return false
 }
 
 func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte, error) {

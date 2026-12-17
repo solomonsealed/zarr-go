@@ -96,6 +96,26 @@ func TestNDArrayJSON(t *testing.T) {
 	if err != nil || string(b) != `{"shape":[3],"dtype":"float64","data":[0,null,2.5]}` {
 		t.Errorf("json = %s, %v", b, err)
 	}
+
+	// Fields of structs, nested ones included, are converted as elements
+	// are (#31).
+	field := func(name, dt string) StructField { return StructField{Name: name, Type: MustDataType(dt)} }
+	inner := Struct(field("x", "float32"), field("z", "complex128"), field("n", "int32"))
+	outer := Struct(field("a", "float64"), field("c", "complex64"), StructField{Name: "b", Type: RawBytes(2)}, field("u", "uint8"), StructField{Name: "s", Type: inner})
+	n, err = FromValues([]uint64{2}, outer, []map[string]any{
+		{"a": math.Inf(1), "c": complex(float32(math.NaN()), 1), "b": []byte{1, 2}, "u": uint8(200),
+			"s": map[string]any{"x": float32(math.NaN()), "z": complex(1, math.Inf(-1)), "n": int32(-3)}},
+		{"a": 0.5, "c": complex64(2 - 1i), "b": []byte{0, 255}, "u": uint8(0),
+			"s": map[string]any{"x": float32(-1.5), "z": complex128(0), "n": int32(7)}},
+	})
+	must(t, err)
+	b, err = json.Marshal(n)
+	want := `{"shape":[2],"dtype":"struct","data":[` +
+		`{"a":null,"b":"AQI=","c":[null,1],"s":{"n":-3,"x":null,"z":[1,null]},"u":200},` +
+		`{"a":0.5,"b":"AP8=","c":[2,-1],"s":{"n":7,"x":-1.5,"z":[0,0]},"u":0}]}`
+	if err != nil || string(b) != want {
+		t.Errorf("json = %s, %v\nwant   %s", b, err, want)
+	}
 }
 
 // A panicking chunk source becomes an error instead of crashing the program.
@@ -275,6 +295,17 @@ func TestPythonNonFinite(t *testing.T) {
 	if err := unmarshalPython([]byte(`{"shape": [NaN]}`), &shape); err == nil {
 		t.Errorf("shape [NaN] read as %v", shape.Shape)
 	}
+	// json.Number values hold the tokens too (codec configurations, #41),
+	// which strconv.ParseFloat reads; float64 values refuse them.
+	var nums struct{ N, I, M json.Number }
+	must(t, unmarshalPython([]byte(`{"N": NaN, "I": -Infinity, "M": 1E+999999990}`), &nums))
+	if got := fmt.Sprint(nums.N, " ", nums.I, " ", nums.M); got != "NaN -Infinity 1E+999999990" {
+		t.Errorf("numbers read as %s", got)
+	}
+	var f struct{ F float64 }
+	if err := unmarshalPython([]byte(`{"F": NaN}`), &f); err == nil {
+		t.Errorf("float64 read NaN as %v", f.F)
+	}
 }
 
 // Attributes given as typed slices and maps, or json.RawMessage, are
@@ -440,12 +471,12 @@ func TestTimeConversions(t *testing.T) {
 		{3 * time.Nanosecond, Timedelta64("ps", 3), 1000, ""},
 		{time.Millisecond, Timedelta64("as", 1), 1e15, ""},
 		{-2 * time.Second, Timedelta64("s", 2), -1, ""},
-		{0, Timedelta64("W", 1<<40), 0, ""},
+		{0, Timedelta64("W", math.MaxInt32), 0, ""},
 		{time.Nanosecond, Timedelta64("ps", 3), 0, "not a multiple"},
 		{-time.Second, Timedelta64("s", 2), 0, "not a multiple"},
-		{time.Hour, Timedelta64("W", 1<<40), 0, "not a multiple"},
-		{math.MaxInt64, Timedelta64("W", 1<<40), 0, "not a multiple"},
-		{-math.MaxInt64, Timedelta64("W", 1<<40), 0, "not a multiple"},
+		{time.Hour, Timedelta64("W", math.MaxInt32), 0, "not a multiple"},
+		{math.MaxInt64, Timedelta64("W", math.MaxInt32), 0, "not a multiple"},
+		{-math.MaxInt64, Timedelta64("W", math.MaxInt32), 0, "not a multiple"},
 		{1 << 62, Timedelta64("ps", 1), 0, "too long"},
 		{math.MinInt64, Timedelta64("ns", 1), 0, "NaT"},
 	} {

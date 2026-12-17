@@ -1,10 +1,11 @@
 # zarr-go
 
 A pure-Go implementation of [Zarr](https://zarr.dev), formats 2 and 3: arrays
-and groups, every data type and codec zarr-python 3 supports plus the
-zarr-extensions ones, sharding with partial reads and writes, and NumPy-style
-selections. It has no cgo, and builds for `GOOS=js GOARCH=wasm` and
-`wasip1`.
+and groups, every data type zarr-python 3 supports, its codecs and the
+numcodecs ones apart from those under [Limitations](#limitations), the
+zarr-extensions data types and codecs listed below, sharding with partial
+reads and writes, and NumPy-style selections. It has no cgo, and builds for
+`GOOS=js GOARCH=wasm` and `wasip1`.
 
 It is checked against zarr-python (3.4.2), both ways: the same operations
 through both implementations produce byte-identical metadata, the same
@@ -23,32 +24,70 @@ import zarr "github.com/solomonsealed/zarr-go"
 
 ```go
 ctx := context.Background()
-store := zarr.NewLocalStore("data.zarr") // or httpstore.NewS3(...), zarr.NewMemoryStore(), ...
+// Or zarr.NewLocalStore("data.zarr"), httpstore.NewS3(cfg, nil), ...;
+// httpstore.New(url, nil) can only read.
+store := zarr.NewMemoryStore()
 
 arr, err := zarr.CreateArray(ctx, store, "temperature", zarr.ArraySpec{
-	Shape:      []uint64{365, 720, 1440},
-	ChunkShape: []uint64{1, 180, 180},
-	ShardShape: []uint64{30, 720, 1440}, // optional
-	DataType:   "float32",
-	FillValue:  "NaN",
+	Shape:          []uint64{365, 4, 6},
+	ChunkShape:     []uint64{1, 2, 3},
+	ShardShape:     []uint64{30, 4, 6}, // optional
+	DataType:       "float32",
+	FillValue:      "NaN",
 	DimensionNames: []string{"time", "lat", "lon"},
-	Attributes: map[string]any{"units": "K"},
+	Attributes:     map[string]any{"units": "K"},
 }, nil)
+if err != nil {
+	log.Fatal(err)
+}
 
-// Write a region (data is an *NDArray; see FromSlice and FromValues).
-err = arr.Write(ctx, []uint64{0, 0, 0}, day)
+// Write day 10 as a region (see FromSlice and FromValues).
+vals := make([]float32, 4*6)
+for i := range vals {
+	vals[i] = float32(i)
+}
+day, err := zarr.FromSlice([]uint64{1, 4, 6}, vals)
+if err != nil {
+	log.Fatal(err)
+}
+if err := arr.Write(ctx, []uint64{10, 0, 0}, day); err != nil {
+	log.Fatal(err)
+}
 
-// Read every 4th latitude of day 10, and two longitudes.
-sub, err := arr.Get(ctx, zarr.Index(10), zarr.SliceStep(0, zarr.End, 4), zarr.Indices(0, 720))
-vals, _ := sub.Values() // []float32
+// Read every other latitude of day 10, and longitudes 5 and 0.
+sub, err := arr.Get(ctx, zarr.Index(10), zarr.SliceStep(0, zarr.End, 2), zarr.Indices(5, 0))
+if err != nil {
+	log.Fatal(err)
+}
+v, _ := sub.Values() // []float32
+fmt.Println(sub.Shape, v)
 
-// Or read a region straight into a Go slice (and write one from a slice).
-temps := make([]float32, 720*1440)
-err = zarr.ReadInto(ctx, arr, []uint64{10, 0, 0}, []uint64{1, 720, 1440}, temps)
+// Or read a region straight into a Go slice (and write one with
+// WriteFrom). Day 11 was never written, so it holds the fill value.
+temps := make([]float32, 2*6)
+if err := zarr.ReadInto(ctx, arr, []uint64{10, 3, 0}, []uint64{2, 1, 6}, temps); err != nil {
+	log.Fatal(err)
+}
+fmt.Println(temps)
 
 // Open an existing array or group (format 2 or 3).
 arr, err = zarr.OpenArray(ctx, store, "temperature", nil)
+if err != nil {
+	log.Fatal(err)
+}
 root, err := zarr.OpenGroup(ctx, store, "", nil)
+if err != nil {
+	log.Fatal(err)
+}
+names, err := root.MemberNames(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(arr.Shape(), arr.Attributes()["units"], names)
+// Output:
+// [2 2] [5 0 17 12]
+// [18 19 20 21 22 23 NaN NaN NaN NaN NaN NaN]
+// [365 4 6] K [temperature]
 ```
 
 ## Features
@@ -97,7 +136,9 @@ codecs work.
 | `a[...] = v` | `a.Set(ctx, v)`, `SetCoordinates`, `SetMask`, `SetBlocks` |
 
 Negative indices, steps, unordered and repeated indices, `Ellipsis` and
-NumPy broadcasting of written values work as in zarr-python.
+NumPy broadcasting of written values work as in zarr-python. Steps must be
+positive: a negative step is refused with `ErrUnsupported`, as zarr-python
+refuses it.
 `ParseSelector` parses the same syntax from strings (`"::2, [3, -1], ..."`).
 
 **Writes** follow zarr-python: partly covered chunks are read, merged and

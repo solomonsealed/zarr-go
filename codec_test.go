@@ -1,15 +1,23 @@
 package zarr
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // xorCodec XORs every byte with key.
@@ -123,6 +131,32 @@ func TestNewCodecErrors(t *testing.T) {
 	}
 }
 
+// TestLZMAExtremePreset: Python's lzma.PRESET_EXTREME is 2^31, beyond a
+// 32-bit int, and such arrays must still open on 32-bit platforms.
+func TestLZMAExtremePreset(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	// As numcodecs writes LZMA(preset=9 | lzma.PRESET_EXTREME).
+	st.Set(ctx, "a/.zarray", []byte(`{"zarr_format": 2, "shape": [3], "chunks": [3], "dtype": "<i2",
+		"compressor": {"id": "lzma", "format": 1, "check": -1, "preset": 2147483657, "filters": null},
+		"fill_value": 0, "order": "C", "filters": null}`))
+	a, err := OpenArray(ctx, st, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := FromSlice([]uint64{3}, []int16{1, -2, 300})
+	if err := a.Set(ctx, data); err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.ReadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := got.Values(); !slices.Equal(v.([]int16), []int16{1, -2, 300}) {
+		t.Errorf("read back %v", v)
+	}
+}
+
 func TestCodecSpecJSON(t *testing.T) {
 	for _, tc := range []struct {
 		spec CodecSpec
@@ -152,5 +186,179 @@ func TestCodecSpecJSON(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`3`), &bare); err == nil {
 		t.Error("a number parsed as a codec")
+	}
+}
+
+// compressorInputs are buffers to compress: empty, one byte, 64 KiB of
+// byte(i/5), and a smooth n × n float32 field.
+func compressorInputs(n int) map[string][]byte {
+	seq := make([]byte, 64<<10)
+	for i := range seq {
+		seq[i] = byte(i / 5)
+	}
+	field := make([]byte, 0, 4*n*n)
+	for i := range n * n {
+		y, x := float64(i/n), float64(i%n)
+		v := 500 + 120*math.Sin(x/90)*math.Cos(y/130) + float64(i*7919%13)/16
+		field = binary.LittleEndian.AppendUint32(field, math.Float32bits(float32(v)))
+	}
+	return map[string][]byte{"empty": {}, "1B": {7}, "64KiB": seq, "field": field}
+}
+
+// The gzip, zlib and zstd codecs reuse writers and encoders. Their output
+// must be the same as a new writer's, as before, belong to the caller, and
+// be the same when several goroutines encode at once.
+func TestCompressorReuse(t *testing.T) {
+	inputs := compressorInputs(256)
+	type compressor struct {
+		spec CodecSpec
+		// fresh compresses with a new writer or encoder, as every encode
+		// did before.
+		fresh func([]byte) []byte
+	}
+	deflate := func(w io.WriteCloser, buf *bytes.Buffer, in []byte) []byte {
+		w.Write(in)
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	var cases []compressor
+	for level := range 10 {
+		cases = append(cases, compressor{Codec("gzip", map[string]any{"level": level}), func(in []byte) []byte {
+			var buf bytes.Buffer
+			w, _ := gzip.NewWriterLevel(&buf, level)
+			return deflate(w, &buf, in)
+		}})
+	}
+	cases = append(cases, compressor{Codec("numcodecs.gzip", nil), func(in []byte) []byte {
+		var buf bytes.Buffer
+		w, _ := gzip.NewWriterLevel(&buf, 1)
+		return deflate(w, &buf, in)
+	}})
+	for _, level := range []int{-3, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12} {
+		cases = append(cases, compressor{Codec("numcodecs.zlib", map[string]any{"level": level}), func(in []byte) []byte {
+			var buf bytes.Buffer
+			w, _ := zlib.NewWriterLevel(&buf, min(max(level, -1), 9))
+			return deflate(w, &buf, in)
+		}})
+	}
+	for _, level := range []int{-5, -1, 0, 1, 2, 5, 6, 19} {
+		for _, checksum := range []bool{false, true} {
+			lvl := level
+			if lvl == 0 {
+				lvl = 3
+			}
+			enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(max(lvl, 1))),
+				zstd.WithEncoderCRC(checksum), zstd.WithEncoderConcurrency(1), zstd.WithZeroFrames(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cases = append(cases, compressor{Codec("zstd", map[string]any{"level": level, "checksum": checksum}), func(in []byte) []byte {
+				return enc.EncodeAll(in, nil)
+			}})
+		}
+	}
+	in := ChunkSpec{Shape: []uint64{1}, DataType: MustDataType("uint8")}
+	for _, cc := range cases {
+		cfg, _ := json.Marshal(cc.spec)
+		c, err := NewCodec(cc.spec, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		codec := c.(BytesToBytesCodec)
+		want := map[string][]byte{}
+		for name, b := range inputs {
+			want[name] = cc.fresh(b)
+		}
+		// Every encode's output is checked after all of them, so that
+		// output sharing a pooled buffer would have been overwritten.
+		const workers, rounds = 4, 2
+		got := make([][]map[string][]byte, workers)
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Go(func() {
+				for range rounds {
+					out := map[string][]byte{}
+					for name, b := range inputs {
+						var err error
+						if out[name], err = codec.Encode(b); err != nil {
+							t.Error(err)
+						}
+					}
+					got[w] = append(got[w], out)
+				}
+			})
+		}
+		wg.Wait()
+		for _, outs := range got {
+			for _, out := range outs {
+				for name, b := range out {
+					if !bytes.Equal(b, want[name]) {
+						t.Fatalf("%s, %s: %d bytes differ from a new writer's %d", cfg, name, len(b), len(want[name]))
+					}
+				}
+			}
+		}
+		for name, b := range want {
+			if back, err := codec.Decode(b); err != nil || !bytes.Equal(back, inputs[name]) {
+				t.Fatalf("%s, %s: round trip: %v", cfg, name, err)
+			}
+		}
+	}
+
+	// A reused deflate writer allocates little more than its output; a new
+	// one allocates about 1 MB. The least of several encodes is compared,
+	// since the race detector makes sync.Pool drop some writers.
+	for _, spec := range []CodecSpec{Codec("gzip", map[string]any{"level": 5}), Codec("numcodecs.zlib", nil)} {
+		c, _ := NewCodec(spec, in)
+		least := uint64(math.MaxUint64)
+		for range 10 {
+			least = min(least, allocated(func() { c.(BytesEncoder).Encode(inputs["64KiB"]) }))
+		}
+		if least > 64<<10 {
+			t.Errorf("%s allocated %d bytes per encode", spec.Name, least)
+		}
+	}
+	// zstd levels that map to one encoder level share its encoder: after a
+	// level-19 encode, which makes a 50 MB encoder, the other levels from
+	// 10 up allocate little more than their output.
+	z := inputs["64KiB"]
+	zstdBytes(z, 19, false)
+	for _, level := range []int{10, 15, 22} {
+		if n := allocated(func() { zstdBytes(z, level, false) }); n > 1<<20 {
+			t.Errorf("zstd level %d allocated %d bytes", level, n)
+		}
+	}
+}
+
+func BenchmarkCompressors(b *testing.B) {
+	inputs := compressorInputs(1000)
+	in := ChunkSpec{Shape: []uint64{1}, DataType: MustDataType("uint8")}
+	for _, spec := range []CodecSpec{
+		Codec("gzip", map[string]any{"level": 5}),
+		Codec("numcodecs.gzip", nil),
+		Codec("numcodecs.zlib", nil),
+		Codec("zstd", map[string]any{"level": 0}),
+	} {
+		c, err := NewCodec(spec, in)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, name := range []string{"64KiB", "field"} {
+			data := inputs[name]
+			if name == "field" {
+				name = "1000x1000f32"
+			}
+			b.Run(spec.Name+"/"+name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := c.(BytesEncoder).Encode(data); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }

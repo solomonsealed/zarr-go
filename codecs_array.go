@@ -289,8 +289,7 @@ func init() {
 		c.Offset, c.Scale = cmp.Or(c.Offset, "0"), cmp.Or(c.Scale, "1")
 		offInt, offIsInt := pyInt(c.Offset)
 		scaleInt, scaleIsInt := pyInt(c.Scale)
-		off, _ := strconv.ParseFloat(string(c.Offset), 64)
-		scale, _ := strconv.ParseFloat(string(c.Scale), 64)
+		off, scale := pyFloat(c.Offset), pyFloat(c.Scale)
 		f.encode = func(a *NDArray, from, to DataType) *NDArray {
 			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
 				switch {
@@ -424,6 +423,17 @@ func init() {
 	RegisterCodec("cast_value", func(cfg json.RawMessage, in ChunkSpec) (any, error) {
 		return newCastValue(cfg, in.DataType)
 	})
+}
+
+// pyFloat parses a JSON number as Python's json does. NaN, which Python
+// writes bare, is Python's: without the payload of math.NaN, which
+// strconv.ParseFloat returns.
+func pyFloat(n json.Number) float64 {
+	f, _ := strconv.ParseFloat(string(n), 64)
+	if math.IsNaN(f) {
+		return math.Float64frombits(0x7ff8000000000000)
+	}
+	return f
 }
 
 // pyInt reports whether a JSON number is an integer literal (a Python int).

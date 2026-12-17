@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // naiveBitShuffle is the definition of bitshuffle: output row 8*j+k holds
@@ -388,6 +390,46 @@ func TestConcurrent(t *testing.T) {
 	for range 8 {
 		if err := <-done; err != nil {
 			t.Error(err)
+		}
+	}
+}
+
+// WebAssembly builds encode zstd with WithLowerEncoderMem, which must not
+// change the frames: they are checked natively only.
+func TestZstdLowEncoderMem(t *testing.T) {
+	src, _ := genSpec("walk32:2097152:4")
+	for clevel := 1; clevel <= 9; clevel++ {
+		level := ZstdLevel(clevel)
+		var frames [2][]byte
+		for i, lowMem := range []bool{false, true} {
+			enc, err := zstd.NewWriter(nil,
+				zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)),
+				zstd.WithEncoderCRC(false),
+				zstd.WithAllLitEntropyCompression(true),
+				zstd.WithLowerEncoderMem(lowMem),
+				zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Blocks as blosc compresses them, at most 1 MiB.
+			for b := 0; b < len(src); b += 1 << 20 {
+				frames[i] = enc.EncodeAll(src[b:min(b+1<<20, len(src))], frames[i])
+			}
+		}
+		if !bytes.Equal(frames[0], frames[1]) {
+			t.Errorf("clevel %d: WithLowerEncoderMem changed the output", clevel)
+		}
+		dst := make([]byte, 1<<21)
+		var got []byte
+		for b := 0; b < len(src); b += 1 << 20 {
+			n, err := zstdCompress(src[b:min(b+1<<20, len(src))], dst, level)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, dst[:n]...)
+		}
+		if !bytes.Equal(got, frames[0]) {
+			t.Errorf("clevel %d: zstdCompress gave other bytes", clevel)
 		}
 	}
 }

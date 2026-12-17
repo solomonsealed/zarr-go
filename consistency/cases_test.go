@@ -423,6 +423,9 @@ func shapeCases() []Case {
 		{Name: "0d", ZarrFormat: 3, Shape: []uint64{}, Chunks: []uint64{}, DataType: raw(`"float64"`), Compressors: none},
 		{Name: "0d-v2", ZarrFormat: 2, Shape: []uint64{}, Chunks: []uint64{}, DType: raw(`"<i2"`), Compressors: none},
 		{Name: "0d-sharded", ZarrFormat: 3, Shape: []uint64{}, Chunks: []uint64{}, Shards: []uint64{}, DataType: raw(`"int16"`), Compressors: none},
+		{Name: "0d-sharded-start", ZarrFormat: 3, Shape: []uint64{}, Chunks: []uint64{}, Shards: []uint64{}, IndexLocation: "start", DataType: raw(`"float32"`), Compressors: compressors(`{"name": "crc32c"}`)},
+		// Both refuse a shard shape with a dimension the array lacks.
+		{Name: "0d-shards-1d", ZarrFormat: 3, Shape: []uint64{}, Chunks: []uint64{}, Shards: []uint64{1}, DataType: raw(`"int16"`), Compressors: none},
 		{Name: "empty-dim", ZarrFormat: 3, Shape: []uint64{0, 5}, Chunks: []uint64{2, 2}, DataType: raw(`"int32"`), Compressors: none},
 		{Name: "big-chunks", ZarrFormat: 3, Shape: []uint64{3, 4}, Chunks: []uint64{10, 10}, DataType: raw(`"uint32"`), Compressors: none},
 		{Name: "unit-chunks", ZarrFormat: 3, Shape: []uint64{5, 4}, Chunks: []uint64{1, 1}, DataType: raw(`"float16"`), Compressors: none},

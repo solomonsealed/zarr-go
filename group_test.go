@@ -716,3 +716,154 @@ func TestCreateKeepsParentCreatedMeanwhile(t *testing.T) {
 		}
 	}
 }
+
+// getCounter counts a store's reads.
+type getCounter struct {
+	*MemoryStore
+	mu   sync.Mutex
+	gets map[string]int // by key
+}
+
+func newGetCounter() *getCounter {
+	return &getCounter{MemoryStore: NewMemoryStore(), gets: map[string]int{}}
+}
+
+func (s *getCounter) Get(ctx context.Context, key string, r ByteRange) ([]byte, bool, error) {
+	s.mu.Lock()
+	s.gets[key]++
+	s.mu.Unlock()
+	return s.MemoryStore.Get(ctx, key, r)
+}
+
+// take returns the number of reads since the last call, and how many of
+// them read .zmetadata.
+func (s *getCounter) take() (all, zmetadata int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, n := range s.gets {
+		all += n
+		if strings.HasSuffix(k, ".zmetadata") {
+			zmetadata += n
+		}
+	}
+	clear(s.gets)
+	return all, zmetadata
+}
+
+// Listing a group reads each child's metadata once. Groups below a group
+// opened with consolidated metadata, or being consolidated, don't read
+// their own consolidated metadata, which is replaced or ignored.
+func TestMemberReads(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		format int
+		docs   int // documents of an array: zarr.json; .zattrs and .zarray
+	}{{3, 1}, {2, 2}} {
+		t.Run(fmt.Sprintf("v%d", tc.format), func(t *testing.T) {
+			// 100 arrays in a group.
+			st := newGetCounter()
+			_, err := CreateGroup(ctx, st, "", GroupSpec{ZarrFormat: tc.format}, nil)
+			must(t, err)
+			for i := range 100 {
+				_, err := CreateArray(ctx, st, fmt.Sprintf("a%02d", i), ArraySpec{Shape: []uint64{2}, ChunkShape: []uint64{2},
+					DataType: int16Type(tc.format), ZarrFormat: tc.format}, nil)
+				must(t, err)
+			}
+			root, err := OpenGroup(ctx, st, "", nil)
+			must(t, err)
+			st.take()
+			members, err := root.Members(ctx)
+			must(t, err)
+			if n, _ := st.take(); len(members) != 100 || n != 100*tc.docs {
+				t.Errorf("Members: %d members, %d reads; want 100, %d", len(members), n, 100*tc.docs)
+			}
+			// Each array's documents once, and the root's twice, to
+			// consolidate and to reopen: zarr.json, then for v2 .zattrs,
+			// .zarray and .zgroup, and .zmetadata when reopened.
+			root, err = ConsolidateMetadata(ctx, st, "")
+			must(t, err)
+			want := 100*tc.docs + 2
+			if tc.format == 2 {
+				want = 100*tc.docs + 2*4 + 1
+			}
+			if n, _ := st.take(); n != want {
+				t.Errorf("ConsolidateMetadata: %d reads, want %d", n, want)
+			}
+			if members, err := root.Members(ctx); err != nil || len(members) != 100 {
+				t.Fatalf("Members of the consolidated group: %d, %v", len(members), err)
+			}
+			if n, _ := st.take(); n != 0 {
+				t.Errorf("Members of the consolidated group: %d reads", n)
+			}
+
+			// An array two groups down.
+			st = newGetCounter()
+			_, err = CreateGroup(ctx, st, "", GroupSpec{ZarrFormat: tc.format}, nil)
+			must(t, err)
+			_, err = CreateArray(ctx, st, "g/h/x", ArraySpec{Shape: []uint64{2}, ChunkShape: []uint64{2},
+				DataType: int16Type(tc.format), ZarrFormat: tc.format}, nil)
+			must(t, err)
+			st.take()
+			root, err = ConsolidateMetadata(ctx, st, "")
+			must(t, err)
+			if _, zm := st.take(); zm != 3-tc.format {
+				t.Errorf("ConsolidateMetadata read .zmetadata %d times, want %d (the root's, reopening it)", zm, 3-tc.format)
+			}
+			var walked []string
+			must(t, root.Walk(ctx, func(rel string, _ Node) error { walked = append(walked, rel); return nil }))
+			if n, _ := st.take(); n != 0 || !slices.Equal(walked, []string{"g", "g/h", "g/h/x"}) {
+				t.Errorf("Walk with consolidated metadata: %v, %d reads", walked, n)
+			}
+		})
+	}
+}
+
+func BenchmarkMembers(b *testing.B) {
+	ctx := context.Background()
+	for _, format := range []int{3, 2} {
+		st := NewMemoryStore()
+		if _, err := CreateGroup(ctx, st, "", GroupSpec{ZarrFormat: format}, nil); err != nil {
+			b.Fatal(err)
+		}
+		for i := range 100 {
+			if _, err := CreateArray(ctx, st, fmt.Sprintf("a%02d", i), ArraySpec{Shape: []uint64{2}, ChunkShape: []uint64{2},
+				DataType: int16Type(format), ZarrFormat: format}, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+		root, err := OpenGroup(ctx, st, "", nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fmt.Sprintf("v%d/100-arrays", format), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := root.Members(ctx); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	// Walking consolidated metadata of 100 groups of 20 arrays derives
+	// each group's view from its parent's.
+	st := NewMemoryStore()
+	for g := range 100 {
+		for i := range 20 {
+			if _, err := CreateArray(ctx, st, fmt.Sprintf("g%02d/a%02d", g, i), ArraySpec{Shape: []uint64{2}, ChunkShape: []uint64{2}, DataType: "int16"}, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	root, err := ConsolidateMetadata(ctx, st, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("v3/consolidated-walk-100x20", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := root.Walk(ctx, func(string, Node) error { return nil }); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

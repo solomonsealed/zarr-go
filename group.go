@@ -154,15 +154,18 @@ func Open(ctx context.Context, store Store, p string, opts *Options) (Node, erro
 	if err != nil {
 		return nil, err
 	}
-	return openNode(ctx, store, p, n, opts)
+	return openNode(ctx, store, p, n, opts, true)
 }
 
-func openNode(ctx context.Context, store Store, p string, n *nodeDocs, opts *Options) (Node, error) {
+// openNode opens the node at p from its metadata. A group's consolidated
+// metadata is read only if consolidated is true; otherwise another
+// group's replaces it, or it is ignored.
+func openNode(ctx context.Context, store Store, p string, n *nodeDocs, opts *Options, consolidated bool) (Node, error) {
 	switch n.nodeType {
 	case "array":
 		return arrayFromDocs(store, p, n, opts)
 	case "group":
-		return groupFromDocs(ctx, store, p, n, opts)
+		return groupFromDocs(ctx, store, p, n, opts, consolidated)
 	}
 	return nil, fmt.Errorf("zarr: %q has node_type %q", p, n.nodeType)
 }
@@ -219,7 +222,7 @@ func arrayFromDocs(store Store, p string, n *nodeDocs, opts *Options) (*Array, e
 	return a, nil
 }
 
-func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts *Options) (*Group, error) {
+func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts *Options, consolidated bool) (*Group, error) {
 	g := &Group{store: store, path: p, format: n.format, opts: opts}
 	var err error
 	if n.format == 3 {
@@ -249,7 +252,7 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 			return nil, err
 		}
 		g.raw, _ = g.doc.get("attributes")
-		if c := raw.Consolidated; c != nil && c.Metadata != nil {
+		if c := raw.Consolidated; consolidated && c != nil && c.Metadata != nil {
 			g.consolidated = map[string]consolidatedEntry{}
 			for k, v := range c.Metadata {
 				var probe struct {
@@ -277,6 +280,9 @@ func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts
 		g.raw, _ = parseOrdered(n.attrs)
 	} else {
 		g.attrs = map[string]any{}
+	}
+	if !consolidated {
+		return g, nil
 	}
 	// Zarr v2 consolidated metadata lives in .zmetadata.
 	zm, ok, err := store.Get(ctx, joinKey(p, ".zmetadata"), ByteRange{})
@@ -328,39 +334,51 @@ func (g *Group) Member(ctx context.Context, name string) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	var n *nodeDocs
 	if g.consolidated != nil {
 		e, ok := g.consolidated[name]
 		if !ok || e.doc == nil {
 			return nil, fmt.Errorf("%w: %q not in consolidated metadata", ErrNotFound, name)
 		}
-		n := &nodeDocs{format: e.format, nodeType: "group", doc: e.doc, attrs: e.attrs}
-		if e.array {
-			n.nodeType = "array"
-		}
-		node, err := openNode(ctx, g.store, full, n, g.opts)
-		if sub, ok := node.(*Group); ok && err == nil {
-			// Descendants come from the same consolidated metadata. As in
-			// zarr-python, the group holds that part of it as its own and
-			// stores it with its attributes.
-			sub.consolidated = map[string]consolidatedEntry{}
-			for k, v := range g.consolidated {
-				if rest, ok := strings.CutPrefix(k, name+"/"); ok {
-					sub.consolidated[rest] = v
-				}
-			}
-			sub.inherited = true
-		}
-		return node, err
-	}
-	n, err := readNode(ctx, g.store, full, g.format)
-	if err != nil {
+		n = e.nodeDocs()
+	} else if n, err = readNode(ctx, g.store, full, g.format); err != nil {
 		return nil, err
 	}
-	node, err := openNode(ctx, g.store, full, n, g.opts)
-	if sub, ok := node.(*Group); ok && err == nil && g.rebuild {
+	return g.openMember(ctx, name, full, n)
+}
+
+// openMember opens the member at rel (full in the store) from its
+// metadata.
+func (g *Group) openMember(ctx context.Context, rel, full string, n *nodeDocs) (Node, error) {
+	// A member group's own consolidated metadata is not read when this
+	// group's replaces it or is being rebuilt.
+	node, err := openNode(ctx, g.store, full, n, g.opts, g.consolidated == nil && !g.rebuild)
+	sub, ok := node.(*Group)
+	if !ok || err != nil {
+		return node, err
+	}
+	if g.consolidated != nil {
+		// The group inherits its descendants' metadata and stores that
+		// snapshot with its attributes, as zarr-python does.
+		sub.consolidated = map[string]consolidatedEntry{}
+		for k, v := range g.consolidated {
+			if rest, ok := strings.CutPrefix(k, rel+"/"); ok {
+				sub.consolidated[rest] = v
+			}
+		}
+		sub.inherited = true
+	} else if g.rebuild {
 		sub.consolidated, sub.rebuild = nil, true
 	}
-	return node, err
+	return node, nil
+}
+
+func (e consolidatedEntry) nodeDocs() *nodeDocs {
+	n := &nodeDocs{format: e.format, nodeType: "group", doc: e.doc, attrs: e.attrs}
+	if e.array {
+		n.nodeType = "array"
+	}
+	return n
 }
 
 // memberPath checks a member's relative path, which must name a node
@@ -414,14 +432,35 @@ func (g *Group) MemberNames(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	members, err := g.members(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, m := range members {
+		out = append(out, m.name)
+	}
+	return out, nil
+}
+
+// member is a child of a group and its metadata.
+type member struct {
+	name string
+	docs *nodeDocs
+}
+
+// members returns the group's children, as MemberNames lists them, with
+// their metadata: from the consolidated metadata, or read from the store
+// once each.
+func (g *Group) members(ctx context.Context) ([]member, error) {
 	if g.consolidated != nil {
-		var out []string
+		var out []member
 		for k, e := range g.consolidated {
 			if !strings.Contains(k, "/") && e.doc != nil {
-				out = append(out, k)
+				out = append(out, member{k, e.nodeDocs()})
 			}
 		}
-		slices.Sort(out)
+		slices.SortFunc(out, func(a, b member) int { return strings.Compare(a.name, b.name) })
 		return out, nil
 	}
 	ls, ok := g.store.(ListableStore)
@@ -436,7 +475,7 @@ func (g *Group) MemberNames(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []string
+	var out []member
 	for _, n := range names {
 		switch n {
 		case "zarr.json", ".zattrs", ".zgroup", ".zarray", ".zmetadata":
@@ -445,8 +484,8 @@ func (g *Group) MemberNames(ctx context.Context) ([]string, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if _, err := readNode(ctx, g.store, joinKey(g.path, n), g.format); err == nil {
-			out = append(out, n)
+		if docs, err := readNode(ctx, g.store, joinKey(g.path, n), g.format); err == nil {
+			out = append(out, member{n, docs})
 		} else if !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
@@ -459,13 +498,20 @@ func (g *Group) Members(ctx context.Context) ([]Node, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	names, err := g.MemberNames(ctx)
+	members, err := g.members(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Node, 0, len(names))
-	for _, n := range names {
-		node, err := g.Member(ctx, n)
+	out := make([]Node, 0, len(members))
+	for _, m := range members {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rel, full, err := g.memberPath(m.name)
+		if err != nil {
+			return nil, err
+		}
+		node, err := g.openMember(ctx, rel, full, m.docs)
 		if err != nil {
 			return nil, err
 		}
@@ -922,7 +968,7 @@ func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*G
 		doc.del("consolidated_metadata")
 		n.doc, _ = marshalPython(doc, 2)
 	}
-	root, err := groupFromDocs(ctx, store, p, n, nil)
+	root, err := groupFromDocs(ctx, store, p, n, nil, false)
 	if err != nil {
 		return nil, err
 	}

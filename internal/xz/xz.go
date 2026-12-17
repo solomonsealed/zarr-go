@@ -66,8 +66,8 @@ const (
 )
 
 // Presets (Python's lzma.PRESET_*). A preset is a level 0-9, optionally OR-ed
-// with PresetExtreme. PresetExtreme is untyped so that 9|PresetExtreme can be
-// passed as an int on 64-bit platforms (including js/wasm).
+// with PresetExtreme. Presets are int64, since 9|PresetExtreme doesn't fit
+// a 32-bit int.
 const (
 	PresetDefault = 6
 	PresetExtreme = 0x80000000
@@ -169,7 +169,7 @@ func Decompress(data []byte, format int, filters []Filter) ([]byte, error) {
 // the compressed and uncompressed sizes, followed by the index and footer.
 // The dictionary actually used (and declared in the headers) is the requested
 // one shrunk to the input size, which only lowers decoder memory use.
-func Compress(data []byte, format int, check int, preset int, filters []Filter) ([]byte, error) {
+func Compress(data []byte, format int, check int, preset int64, filters []Filter) ([]byte, error) {
 	switch format {
 	case FormatXZ, FormatAlone, FormatRaw:
 	default:
@@ -186,7 +186,7 @@ func Compress(data []byte, format int, check int, preset int, filters []Filter) 
 		if preset == -1 {
 			preset = PresetDefault
 		}
-		if preset < 0 || uint64(preset) > 0xFFFFFFFF {
+		if preset < 0 || preset > 0xFFFFFFFF {
 			return nil, errorf(ErrUnsupported, "invalid compression preset: %d", preset)
 		}
 		var err error

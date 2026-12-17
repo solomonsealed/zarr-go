@@ -32,7 +32,7 @@ type Case struct {
 	Shape         []uint64   `json:"shape"`
 	Chunks        []uint64   `json:"chunks"`
 	ChunkEdges    [][]uint64 `json:"chunk_edges,omitempty"`
-	Shards        []uint64   `json:"shards,omitempty"`
+	Shards        []uint64   `json:"shards"` // nil: none; empty: a 0-d shard
 	IndexLocation string     `json:"index_location,omitempty"`
 	// DataType is the Zarr v3 data_type JSON; DType the Zarr v2 dtype.
 	DataType   json.RawMessage `json:"data_type,omitempty"`
