@@ -189,7 +189,10 @@ in both zarr-python formats (`ConsolidateMetadata`; opening a group uses it
 automatically). Consolidating reads every node from the store, not from older
 consolidated metadata of the groups below, and a group opened with
 consolidated metadata lists only the members it holds, none if it holds none,
-both as zarr-python does. As in zarr-python, a group's members are the nodes
+both as zarr-python does. Setting a consolidated group's attributes stores
+the consolidated metadata it holds with them, as zarr-python does: in a
+group opened from its parent's, the part below it, so that opened on its
+own it lists the same members. As in zarr-python, a group's members are the nodes
 of its Zarr format (other entries, such as a `README.txt` beside them, are
 skipped); `Open` finds either. Creating a node with `Overwrite`
 deletes everything under its path first, as zarr-python does, but only after
@@ -347,6 +350,10 @@ Icechunk repositories.
 
 ## Testing
 
+`./scripts/check` runs the Ubuntu CI checks from any working directory.
+It checks formatting and module tidiness, runs vet, and runs the full
+Go suite under the race detector, including recorded Python fixtures.
+
 `go test ./...` runs the unit tests, replays the recorded zarr-python
 fixtures and runs every fuzz target on its seeds. The live comparison with
 zarr-python is described in [consistency](consistency/README.md).
@@ -383,6 +390,27 @@ keeps the `<package>/testdata/fuzz/<target>/` path) and run
 `go test -run '<target>/<file>' <package>`. Once it is fixed, give the file
 a descriptive name and commit it: it then runs as a seed with every
 `go test`.
+
+### Mutation testing
+
+Use Gremlins for a focused local run in a disposable checkout. For a
+branch under review, scope the trial to its changes. Keep the tool and
+results outside the module.
+
+```sh
+tool_dir=$(mktemp -d)
+GOBIN="$tool_dir" GOWORK=off GOTOOLCHAIN=auto \
+  go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.7.0
+GOWORK=off "$tool_dir/gremlins" unleash . --diff origin/main \
+  --workers 3 --test-cpu 2 --output "$tool_dir/mutations.json"
+```
+
+An initial trial on six comparisons in codec handling, selection indexing,
+and metadata repair killed 13 of 14 generated mutations. The survivor was
+`stop > start` changed to `stop >= start` in `normalizeSlice`. The
+additional equality case still computes zero selected positions for every
+valid positive step, so this boundary change is equivalent. Add a
+regression test for any survivor that changes observable behavior.
 
 ## License
 

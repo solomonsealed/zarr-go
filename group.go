@@ -54,6 +54,9 @@ type Group struct {
 	// metadata, when the group has consolidated metadata (an empty map
 	// when it lists no members).
 	consolidated map[string]consolidatedEntry
+	// inherited reports that consolidated is the part of its parent's
+	// consolidated metadata below the group, not its own.
+	inherited bool
 	// rebuild ignores consolidated metadata, the group's and that of the
 	// groups below it, so that every member comes from the store: what
 	// ConsolidateMetadata gathers, as zarr-python does with
@@ -355,13 +358,15 @@ func (g *Group) openMember(ctx context.Context, rel, full string, n *nodeDocs) (
 		return node, err
 	}
 	if g.consolidated != nil {
-		// Descendants come from the same consolidated metadata.
+		// The group inherits its descendants' metadata and stores that
+		// snapshot with its attributes, as zarr-python does.
 		sub.consolidated = map[string]consolidatedEntry{}
 		for k, v := range g.consolidated {
 			if rest, ok := strings.CutPrefix(k, rel+"/"); ok {
 				sub.consolidated[rest] = v
 			}
 		}
+		sub.inherited = true
 	} else if g.rebuild {
 		sub.consolidated, sub.rebuild = nil, true
 	}
@@ -717,6 +722,11 @@ func (g *Group) SetAttributes(ctx context.Context, attrs map[string]any) error {
 	var docs map[string][]byte
 	if g.format == 3 {
 		cm, _ := g.doc.get("consolidated_metadata")
+		if g.inherited {
+			if cm, err = consolidatedV3(g.consolidated); err != nil {
+				return err
+			}
+		}
 		doc := groupDocument(raw, cm, g.extra)
 		b, err := marshalPython(doc, 2)
 		if err != nil {
@@ -724,8 +734,17 @@ func (g *Group) SetAttributes(ctx context.Context, attrs map[string]any) error {
 		}
 		docs = map[string][]byte{"zarr.json": b}
 		g.doc = doc
-	} else if docs, err = groupDocs(2, raw); err != nil {
-		return err
+	} else {
+		if docs, err = groupDocs(2, raw); err != nil {
+			return err
+		}
+		// zarr-python stores a consolidated group's .zmetadata, with the
+		// new attributes, too.
+		if g.consolidated != nil {
+			if docs[".zmetadata"], err = consolidatedV2(raw, g.consolidated); err != nil {
+				return err
+			}
+		}
 	}
 	if err := setDocs(ctx, ws, g.path, docs); err != nil {
 		return err
@@ -1015,6 +1034,65 @@ func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*G
 		}
 	}
 	return OpenGroup(ctx, store, p, nil)
+}
+
+// consolidatedPaths returns the paths of consolidated metadata entries in
+// the order ConsolidateMetadata and zarr-python write them: by depth, then
+// by name ignoring case.
+func consolidatedPaths(c map[string]consolidatedEntry) []string {
+	paths := make([]string, 0, len(c))
+	for p := range c {
+		paths = append(paths, p)
+	}
+	slices.SortFunc(paths, func(a, b string) int {
+		return cmp.Or(cmp.Compare(strings.Count(a, "/"), strings.Count(b, "/")),
+			strings.Compare(strings.ToLower(a), strings.ToLower(b)), strings.Compare(a, b))
+	})
+	return paths
+}
+
+// consolidatedV3 is a Zarr v3 group's "consolidated_metadata" listing
+// the entries c.
+func consolidatedV3(c map[string]consolidatedEntry) (jsonObject, error) {
+	meta := jsonObject{}
+	for _, p := range consolidatedPaths(c) {
+		doc, err := parseOrdered(c[p].doc)
+		if err != nil {
+			return nil, err
+		}
+		meta = append(meta, jsonMember{p, doc})
+	}
+	return jsonObject{{"kind", "inline"}, {"must_understand", false}, {"metadata", meta}}, nil
+}
+
+// consolidatedV2 is a Zarr v2 group's .zmetadata with its attributes and
+// the entries c.
+func consolidatedV2(attrs any, c map[string]consolidatedEntry) ([]byte, error) {
+	meta := jsonObject{{".zgroup", jsonObject{{"zarr_format", 2}}}, {".zattrs", attrs}}
+	for _, p := range consolidatedPaths(c) {
+		e := c[p]
+		var za any = jsonObject{}
+		if e.attrs != nil {
+			var err error
+			if za, err = parseOrdered(e.attrs); err != nil {
+				return nil, err
+			}
+		}
+		meta = append(meta, jsonMember{p + "/.zattrs", za})
+		if e.doc == nil {
+			continue // only .zattrs was listed
+		}
+		doc, err := parseOrdered(e.doc)
+		if err != nil {
+			return nil, err
+		}
+		name := p + "/.zgroup"
+		if e.array {
+			name = p + "/.zarray"
+		}
+		meta = append(meta, jsonMember{name, doc})
+	}
+	return marshalPython(jsonObject{{"metadata", meta}, {"zarr_consolidated_format", 1}}, -1)
 }
 
 // consolidatedArrayDoc is an array's document in consolidated metadata:

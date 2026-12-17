@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -525,6 +526,62 @@ func TestReconsolidate(t *testing.T) {
 				}
 				if _, err := g.Member(ctx, "late"); !errors.Is(err, ErrNotFound) {
 					t.Errorf("a member added later: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// A group opened from its parent's consolidated metadata holds the part
+// of the snapshot below it, and setting its attributes stores that part
+// with them, as zarr-python 3.4.2 does: it then lists the same members
+// when opened on its own. Setting a consolidated Zarr v2 group's
+// attributes stores them in its .zmetadata too.
+func TestConsolidatedGroupAttributes(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []int{3, 2} {
+		t.Run(fmt.Sprintf("v%d", format), func(t *testing.T) {
+			st := NewMemoryStore()
+			for _, p := range []string{"", "A", "A/sub"} {
+				if _, err := CreateGroup(ctx, st, p, GroupSpec{ZarrFormat: format, Attributes: map[string]any{"p": p}}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := ConsolidateMetadata(ctx, st, ""); err != nil {
+				t.Fatal(err)
+			}
+			root, err := OpenGroup(ctx, st, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			members, err := root.Members(ctx)
+			if err != nil || len(members) != 1 {
+				t.Fatalf("root members: %v, %v", members, err)
+			}
+			a, ok := members[0].(*Group)
+			if !ok {
+				t.Fatalf("root member: got %T, want *Group", members[0])
+			}
+			if err := a.SetAttributes(ctx, map[string]any{"p": "A", "set": true}); err != nil {
+				t.Fatal(err)
+			}
+			a, err = OpenGroup(ctx, st, "A", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !a.Consolidated() {
+				t.Fatal("A reopened without consolidated metadata")
+			}
+			if names, err := a.MemberNames(ctx); err != nil || !slices.Equal(names, []string{"sub"}) || a.Attributes()["set"] != true {
+				t.Errorf("A reopened: members %v (%v), attributes %v", names, err, a.Attributes())
+			}
+			if err := root.SetAttributes(ctx, map[string]any{"p": "", "set": true}); err != nil {
+				t.Fatal(err)
+			}
+			if format == 2 {
+				zm, _, _ := st.Get(ctx, ".zmetadata", ByteRange{})
+				if !strings.Contains(string(zm), `".zattrs": {"p": "", "set": true}`) {
+					t.Errorf(".zmetadata keeps the old attributes: %s", zm)
 				}
 			}
 		})

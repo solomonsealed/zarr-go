@@ -33,6 +33,13 @@ var record = flag.Bool("zarr.record", false, "re-record testdata/fixtures with z
 
 const fixtureDir = "testdata/fixtures"
 
+func fixtureError(path string, err error) error {
+	return fmt.Errorf("%s: %w\nTo regenerate with Python 3.12, run these commands from the repository root:\n"+
+		"python3.12 -m venv .venv\n"+
+		".venv/bin/pip install -r consistency/requirements.txt\n"+
+		"ZARR_PYTHON=.venv/bin/python go test ./consistency -run '^TestFixtures$' -zarr.record", path, err)
+}
+
 // fixture is one recorded case.
 type fixture struct {
 	Case   Case        `json:"case"`
@@ -118,20 +125,30 @@ func zipDir(dir string) error {
 // unzipStore extracts a recorded store into a temporary directory.
 func unzipStore(t *testing.T, name string) string {
 	t.Helper()
-	zs, err := zarr.OpenZipStore(filepath.Join(fixtureDir, name+".zip"))
+	path := filepath.Join(fixtureDir, name+".zip")
+	zs, err := zarr.OpenZipStore(path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(fixtureError(path, err))
 	}
 	defer zs.Close()
 	dir := t.TempDir()
-	keys, _ := zs.List(context.Background(), "")
+	ctx := context.Background()
+	keys, err := zs.List(ctx, "")
+	if err != nil {
+		t.Fatal(fixtureError(path, err))
+	}
+	if len(keys) == 0 {
+		t.Fatal(fixtureError(path, fmt.Errorf("empty archive")))
+	}
 	for _, k := range keys {
-		v, _, err := zs.Get(context.Background(), k, zarr.ByteRange{})
+		v, _, err := zs.Get(ctx, k, zarr.ByteRange{})
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal(fixtureError(path, fmt.Errorf("%s: %w", k, err)))
 		}
 		p := filepath.Join(dir, filepath.FromSlash(k))
-		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(p, v, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -147,9 +164,10 @@ func TestFixtures(t *testing.T) {
 		return
 	}
 	ctx := context.Background()
-	manifest := readManifest(t)
-	if len(manifest) == 0 {
-		t.Skip("no recorded fixtures")
+	path := filepath.Join(fixtureDir, "manifest.json.gz")
+	manifest, err := readManifest(path)
+	if err != nil {
+		t.Fatal(fixtureError(path, err))
 	}
 	for _, fx := range manifest {
 		t.Run(fx.Name, func(t *testing.T) {
@@ -219,30 +237,34 @@ func (s *selection) restoreMask() {
 	}
 }
 
-func readManifest(t *testing.T) []fixture {
-	f, err := os.Open(filepath.Join(fixtureDir, "manifest.json.gz"))
-	if os.IsNotExist(err) {
-		return nil
-	}
+func readManifest(path string) ([]fixture, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	defer f.Close()
 	zr, err := gzip.NewReader(f)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	b, err := io.ReadAll(zr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	defer zr.Close()
 	var m []fixture
-	dec := json.NewDecoder(bytes.NewReader(b))
+	dec := json.NewDecoder(zr)
 	dec.UseNumber() // attributes keep their integers
 	if err := dec.Decode(&m); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	return m
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			err = fmt.Errorf("unexpected JSON after the manifest")
+		}
+		return nil, err
+	}
+	if len(m) == 0 {
+		return nil, fmt.Errorf("empty manifest")
+	}
+	return m, nil
 }
 
 // recordFixtures runs every fixture case through zarr-python and records
@@ -322,6 +344,8 @@ func recordFixtures(t *testing.T) {
 		manifest = append(manifest, fx)
 	}
 	recordHierarchies(t, o)
+	recordAppends(t, o)
+	recordConsolidatedHandles(t, o)
 	slices.SortFunc(manifest, func(a, b fixture) int { return strings.Compare(a.Name, b.Name) })
 	b, err := json.Marshal(manifest)
 	if err != nil {
