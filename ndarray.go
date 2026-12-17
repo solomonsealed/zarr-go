@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"math/bits"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -57,13 +58,41 @@ func countElements(shape []uint64) (n uint64, ok bool) {
 // a byte size that fits in an int, so that numElements and the sizes
 // derived from it cannot overflow.
 func fitsInMemory(shape []uint64, dt DataType) bool {
+	return sizeAtMost(shape, dt, math.MaxInt)
+}
+
+// maxAlloc is the size in bytes of the largest selection read or written:
+// half of the Go runtime's limit (runtime.maxAlloc, the size of the heap's
+// address space; an int's range on 32-bit platforms), beyond which make
+// panics instead of failing. Chunks are handled in a pool, which turns
+// such a panic into an error, so their size is checked only against an
+// int's range (fitsInMemory).
+var maxAlloc = func() uint64 {
+	switch {
+	case bits.UintSize == 32:
+		return math.MaxInt
+	case runtime.GOARCH == "wasm":
+		return 1 << 31
+	case runtime.GOOS == "ios" && runtime.GOARCH == "arm64":
+		return 1 << 39
+	}
+	return 1 << 47
+}()
+
+// canAllocate reports whether an array of the given shape and type is at
+// most maxAlloc bytes, so that it can be allocated without a panic.
+func canAllocate(shape []uint64, dt DataType) bool {
+	return sizeAtMost(shape, dt, maxAlloc)
+}
+
+func sizeAtMost(shape []uint64, dt DataType, limit uint64) bool {
 	n := uint64(max(dt.Size, 1))
 	if dt.Variable() {
 		n = 16 // a string header
 	}
 	for _, s := range shape {
 		hi, lo := bits.Mul64(n, s)
-		if hi != 0 || lo > math.MaxInt {
+		if hi != 0 || lo > limit {
 			return false
 		}
 		n = lo

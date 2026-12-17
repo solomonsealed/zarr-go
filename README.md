@@ -270,6 +270,10 @@ Icechunk repositories.
 - Arrays whose chunk key template gives several chunks the same key
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.
+- A selection read with `Get`, `Read` or `ReadSlice`, or written by
+  broadcasting a smaller value, is held in memory as a whole. One larger
+  than 2^47 bytes (2^31 on WebAssembly), half of what the Go runtime can
+  allocate, is refused with an error.
 - Concurrent writes to the same chunk are not coordinated, as in zarr-python.
 - An `Array` keeps the metadata it was opened with, as zarr-python's does,
   and writes chunks by it after another writer has changed the stored
