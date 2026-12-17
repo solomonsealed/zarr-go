@@ -149,7 +149,7 @@ func readInto[T Element](ctx context.Context, a *Array, ds []dimSel, count []uin
 		out.Data = make([]byte, len(dst)*int(unsafe.Sizeof(*new(T))))
 	}
 	fillBytes(out.Data, a.meta.fill.fixed)
-	if err := a.readTasks(ctx, orthoTasks(a.meta.grid, ds), out, stridesOf(count)); err != nil {
+	if err := a.readTasks(ctx, orthoTasks(ctx, a.meta.grid, ds), out, stridesOf(count)); err != nil {
 		return err
 	}
 	if !littleEndian {
