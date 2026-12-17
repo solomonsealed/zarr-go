@@ -1057,7 +1057,8 @@ func putFloat(b []byte, dt DataType, f float64) {
 // MarshalJSON encodes {"shape": [...], "dtype": "...", "data": [...]}
 // with data flattened in C order. NaN and infinite floats, which JSON
 // cannot represent, are encoded as null; complex numbers as [re, im];
-// raw/fixed bytes as base64 strings; datetimes as integer counts.
+// raw/fixed bytes as base64 strings; datetimes as integer counts; structs
+// as objects of their fields, converted alike.
 func (n *NDArray) MarshalJSON() ([]byte, error) {
 	vals, err := n.Values()
 	if err != nil {
@@ -1081,21 +1082,15 @@ func (n *NDArray) MarshalJSON() ([]byte, error) {
 func jsonValues(vals any) (any, error) {
 	switch v := vals.(type) {
 	case []float32:
-		return floatsJSON(len(v), func(i int) float64 { return float64(v[i]) }), nil
+		return jsonEach(v), nil
 	case []float64:
-		return floatsJSON(len(v), func(i int) float64 { return v[i] }), nil
+		return jsonEach(v), nil
 	case []complex64:
-		out := make([][2]any, len(v))
-		for i, c := range v {
-			out[i] = [2]any{floatJSON(float64(real(c))), floatJSON(float64(imag(c)))}
-		}
-		return out, nil
+		return jsonEach(v), nil
 	case []complex128:
-		out := make([][2]any, len(v))
-		for i, c := range v {
-			out[i] = [2]any{floatJSON(real(c)), floatJSON(imag(c))}
-		}
-		return out, nil
+		return jsonEach(v), nil
+	case []map[string]any:
+		return jsonEach(v), nil
 	case []uint8:
 		// Avoid encoding/json's base64 for []byte.
 		out := make([]uint16, len(v))
@@ -1109,29 +1104,41 @@ func jsonValues(vals any) (any, error) {
 			out[i] = base64.StdEncoding.EncodeToString(b)
 		}
 		return out, nil
-	case []map[string]any:
-		out := make([]map[string]any, len(v))
-		for i, m := range v {
-			o := make(map[string]any, len(m))
-			for k, x := range m {
-				switch y := x.(type) {
-				case float32:
-					o[k] = floatJSON(float64(y))
-				case float64:
-					o[k] = floatJSON(y)
-				case complex64:
-					o[k] = [2]any{floatJSON(float64(real(y))), floatJSON(float64(imag(y)))}
-				case complex128:
-					o[k] = [2]any{floatJSON(real(y)), floatJSON(imag(y))}
-				default:
-					o[k] = x
-				}
-			}
-			out[i] = o
-		}
-		return out, nil
 	}
 	return vals, nil
+}
+
+func jsonEach[T any](vals []T) []any {
+	out := make([]any, len(vals))
+	for i, v := range vals {
+		out[i] = jsonValue(v)
+	}
+	return out
+}
+
+// jsonValue converts one element, or one field of a struct element, for
+// MarshalJSON: NaN and infinite floats become null, complex numbers
+// [re, im], and the fields of structs, nested ones included, are
+// converted alike. Other values, []byte fields among them (base64), are
+// left to encoding/json.
+func jsonValue(v any) any {
+	switch x := v.(type) {
+	case float32:
+		return floatJSON(float64(x))
+	case float64:
+		return floatJSON(x)
+	case complex64:
+		return [2]any{floatJSON(float64(real(x))), floatJSON(float64(imag(x)))}
+	case complex128:
+		return [2]any{floatJSON(real(x)), floatJSON(imag(x))}
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, f := range x {
+			out[k] = jsonValue(f)
+		}
+		return out
+	}
+	return v
 }
 
 func floatJSON(f float64) any {
@@ -1139,12 +1146,4 @@ func floatJSON(f float64) any {
 		return nil
 	}
 	return f
-}
-
-func floatsJSON(n int, at func(int) float64) []any {
-	out := make([]any, n)
-	for i := range out {
-		out[i] = floatJSON(at(i))
-	}
-	return out
 }
