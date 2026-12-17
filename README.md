@@ -342,6 +342,8 @@ Icechunk repositories.
 
 ## Testing
 
+See [Contributing](CONTRIBUTING.md) for the checks and PR workflow.
+
 `./scripts/check` runs the Ubuntu CI checks from any working directory.
 It checks formatting and module tidiness, runs vet, and runs the full
 Go suite under the race detector, including recorded Python fixtures.
