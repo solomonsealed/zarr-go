@@ -167,10 +167,12 @@ the node nor what it stores.
 atomic writes through temporary files named `.zarr-go-tmp-…`, a prefix no
 key may use), `ZipStore`, and `FSStore` for any `io/fs.FS` such as
 `embed.FS`; in the `httpstore` package, `httpstore.NewS3` (AWS, R2, MinIO,
-GCS interoperability; SigV4; read, write and list) and `httpstore.New`
-(plain HTTP, read-only, with Range requests). They are separate so that
-programs not using them, such as WebAssembly builds with their own HTTP
-client, do not link `net/http`. A `Store` is a small interface: `Get` with an
+GCS interoperability; SigV4; read, write and list), `httpstore.New`
+(plain HTTP, read-only, with Range requests) and `httpstore.NewObject` (one
+object, such as a COG, read at exactly its URL, which may be pre-signed).
+They are separate so that programs not using them, such as WebAssembly
+builds with their own HTTP client, do not link `net/http`. A `Store` is a
+small interface: `Get` with an
 optional byte range (including suffix ranges), plus `Set`/`Delete` and
 `List`/`ListDir` for writable and listable stores. A range that does not
 lie inside a value is a `*RangeError` (`errors.Is(err, ErrOutOfRange)`)
