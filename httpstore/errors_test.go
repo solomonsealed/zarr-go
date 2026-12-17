@@ -85,6 +85,7 @@ func getErrors(t *testing.T, s zarr.Store) {
 		{"no-range", zarr.ByteRange{Offset: 5, Length: 3}, "567"},
 		{"no-range", zarr.ByteRange{Offset: -4}, "!"},
 		{"short", zarr.ByteRange{}, "!"},
+		{"short", zarr.ByteRange{Offset: 1, Length: 5}, "!"},
 		{"status/500", zarr.ByteRange{}, "!"},
 		{"status/403", zarr.ByteRange{Offset: 1}, "!"},
 	} {
