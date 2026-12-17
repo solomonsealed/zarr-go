@@ -48,6 +48,8 @@ func storeContract(t *testing.T, s Store) {
 	if got, ok, err := s.Get(ctx, "b/x", ByteRange{}); !ok || err != nil || len(got) != 0 {
 		t.Errorf("empty value: %q %v %v", got, ok, err)
 	}
+	checkOutside(t, s, "a/c/0/1", 10)
+	checkOutside(t, s, "b/x", 0)
 	checkBelowValue(t, s, "a/c/0/1")
 	if ls, ok := s.(ListableStore); ok {
 		keys, err := ls.List(ctx, "a/")
@@ -71,6 +73,19 @@ func storeContract(t *testing.T, s Store) {
 	}
 	if err := ws.Delete(ctx, "never"); err != nil {
 		t.Errorf("deleting a missing key: %v", err)
+	}
+}
+
+// checkOutside checks that ranges outside the value at key, of size
+// bytes, are a *RangeError with ok true.
+func checkOutside(t *testing.T, s Store, key string, size int64) {
+	t.Helper()
+	for _, r := range []ByteRange{{Offset: size + 1}, {Offset: size, Length: 1}, {Offset: size - 1, Length: 2}, {Offset: -size - 1}, {Offset: 1, Length: math.MaxInt64}, {Offset: math.MinInt64}} {
+		_, ok, err := s.Get(context.Background(), key, r)
+		var re *RangeError
+		if !ok || !errors.As(err, &re) || *re != (RangeError{Range: r, Size: size}) || !errors.Is(err, ErrOutOfRange) {
+			t.Errorf("Get(%s, %v) = %v, %v, want a RangeError in %d bytes", key, r, ok, err, size)
+		}
 	}
 }
 
@@ -432,11 +447,7 @@ func TestZipStoreEntries(t *testing.T) {
 				t.Errorf("Get(%s, %v) = %q, %v, %v", key, tc.r, got, ok, err)
 			}
 		}
-		for _, r := range []ByteRange{{Offset: 11}, {Offset: 8, Length: 3}, {Offset: -11}} {
-			if _, ok, err := z.Get(ctx, key, r); err == nil || !ok {
-				t.Errorf("Get(%s, %v): ok=%v err=%v", key, r, ok, err)
-			}
-		}
+		checkOutside(t, z, key, 10)
 	}
 	if got, _, _ := z.Get(ctx, "lead", ByteRange{}); string(got) != "x" {
 		t.Errorf("leading slash: %q", got)
@@ -501,9 +512,7 @@ func TestFSStore(t *testing.T) {
 				t.Errorf("Get(%v) = %q, %v, %v", tc.r, got, ok, err)
 			}
 		}
-		if _, ok, err := st.Get(ctx, "a/c/0/1", ByteRange{Offset: 12}); err == nil || !ok {
-			t.Errorf("out of range: ok=%v err=%v", ok, err)
-		}
+		checkOutside(t, st, "a/c/0/1", 10)
 	}
 	for _, key := range []string{"missing", "a", "../x", "/zarr.json", ""} {
 		if _, ok, err := s.Get(ctx, key, ByteRange{}); ok || err != nil {
@@ -650,12 +659,25 @@ func TestByteRange(t *testing.T) {
 			t.Errorf("%#v.IsFull() = %v", tc.r, !tc.full)
 		}
 		got, err := tc.r.Slice([]byte("0123456789"))
+		var re *RangeError
 		if tc.want == "!" {
-			if err == nil {
-				t.Errorf("%v: no error, got %q", tc.r, got)
+			if !errors.As(err, &re) || *re != (RangeError{Range: tc.r, Size: 10}) {
+				t.Errorf("%v: %q, %v, want a RangeError", tc.r, got, err)
 			}
 		} else if err != nil || string(got) != tc.want {
 			t.Errorf("%v: %q, %v", tc.r, got, err)
+		}
+	}
+	for _, tc := range []struct {
+		err  RangeError
+		want string
+	}{
+		{RangeError{ByteRange{Offset: 8, Length: 3}, 10}, "zarr: bytes 8-10 outside a value of 10 bytes"},
+		{RangeError{ByteRange{Offset: -11}, 10}, "zarr: suffix of 11 bytes from a value of 10 bytes"},
+		{RangeError{ByteRange{Offset: 20}, -1}, "zarr: bytes 20- outside a value"},
+	} {
+		if got := tc.err.Error(); got != tc.want {
+			t.Errorf("%#v: %q, want %q", tc.err, got, tc.want)
 		}
 	}
 }

@@ -176,8 +176,10 @@ func TestFSStoreErrors(t *testing.T) {
 		{"a/c/0", "grown", ByteRange{Offset: -3}},
 	} {
 		s := NewFSStore(brokenFS{files, tc.fail, tc.how})
-		if got, _, err := s.Get(ctx, "a/c/0", tc.r); err == nil {
-			t.Errorf("%s %s, Get(%v) = %q", tc.how, tc.fail, tc.r, got)
+		// A failed read is no range outside the value, even one that
+		// found fewer bytes than the size said.
+		if got, _, err := s.Get(ctx, "a/c/0", tc.r); err == nil || errors.Is(err, ErrOutOfRange) {
+			t.Errorf("%s %s, Get(%v) = %q, %v", tc.how, tc.fail, tc.r, got, err)
 		}
 	}
 	s := NewFSStore(brokenFS{files, "a/c", "readdir"})

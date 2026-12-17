@@ -172,7 +172,11 @@ GCS interoperability; SigV4; read, write and list) and `httpstore.New`
 programs not using them, such as WebAssembly builds with their own HTTP
 client, do not link `net/http`. A `Store` is a small interface: `Get` with an
 optional byte range (including suffix ranges), plus `Set`/`Delete` and
-`List`/`ListDir` for writable and listable stores. A store can also have
+`List`/`ListDir` for writable and listable stores. A range that does not
+lie inside a value is a `*RangeError` (`errors.Is(err, ErrOutOfRange)`)
+with the value's size where the store knows it, so that callers can tell
+it from a read that failed; the HTTP and S3 stores return it where the
+server shortens such a range (206) or refuses it (416). A store can also have
 its own `DeleteDir`, zarr-python's `delete_dir`, which `Overwrite` then
 calls to clear the path, as zarr-python does.
 

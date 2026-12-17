@@ -42,8 +42,8 @@ func (r ByteRange) resolve(size int64) (int64, int64, error) {
 
 func (r ByteRange) bounds(size int64) ([2]int64, error) {
 	if r.Offset < 0 {
-		if -r.Offset > size {
-			return [2]int64{}, fmt.Errorf("zarr: suffix of %d bytes from a value of %d bytes", -r.Offset, size)
+		if r.Offset < -size {
+			return [2]int64{}, &RangeError{Range: r, Size: size}
 		}
 		return [2]int64{size + r.Offset, size}, nil
 	}
@@ -52,12 +52,42 @@ func (r ByteRange) bounds(size int64) ([2]int64, error) {
 		end = r.Offset + r.Length
 	}
 	if r.Offset > size || end > size || end < r.Offset {
-		return [2]int64{}, fmt.Errorf("zarr: %v outside a value of %d bytes", r, size)
+		return [2]int64{}, &RangeError{Range: r, Size: size}
 	}
 	return [2]int64{r.Offset, end}, nil
 }
 
-// Slice returns the bytes of r in data, or an error if out of range.
+// RangeError reports a byte range that does not lie inside a value: one
+// that starts or ends past the value's end, or a suffix longer than the
+// value. The key exists, so Get returns it with ok true. Every RangeError
+// matches ErrOutOfRange (errors.Is), which tells a range past the end from
+// a read that failed.
+type RangeError struct {
+	Range ByteRange
+	// Size is the value's size in bytes, or -1 if the store does not know
+	// it.
+	Size int64
+}
+
+// ErrOutOfRange matches every *RangeError (errors.Is).
+var ErrOutOfRange = errors.New("zarr: range outside a value")
+
+func (e *RangeError) Error() string {
+	value := "a value"
+	if e.Size >= 0 {
+		value = fmt.Sprintf("a value of %d bytes", e.Size)
+	}
+	if e.Range.Offset < 0 {
+		return fmt.Sprintf("zarr: suffix of %d bytes from %s", -e.Range.Offset, value)
+	}
+	return fmt.Sprintf("zarr: %v outside %s", e.Range, value)
+}
+
+// Is reports whether target is ErrOutOfRange.
+func (e *RangeError) Is(target error) bool { return target == ErrOutOfRange }
+
+// Slice returns the bytes of r in data, or a *RangeError if r does not
+// lie inside data.
 func (r ByteRange) Slice(data []byte) ([]byte, error) {
 	s, e, err := r.resolve(int64(len(data)))
 	if err != nil {
@@ -89,7 +119,9 @@ func readRange(ra io.ReaderAt, off, size int64, r ByteRange) ([]byte, error) {
 // safe for concurrent use; arrays never modify the bytes Get returns.
 type Store interface {
 	// Get returns the bytes of key in r. ok is false if the key does not
-	// exist.
+	// exist. A range that does not lie inside the value is an error that
+	// is or wraps a *RangeError, with ok true, as from the stores in this
+	// module.
 	Get(ctx context.Context, key string, r ByteRange) (data []byte, ok bool, err error)
 }
 

@@ -102,14 +102,22 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
 		}
 		return data, true, nil
+	case http.StatusRequestedRangeNotSatisfiable:
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		data, err := notSatisfiable(r, resp.Header.Get("Content-Range"))
+		if err != nil {
+			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
+		}
+		return data, true, nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	return nil, false, &HTTPError{URL: req.URL.String(), Status: resp.StatusCode, Body: string(bytes.TrimSpace(body))}
 }
 
 // checkRange checks that a 206 response of n bytes with the given
-// Content-Range holds exactly r. Servers shorten ranges that run past the
-// end of a value, where other stores fail.
+// Content-Range holds exactly r. Servers shorten a range that runs past
+// the end of a value to the bytes there are, where other stores refuse
+// it: that is a *zarr.RangeError, with the size Content-Range gives.
 func checkRange(r zarr.ByteRange, contentRange string, n int) error {
 	want := int64(-1) // the length, if r says
 	switch {
@@ -125,19 +133,48 @@ func checkRange(r zarr.ByteRange, contentRange string, n int) error {
 		return nil
 	}
 	first, last, size, ok := parseContentRange(contentRange)
-	ok = ok && last-first+1 == int64(n) && (want < 0 || int64(n) == want)
-	switch {
-	case r.Offset < 0:
-		ok = ok && (size < 0 || last == size-1)
-	case r.Length > 0:
-		ok = ok && first == r.Offset
-	default:
-		ok = ok && first == r.Offset && (size < 0 || last == size-1)
+	if ok && last-first+1 == int64(n) {
+		end := size < 0 || last == size-1 // the bytes sent end the value
+		short := int64(n) < want && end
+		switch {
+		case r.Offset < 0:
+			if int64(n) == want && end {
+				return nil
+			}
+			if short && first == 0 {
+				return &zarr.RangeError{Range: r, Size: size}
+			}
+		case r.Length > 0:
+			if int64(n) == want && first == r.Offset {
+				return nil
+			}
+			if short && first == r.Offset {
+				return &zarr.RangeError{Range: r, Size: size}
+			}
+		default:
+			if end && first == r.Offset {
+				return nil
+			}
+		}
 	}
-	if !ok {
-		return fmt.Errorf("Content-Range %q with %d bytes for %v", contentRange, n, r)
+	return fmt.Errorf("Content-Range %q with %d bytes for %v", contentRange, n, r)
+}
+
+// notSatisfiable reads a 416 response to a request for r, whose
+// Content-Range ("bytes */size") may give the value's size: r does not
+// lie inside the value, a *zarr.RangeError, unless r starts at its end and
+// runs to it. Servers refuse that empty range, which other stores return.
+func notSatisfiable(r zarr.ByteRange, contentRange string) ([]byte, error) {
+	size := int64(-1)
+	if s, ok := strings.CutPrefix(contentRange, "bytes */"); ok {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= 0 {
+			size = n
+		}
 	}
-	return nil
+	if size >= 0 && r.Offset == size && r.Length == 0 {
+		return []byte{}, nil
+	}
+	return nil, &zarr.RangeError{Range: r, Size: size}
 }
 
 // parseContentRange parses "bytes first-last/size", where size may be
