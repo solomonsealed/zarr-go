@@ -371,10 +371,47 @@ func (s ArraySpec) build() (*Metadata, error) {
 	if err != nil {
 		return nil, fmt.Errorf("zarr: invalid array spec: %w", err)
 	}
+	if err := checkShardEdges(m); err != nil {
+		return nil, fmt.Errorf("zarr: invalid array spec: %w", err)
+	}
 	if err := checkWritable(m); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+// checkShardEdges refuses a new array whose sharding codec's inner chunk
+// shape does not divide every edge of the array's chunk grid, which
+// zarr-python 3.4.2 requires to create or open it. The codec itself checks
+// the chunk it receives, which a transpose before it permutes: a 4×6
+// chunk, transposed to 6×4, splits into 3×2 inner chunks, which
+// zarr-python refuses (it takes 2×3, which cover only 6×3, and loses
+// data). Stored arrays are not checked this way.
+func checkShardEdges(m *Metadata) error {
+	for _, c := range m.Codecs {
+		if c.Name != "sharding_indexed" {
+			continue
+		}
+		var cfg struct {
+			ChunkShape []uint64 `json:"chunk_shape"`
+		}
+		err := json.Unmarshal(c.Configuration, &cfg)
+		if err != nil || len(cfg.ChunkShape) != len(m.Shape) || slices.Contains(cfg.ChunkShape, 0) {
+			return nil // the codec refuses it
+		}
+		for d, inner := range cfg.ChunkShape {
+			edges := []uint64{m.nominalChunkShape()[d]}
+			if g, ok := m.grid.(*rectilinearGrid); ok && g.step[d] == 0 {
+				edges = g.edges(d)
+			}
+			for _, e := range edges {
+				if e%inner != 0 {
+					return fmt.Errorf("chunk edge length %d in dimension %d is not divisible by the shard's inner chunk size %d", e, d, inner)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // specFormat is the Zarr format a spec asks for: 3 by default, or 2.
