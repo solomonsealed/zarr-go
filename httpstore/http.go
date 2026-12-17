@@ -109,7 +109,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		}
 		b, err := readIgnoredRange(resp.Body, r, limit)
 		if err != nil {
-			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
+			return nil, true, err
 		}
 		return b, true, nil
 	case http.StatusPartialContent:
