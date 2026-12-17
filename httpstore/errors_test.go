@@ -85,6 +85,7 @@ func getErrors(t *testing.T, s zarr.Store) {
 		{"no-range", zarr.ByteRange{Offset: 5, Length: 3}, "567"},
 		{"no-range", zarr.ByteRange{Offset: -4}, "!"},
 		{"short", zarr.ByteRange{}, "!"},
+		{"short", zarr.ByteRange{Offset: 1, Length: 5}, "!"},
 		{"status/500", zarr.ByteRange{}, "!"},
 		{"status/403", zarr.ByteRange{Offset: 1}, "!"},
 	} {
@@ -199,7 +200,7 @@ func TestHTTPErrors(t *testing.T) {
 		t.Errorf("503: %v", err)
 	}
 
-	for _, u := range []string{"ftp://host/x", "http://[::1", "relative/path"} {
+	for _, u := range []string{"ftp://host/x", "http://[::1", "relative/path", "http:opaque", "https:///no-host"} {
 		if _, err := New(u, nil); err == nil {
 			t.Errorf("New(%q) accepted", u)
 		}

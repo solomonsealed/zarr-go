@@ -3,9 +3,14 @@ package zarr
 import (
 	"context"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // chunkKeys lists the store's keys other than metadata documents.
@@ -151,6 +156,129 @@ func TestShardEmptiedByFilter(t *testing.T) {
 				t.Errorf("read %v", vals)
 			}
 		})
+	}
+}
+
+// peakStore counts the Get calls in progress, each of which waits a while
+// so that calls made in parallel overlap.
+type peakStore struct {
+	*MemoryStore
+	mu           sync.Mutex
+	active, peak int
+	calls        int
+	onGet        func(calls int) // called with the number of calls so far
+}
+
+func (s *peakStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bool, error) {
+	s.mu.Lock()
+	s.active++
+	s.calls++
+	s.peak = max(s.peak, s.active)
+	if s.onGet != nil {
+		s.onGet(s.calls)
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.active--
+		s.mu.Unlock()
+	}()
+	select {
+	case <-time.After(5 * time.Millisecond):
+	case <-ctx.Done():
+	}
+	return s.MemoryStore.Get(ctx, key, r)
+}
+
+func (s *peakStore) reset(onGet func(int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.peak, s.calls, s.onGet = 0, 0, onGet
+}
+
+// One read has at most Options.Concurrency store calls in progress at
+// once, however many shards, inner chunks and nested shards it reads
+// (#32). Before, each shard read its inner chunks with a pool of its own,
+// as large as the limit, so a read could make Concurrency² calls at once.
+func TestShardedReadConcurrency(t *testing.T) {
+	ctx := context.Background()
+	// Inner chunks more than 1 MiB apart are read with separate requests.
+	big := strings.Repeat("x", 1<<20+1)
+	words := make([]string, 14)
+	for i := range words {
+		words[i] = fmt.Sprint(i)
+		if i%7%2 == 1 {
+			words[i] = big
+		}
+	}
+	strs, err := FromStrings([]uint64{14}, words)
+	must(t, err)
+	nums := make([]uint8, 64)
+	for i := range nums {
+		nums[i] = uint8(i)
+	}
+	ints, err := FromSlice([]uint64{64}, nums)
+	must(t, err)
+	var even, mostly []int64
+	for i := int64(0); i < 64; i++ {
+		if i < 14 && i%7%2 == 0 {
+			even = append(even, i)
+		}
+		if i%16 < 14 {
+			mostly = append(mostly, i)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		spec ArraySpec
+		data *NDArray
+		sel  DimSelector
+	}{
+		// 2 shards of 7 strings: 4 short ones, read separately, in each.
+		{"inner chunks", ArraySpec{Shape: []uint64{14}, ChunkShape: []uint64{1}, ShardShape: []uint64{7}, DataType: "string", Compressors: []CodecSpec{}}, strs, Indices(even...)},
+		// 4 shards of 8 nested shards of 2: 7 nested shards read in each.
+		{"nested shards", ArraySpec{Shape: []uint64{64}, ChunkShape: []uint64{16}, DataType: "uint8", Codecs: []CodecSpec{
+			Sharding([]uint64{2}, []CodecSpec{Sharding([]uint64{1}, []CodecSpec{BytesLE()}, nil, "end")}, nil, "end"),
+		}}, ints, Indices(mostly...)},
+	} {
+		for _, limit := range []int{1, 2, 4} {
+			t.Run(fmt.Sprintf("%s/%d", c.name, limit), func(t *testing.T) {
+				s := &peakStore{MemoryStore: NewMemoryStore()}
+				a, err := CreateArray(ctx, s, "a", c.spec, &CreateOptions{Options: Options{Concurrency: limit}})
+				must(t, err)
+				must(t, a.Set(ctx, c.data))
+				want, err := a.Get(ctx, c.sel)
+				must(t, err)
+				s.reset(nil)
+				got, err := a.Get(ctx, c.sel)
+				must(t, err)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("read %v, want %v", got, want)
+				}
+				t.Logf("%d store calls, at most %d at once", s.calls, s.peak)
+				if s.peak > limit {
+					t.Errorf("%d store calls at once with Concurrency %d", s.peak, limit)
+				}
+
+				// Canceled once reading has begun, the read stops and
+				// leaves no store call in progress.
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				s.reset(func(calls int) {
+					if calls == 2 {
+						cancel()
+					}
+				})
+				if _, err := a.Get(ctx, c.sel); !errors.Is(err, context.Canceled) {
+					t.Errorf("canceled read: %v", err)
+				}
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.active != 0 || s.peak > limit {
+					t.Errorf("canceled read: %d store calls in progress after it returned, %d at once", s.active, s.peak)
+				}
+			})
+		}
 	}
 }
 

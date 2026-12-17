@@ -10,8 +10,10 @@ package httpstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -24,31 +26,48 @@ import (
 var _ zarr.Store = (*HTTP)(nil)
 
 // HTTP reads a Zarr hierarchy over HTTP(S), with Range requests for
-// partial reads. It cannot list keys, so groups need consolidated
-// metadata to enumerate their members.
+// partial reads, or, from NewObject, one object at exactly its URL. It
+// cannot list keys, so groups need consolidated metadata to enumerate
+// their members. Its errors leave out the URL's user info and the values
+// of its query.
 type HTTP struct {
-	base   string
+	base   *url.URL // without a fragment
 	client *http.Client
 	// Header is added to every request (e.g. Authorization).
 	Header http.Header
+	// MaxIgnoredRange bounds what Get reads when a server ignores Range and
+	// answers a ranged request with the whole value (a 200). Get reads the
+	// body only up to the end of the range, and no further than
+	// MaxIgnoredRange bytes, so a range ending past that, or a suffix or an
+	// open-ended range of a longer value, is an error. Zero means
+	// DefaultMaxIgnoredRange, and a negative value no limit. Reads of
+	// whole values are not limited.
+	MaxIgnoredRange int64
 
 	mu sync.Mutex
+
+	// For a store from NewObject: the object's URL, and the key it
+	// answers to.
+	object, key string
 }
 
-// New returns a store reading keys below baseURL. A nil client means
-// http.DefaultClient.
+// New returns a store reading keys below baseURL. Each key goes into the
+// URL's path, escaped segment by segment, and the URL's query, which may
+// name a version or hold a signature, is sent with every request. A nil
+// client means http.DefaultClient.
 func New(baseURL string, client *http.Client) (*HTTP, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("httpstore: needs an http(s) URL, not %q", baseURL)
 	}
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &HTTP{base: strings.TrimSuffix(baseURL, "/"), client: client, Header: http.Header{}}, nil
+	u.Fragment, u.RawFragment = "", ""
+	return &HTTP{base: u, client: client, Header: http.Header{}}, nil
 }
 
 func (s *HTTP) url(key string) string {
@@ -56,14 +75,24 @@ func (s *HTTP) url(key string) string {
 	for i, p := range parts {
 		parts[i] = url.PathEscape(p)
 	}
-	return s.base + "/" + strings.Join(parts, "/")
+	u := *s.base
+	u.RawPath = strings.TrimSuffix(u.EscapedPath(), "/") + "/" + strings.Join(parts, "/")
+	u.Path, _ = url.PathUnescape(u.RawPath) // valid: every part is escaped
+	return u.String()
 }
 
 func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url(key), nil)
+	u := s.object
+	if u == "" {
+		u = s.url(key)
+	} else if key != s.key {
+		return nil, false, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, false, err
 	}
+	shown := redact(req.URL) // in errors
 	for k, v := range s.Header {
 		req.Header[k] = v
 	}
@@ -78,6 +107,9 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
+		if ue, ok := errors.AsType[*url.Error](err); ok {
+			ue.URL = shown
+		}
 		return nil, false, err
 	}
 	defer resp.Body.Close()
@@ -86,32 +118,72 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		io.Copy(io.Discard, resp.Body)
 		return nil, false, nil
 	case http.StatusOK:
-		data, err := io.ReadAll(resp.Body)
+		if r.IsFull() {
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return nil, true, err
+			}
+			return data, true, nil
+		}
+		// The server ignored the range and is sending the whole value.
+		limit := s.MaxIgnoredRange
+		if limit == 0 {
+			limit = DefaultMaxIgnoredRange
+		}
+		b, err := readIgnoredRange(resp.Body, r, limit)
 		if err != nil {
 			return nil, true, err
 		}
-		// The server ignored the range.
-		b, err := r.Slice(data)
-		return b, true, err
+		return b, true, nil
 	case http.StatusPartialContent:
 		data, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return nil, true, err
 		}
 		if err := checkRange(r, resp.Header.Get("Content-Range"), len(data)); err != nil {
-			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
+			return nil, true, fmt.Errorf("httpstore: GET %s: %w", shown, err)
 		}
 		return data, true, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 		data, err := notSatisfiable(r, resp.Header.Get("Content-Range"))
 		if err != nil {
-			return nil, true, fmt.Errorf("httpstore: GET %s: %w", req.URL, err)
+			return nil, true, fmt.Errorf("httpstore: GET %s: %w", shown, err)
 		}
 		return data, true, nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return nil, false, &HTTPError{URL: req.URL.String(), Status: resp.StatusCode, Body: string(bytes.TrimSpace(body))}
+	return nil, false, &HTTPError{URL: shown, Status: resp.StatusCode, Body: string(bytes.TrimSpace(body))}
+}
+
+// DefaultMaxIgnoredRange is the MaxIgnoredRange of a store that leaves it
+// zero.
+const DefaultMaxIgnoredRange = 64 << 20
+
+// readIgnoredRange returns r of the value in body, which a server sent
+// whole, ignoring Range. It reads the body only up to the end of r, and no
+// further than limit bytes (none if negative): a suffix or an open-ended
+// range needs the whole value. A range outside the value is read to the
+// value's end, so its *zarr.RangeError has the value's size.
+func readIgnoredRange(body io.Reader, r zarr.ByteRange, limit int64) ([]byte, error) {
+	n := int64(-1) // the bytes to read, or -1 for all
+	if r.Offset >= 0 && r.Length > 0 {
+		n = r.Offset + r.Length
+	}
+	if limit >= 0 && limit < math.MaxInt64 && (n < 0 || n > limit) {
+		n = limit + 1 // to tell a value of limit bytes from a longer one
+	}
+	if n >= 0 {
+		body = io.LimitReader(body, n)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	if limit >= 0 && int64(len(data)) > limit {
+		return nil, fmt.Errorf("httpstore: the server ignored the range (%v), and the value is longer than MaxIgnoredRange (%d bytes)", r, limit)
+	}
+	return r.Slice(data)
 }
 
 // checkRange checks that a 206 response of n bytes with the given
@@ -198,7 +270,7 @@ func parseContentRange(s string) (first, last, size int64, ok bool) {
 
 // HTTPError is an unexpected HTTP response.
 type HTTPError struct {
-	URL    string
+	URL    string // without its user info or the values of its query
 	Status int
 	Body   string
 }

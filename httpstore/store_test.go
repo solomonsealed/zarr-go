@@ -1,9 +1,12 @@
 package httpstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -103,6 +106,118 @@ func TestHTTPStore(t *testing.T) {
 	// One suffix read for the shard index, one ranged read for the chunk.
 	if len(ranges) != 2 || !strings.HasSuffix(ranges[0], "bytes=-52") || !strings.HasPrefix(ranges[1], "arr/c/0 bytes=") {
 		t.Errorf("requests = %q", ranges)
+	}
+}
+
+// countingTransport counts the bytes read of the response bodies.
+type countingTransport struct {
+	base http.RoundTripper
+	read int64
+}
+
+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err == nil {
+		resp.Body = countingBody{resp.Body, t}
+	}
+	return resp, err
+}
+
+type countingBody struct {
+	io.ReadCloser
+	t *countingTransport
+}
+
+func (b countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.t.read += int64(n)
+	return n, err
+}
+
+// A server that ignores Range sends the whole value with a 200. Get reads
+// it only up to the end of the range, and no further than MaxIgnoredRange,
+// and returns what a MemoryStore returns, *zarr.RangeError included.
+func TestHTTPIgnoredRange(t *testing.T) {
+	ctx := context.Background()
+	value := make([]byte, 1<<20)
+	for i := range value {
+		value[i] = byte(i % 251)
+	}
+	mem := zarr.NewMemoryStore()
+	mem.Set(ctx, "v", value)
+	mem.Set(ctx, "endless", append(value, value...)) // as far as it is read
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/endless" {
+			for {
+				if _, err := w.Write(value); err != nil {
+					return
+				}
+			}
+		}
+		w.Write(value)
+	}))
+	defer srv.Close()
+	tr := &countingTransport{base: srv.Client().Transport}
+	s, err := New(srv.URL, &http.Client{Transport: tr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int64(len(value))
+	for _, tc := range []struct {
+		key  string
+		max  int64 // MaxIgnoredRange
+		r    zarr.ByteRange
+		most int64 // the most bytes to read of the body
+		over bool  // an error for going past MaxIgnoredRange
+	}{
+		{"v", 0, zarr.ByteRange{Offset: 100, Length: 16384}, 16484, false},
+		{"v", 0, zarr.ByteRange{Length: 16}, 16, false},
+		{"v", 0, zarr.ByteRange{Offset: -8}, size, false},
+		{"v", 0, zarr.ByteRange{Offset: 10}, size, false},
+		{"v", 0, zarr.ByteRange{Offset: size}, size, false},
+		{"v", 0, zarr.ByteRange{}, size, false},
+		// Outside the value: a RangeError with its size.
+		{"v", 0, zarr.ByteRange{Offset: size - 3, Length: 10}, size, false},
+		{"v", 0, zarr.ByteRange{Offset: 1, Length: math.MaxInt64}, size, false},
+		{"v", 0, zarr.ByteRange{Offset: size + 1}, size, false},
+		{"v", 0, zarr.ByteRange{Offset: -size - 1}, size, false},
+		// A value longer than the limit.
+		{"v", 4096, zarr.ByteRange{Offset: 100, Length: 16}, 116, false},
+		{"v", 4096, zarr.ByteRange{Offset: 4000, Length: 96}, 4096, false},
+		{"v", 4096, zarr.ByteRange{Offset: 4000, Length: 97}, 4097, true},
+		{"v", 4096, zarr.ByteRange{Offset: size + 1, Length: 5}, 4097, true},
+		{"v", 4096, zarr.ByteRange{Offset: -8}, 4097, true},
+		{"v", 4096, zarr.ByteRange{Offset: 10}, 4097, true},
+		{"v", 4096, zarr.ByteRange{}, size, false},
+		{"v", -1, zarr.ByteRange{Offset: -8}, size, false},
+		{"v", math.MaxInt64, zarr.ByteRange{Offset: 10}, size, false},
+		// A body that never ends.
+		{"endless", 0, zarr.ByteRange{Offset: size + 5, Length: 3}, size + 8, false},
+		{"endless", 0, zarr.ByteRange{Offset: -8}, DefaultMaxIgnoredRange + 1, true},
+		{"endless", 4096, zarr.ByteRange{Offset: 10}, 4097, true},
+	} {
+		s.MaxIgnoredRange = tc.max
+		tr.read = 0
+		got, ok, err := s.Get(ctx, tc.key, tc.r)
+		var re, wantRE *zarr.RangeError
+		if tc.over {
+			if !ok || err == nil || errors.As(err, &re) {
+				t.Errorf("Get(%s, %v) with MaxIgnoredRange %d = %d bytes, %v, %v, want an error other than a RangeError", tc.key, tc.r, tc.max, len(got), ok, err)
+			}
+		} else if want, _, wantErr := mem.Get(ctx, tc.key, tc.r); errors.As(wantErr, &wantRE) {
+			if !ok || !errors.As(err, &re) || *re != *wantRE {
+				t.Errorf("Get(%s, %v) with MaxIgnoredRange %d = %v, %v, want %v", tc.key, tc.r, tc.max, ok, err, wantErr)
+			}
+		} else if err != nil || !ok || !bytes.Equal(got, want) {
+			t.Errorf("Get(%s, %v) with MaxIgnoredRange %d = %d bytes, %v, %v, want %d bytes", tc.key, tc.r, tc.max, len(got), ok, err, len(want))
+		}
+		if tr.read > tc.most {
+			t.Errorf("Get(%s, %v) with MaxIgnoredRange %d read %d bytes of the body, want at most %d", tc.key, tc.r, tc.max, tr.read, tc.most)
+		}
+	}
+	s.MaxIgnoredRange = 4096
+	if _, ok, err := s.Get(ctx, "v", zarr.ByteRange{Offset: -8}); !ok || err == nil || !strings.Contains(err.Error(), "MaxIgnoredRange (4096 bytes)") {
+		t.Errorf("past the limit: %v, %v", ok, err)
 	}
 }
 
@@ -208,5 +323,74 @@ func TestS3Signature(t *testing.T) {
 		if base+path != tc.want {
 			t.Errorf("%+v: %s, want %s", tc.cfg, base+path, tc.want)
 		}
+	}
+}
+
+// A base URL's query, which may name a version or hold a signature, stays
+// after the path: each key goes into the path, escaped segment by segment.
+func TestHTTPBaseURL(t *testing.T) {
+	ctx := context.Background()
+	var uri string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uri = r.RequestURI
+	}))
+	defer srv.Close()
+	for _, tc := range []struct{ base, key, want string }{
+		{"", "zarr.json", "/zarr.json"},
+		{"/", "a/zarr.json", "/a/zarr.json"},
+		{"/root", "a/c/0/1", "/root/a/c/0/1"},
+		{"/root/", "a/c/0/1", "/root/a/c/0/1"},
+		{"?version=1", "zarr.json", "/zarr.json?version=1"},
+		{"/root?version=1", "a/zarr.json", "/root/a/zarr.json?version=1"},
+		{"/root/?version=1", "a/zarr.json", "/root/a/zarr.json?version=1"},
+		{"/my%20data/a%2Fb.zarr/?sig=a%2Fb%3D&v=1&flag", "zarr.json", "/my%20data/a%2Fb.zarr/zarr.json?sig=a%2Fb%3D&v=1&flag"},
+		{"/root?v=1#part", "zarr.json", "/root/zarr.json?v=1"},
+		{"/root", "a b/c%d/e?f#g;h", "/root/a%20b/c%25d/e%3Ff%23g%3Bh"},
+	} {
+		s, err := New(srv.URL+tc.base, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uri = ""
+		if _, _, err := s.Get(ctx, tc.key, zarr.ByteRange{}); err != nil || uri != tc.want {
+			t.Errorf("%s with key %q: requested %s, %v; want %s", tc.base, tc.key, uri, err, tc.want)
+		}
+	}
+
+	// A hierarchy whose server refuses requests without the signature.
+	mem := zarr.NewMemoryStore()
+	a, _ := zarr.CreateArray(ctx, mem, "arr", zarr.ArraySpec{Shape: []uint64{4}, ChunkShape: []uint64{2}, DataType: "uint8"}, nil)
+	d, _ := zarr.FromSlice([]uint64{4}, []uint8{1, 2, 3, 4})
+	a.Set(ctx, d)
+	if _, err := zarr.ConsolidateMetadata(ctx, mem, ""); err != nil {
+		t.Fatal(err)
+	}
+	signed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "X-Amz-Signature=a%2Fb&versionId=7" {
+			http.Error(w, "bad signature", http.StatusForbidden)
+			return
+		}
+		v, ok, _ := mem.Get(r.Context(), strings.TrimPrefix(r.URL.Path, "/data.zarr/"), zarr.ByteRange{})
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(v)
+	}))
+	defer signed.Close()
+	s, err := New(signed.URL+"/data.zarr?X-Amz-Signature=a%2Fb&versionId=7", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := zarr.OpenGroup(ctx, s, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arr, err := g.OpenArray(ctx, "arr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := arr.Get(ctx, zarr.Index(3)); err != nil || got.Data[0] != 4 {
+		t.Errorf("signed read = %v, %v", got, err)
 	}
 }

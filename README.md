@@ -167,10 +167,12 @@ the node nor what it stores.
 atomic writes through temporary files named `.zarr-go-tmp-…`, a prefix no
 key may use), `ZipStore`, and `FSStore` for any `io/fs.FS` such as
 `embed.FS`; in the `httpstore` package, `httpstore.NewS3` (AWS, R2, MinIO,
-GCS interoperability; SigV4; read, write and list) and `httpstore.New`
-(plain HTTP, read-only, with Range requests). They are separate so that
-programs not using them, such as WebAssembly builds with their own HTTP
-client, do not link `net/http`. A `Store` is a small interface: `Get` with an
+GCS interoperability; SigV4; read, write and list), `httpstore.New`
+(plain HTTP, read-only, with Range requests) and `httpstore.NewObject` (one
+object, such as a COG, read at exactly its URL, which may be pre-signed).
+They are separate so that programs not using them, such as WebAssembly
+builds with their own HTTP client, do not link `net/http`. A `Store` is a
+small interface: `Get` with an
 optional byte range (including suffix ranges), plus `Set`/`Delete` and
 `List`/`ListDir` for writable and listable stores. A range that does not
 lie inside a value is a `*RangeError` (`errors.Is(err, ErrOutOfRange)`)
@@ -268,6 +270,10 @@ Icechunk repositories.
 - Arrays whose chunk key template gives several chunks the same key
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.
+- A selection read with `Get`, `Read` or `ReadSlice`, or written by
+  broadcasting a smaller value, is held in memory as a whole. One larger
+  than 2^47 bytes (2^31 on WebAssembly), half of what the Go runtime can
+  allocate, is refused with an error.
 - Concurrent writes to the same chunk are not coordinated, as in zarr-python.
 - An `Array` keeps the metadata it was opened with, as zarr-python's does,
   and writes chunks by it after another writer has changed the stored
@@ -286,6 +292,12 @@ Icechunk repositories.
   place, so a file already at the path is unchanged until then. After
   `Close` every call fails with `fs.ErrClosed` (zarr-python reopens the
   archive and keeps later writes).
+- `httpstore.New` reads the whole value a server sends when it ignores
+  `Range` only up to the end of the range asked for, and no further than
+  `MaxIgnoredRange` (64 MiB by default). Past that, and for a suffix or
+  open-ended range of a longer value (such as a shard index at its end),
+  `Get` fails rather than read the whole value, with an error that is not
+  a `*RangeError`.
 
 ## Testing
 

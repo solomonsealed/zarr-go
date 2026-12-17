@@ -9,8 +9,11 @@ import (
 
 // Options tunes array access.
 type Options struct {
-	// Concurrency bounds parallel chunk reads and writes per call. Zero
-	// means 16.
+	// Concurrency bounds the store calls each read or write has in
+	// progress at once, those reading parts of shards included. Zero means
+	// 16. Decoding is not counted: a read decodes up to Concurrency chunks
+	// at once, or up to Concurrency inner chunks of each of up to
+	// Concurrency shards.
 	Concurrency int
 	// WriteEmptyChunks stores chunks that hold only the fill value instead
 	// of deleting them (zarr-python's write_empty_chunks).
@@ -227,7 +230,7 @@ func (a *Array) Get(ctx context.Context, sel ...DimSelector) (*NDArray, error) {
 			squeezed = append(squeezed, s.len())
 		}
 	}
-	if !fitsInMemory(shape, a.meta.DataType) {
+	if !canAllocate(shape, a.meta.DataType) {
 		return nil, fmt.Errorf("zarr: selection of shape %v is too large", squeezed)
 	}
 	out := newFilled(shape, a.meta.DataType, a.meta.fill)
@@ -374,13 +377,16 @@ func (a *Array) readTasks(ctx context.Context, tasks []chunkTask, out *NDArray, 
 	}
 	p := newPool(ctx, a.concurrency)
 	sc := a.pipe.sharding()
+	// The pools of a shard's read nest in this one, so their store calls
+	// share one limit.
+	io := make(limiter, max(a.concurrency, 1))
 	for _, t := range tasks {
 		p.do(func() error {
 			_, spec := a.chunkSpec(t.coords)
 			if sc != nil {
 				// Separate pool inside: waiting on the outer one from a
 				// task could deadlock.
-				if err := sc.readPartial(p.ctx, a.chunkBytes(t.coords), spec, t.proj, out, outStrides, a.concurrency); err != nil {
+				if err := sc.readPartial(p.ctx, io.source(a.chunkBytes(t.coords)), spec, t.proj, out, outStrides, a.concurrency); err != nil {
 					return fmt.Errorf("zarr: reading shard %v: %w", t.coords, err)
 				}
 				return nil
@@ -632,4 +638,22 @@ func (p *pool) wait() error {
 		return p.parent.Err()
 	}
 	return p.err
+}
+
+// limiter bounds the store calls in progress across nested pools. A call
+// holds it only while the store works, never while waiting on a pool, so
+// nested pools cannot deadlock on it.
+type limiter chan struct{}
+
+// source returns src, waiting for the limiter before each call.
+func (l limiter) source(src byteSource) byteSource {
+	return func(ctx context.Context, r ByteRange) ([]byte, bool, error) {
+		select {
+		case l <- struct{}{}:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+		defer func() { <-l }()
+		return src(ctx, r)
+	}
 }

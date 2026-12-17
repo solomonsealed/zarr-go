@@ -117,7 +117,7 @@ func (a *Array) prepareData(data *NDArray, shape, full []uint64) (*NDArray, erro
 	if slices.Equal(data.Shape, shape) || slices.Equal(data.Shape, full) {
 		return &NDArray{Shape: full, DataType: data.DataType, Data: data.Data, Strings: data.Strings}, nil
 	}
-	if !fitsInMemory(shape, data.DataType) {
+	if !canAllocate(shape, data.DataType) {
 		return nil, fmt.Errorf("zarr: selection of shape %v is too large", shape)
 	}
 	b, err := broadcastTo(data, shape)
