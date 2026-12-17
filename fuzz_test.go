@@ -67,7 +67,7 @@ var selectionSpecs = []ArraySpec{
 	{Shape: []uint64{9, 7}, ChunkShape: []uint64{4, 6}, DataType: "int32",
 		Codecs: []CodecSpec{Sharding([]uint64{2, 3}, []CodecSpec{Transpose([]int{1, 0}), BytesLE()}, nil, "end"), Crc32c()}},
 	{Shape: []uint64{9, 7}, ChunkShape: []uint64{4, 6}, DataType: "int32",
-		Codecs: []CodecSpec{Transpose([]int{1, 0}), Sharding([]uint64{3, 2}, []CodecSpec{BytesLE()}, nil, "start")}},
+		Codecs: []CodecSpec{Transpose([]int{1, 0}), Sharding([]uint64{2, 2}, []CodecSpec{BytesLE()}, nil, "start")}},
 	{ZarrFormat: 2, Shape: []uint64{9, 7}, ChunkShape: []uint64{4, 3}, DataType: "|O", Order: "F"},
 	{Shape: []uint64{9, 7}, ChunkShape: []uint64{4, 3}, ChunkEdges: [][]uint64{{2, 2, 5}, {1, 6}}, DataType: "string"},
 }

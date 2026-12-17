@@ -158,6 +158,19 @@ func TestKnownPythonIssues(t *testing.T) {
 				t.Fatalf("go stored the chunk (%v) and reads % x", stored, got.Data)
 			}
 		}},
+		{"sharding_transposed_chunk", "a sharding codec after a transpose has its inner chunk shape checked against the chunk before the transpose: (3, 2) is refused for a (4, 6) chunk, though it splits the transposed (6, 4) chunk, and (2, 3) is taken and loses the last row", func(t *testing.T) {
+			spec := func(inner ...uint64) zarr.ArraySpec {
+				return zarr.ArraySpec{Shape: []uint64{4, 6}, ChunkShape: []uint64{4, 6}, DataType: "int16", Compressors: []zarr.CodecSpec{},
+					Filters: []zarr.CodecSpec{zarr.Transpose([]int{1, 0})}, Serializer: &[]zarr.CodecSpec{zarr.Sharding(inner, []zarr.CodecSpec{zarr.BytesLE()}, nil, "end")}[0]}
+			}
+			// Go refuses both: (2, 3) does not split the transposed chunk,
+			// and zarr-python cannot open (3, 2).
+			for _, inner := range [][]uint64{{2, 3}, {3, 2}} {
+				if _, err := zarr.CreateArray(ctx, zarr.NewMemoryStore(), "a", spec(inner...), nil); err == nil {
+					t.Fatalf("go created inner chunks %v", inner)
+				}
+			}
+		}},
 		{"empty_buffers", "numcodecs LZ4, Zstd and Blosc cannot decode their own output for empty buffers, and Fletcher32 cannot encode one", func(t *testing.T) {
 			for _, spec := range []string{`{"name": "numcodecs.lz4"}`, `{"name": "numcodecs.zstd"}`, `{"name": "numcodecs.blosc"}`, `{"name": "numcodecs.fletcher32"}`} {
 				var cs zarr.CodecSpec
