@@ -1,0 +1,108 @@
+{
+  "consolidated-handles-v2": {
+    "reads": {
+      "A/sub/y": {
+        "shape": [
+          1,
+          3
+        ],
+        "data": "AAAFAAYA"
+      },
+      "A/x": {
+        "shape": [
+          6
+        ],
+        "data": "AQD+/wMA/P8AAAAA"
+      },
+      "implicit/deep/w": {
+        "shape": [
+          6
+        ],
+        "data": "AAAAAAAAAAAAAAwA"
+      },
+      "z": {
+        "shape": [],
+        "data": "DQA="
+      }
+    },
+    "consolidated_reads": {
+      "A/sub/y": {
+        "shape": [
+          2,
+          3
+        ],
+        "data": "AAAFAAYAAAAHAAgA"
+      },
+      "A/x": {
+        "shape": [
+          4
+        ],
+        "data": "AQD+/wMA/P8="
+      },
+      "implicit/deep/w": {
+        "shape": [
+          5
+        ],
+        "data": "AAAAAAAAAAAAAA=="
+      },
+      "z": {
+        "shape": [],
+        "data": "DQA="
+      }
+    },
+    "listing": "{\"attributes\":{\"n\":1,\"title\":\"root\",\"zz\":[1,\"x\"]},\"members\":{\"A\":{\"type\":\"group\",\"attributes\":{\"b\":2}},\"A/sub\":{\"type\":\"group\",\"attributes\":{}},\"A/sub/y\":{\"type\":\"array\",\"attributes\":{}},\"A/x\":{\"type\":\"array\",\"attributes\":{\"units\":\"K\"}},\"b\":{\"type\":\"group\",\"attributes\":{\"list\":[1,\"x\",null,2.5],\"é\":\"ü\"}},\"implicit\":{\"type\":\"group\",\"attributes\":{}},\"implicit/deep\":{\"type\":\"group\",\"attributes\":{}},\"implicit/deep/w\":{\"type\":\"array\",\"attributes\":{}},\"z\":{\"type\":\"array\",\"attributes\":{}}}}"
+  },
+  "consolidated-handles-v3": {
+    "reads": {
+      "A/sub/y": {
+        "shape": [
+          1,
+          3
+        ],
+        "data": "AAAFAAYA"
+      },
+      "A/x": {
+        "shape": [
+          6
+        ],
+        "data": "AQD+/wMA/P8AAAAA"
+      },
+      "implicit/deep/w": {
+        "shape": [
+          6
+        ],
+        "data": "AAAAAAAAAAAAAAwA"
+      },
+      "z": {
+        "shape": [],
+        "data": "DQA="
+      }
+    },
+    "consolidated_reads": {
+      "A/sub/y": {
+        "shape": [
+          2,
+          3
+        ],
+        "data": "AAAFAAYAAAAHAAgA"
+      },
+      "A/x": {
+        "shape": [
+          4
+        ],
+        "data": "AQD+/wMA/P8="
+      },
+      "implicit/deep/w": {
+        "shape": [
+          5
+        ],
+        "data": "AAAAAAAAAAAAAA=="
+      },
+      "z": {
+        "shape": [],
+        "data": "DQA="
+      }
+    },
+    "listing": "{\"attributes\":{\"n\":1,\"title\":\"root\",\"zz\":[1,\"x\"]},\"members\":{\"A\":{\"type\":\"group\",\"attributes\":{\"b\":2}},\"A/sub\":{\"type\":\"group\",\"attributes\":{}},\"A/sub/y\":{\"type\":\"array\",\"attributes\":{}},\"A/x\":{\"type\":\"array\",\"attributes\":{\"units\":\"K\"}},\"b\":{\"type\":\"group\",\"attributes\":{\"list\":[1,\"x\",null,2.5],\"é\":\"ü\"}},\"implicit\":{\"type\":\"group\",\"attributes\":{}},\"implicit/deep\":{\"type\":\"group\",\"attributes\":{}},\"implicit/deep/w\":{\"type\":\"array\",\"attributes\":{}},\"z\":{\"type\":\"array\",\"attributes\":{}}}}"
+  }
+}

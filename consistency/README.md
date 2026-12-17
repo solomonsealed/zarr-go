@@ -36,14 +36,20 @@ consistency: 506 array cases, 7704 operations, 63767 comparisons (31030 chunks b
 
 `TestRandomCases` takes `-zarr.cases=N` and `-zarr.seed=S` for longer runs.
 
-Without `ZARR_PYTHON`, the live tests skip and `TestFixtures` and
-`TestHierarchyFixtures` check Go against recordings of zarr-python's stores
-and answers in `testdata/fixtures` (403 arrays and four hierarchies, about
-2 MB). Re-record them after changing a case:
+Without `ZARR_PYTHON`, the live tests skip and `TestFixtures`,
+`TestHierarchyFixtures`, `TestAppendFixtures` and
+`TestConsolidatedHandleFixtures` check Go against recordings of
+zarr-python's stores and answers in `testdata/fixtures` (403 arrays, four
+hierarchies, seven append cases and two hierarchies changed through
+consolidated metadata, about 2 MB). Re-record them after changing a case:
 
 ```sh
 ZARR_PYTHON=.venv/bin/python go test ./consistency/ -run TestFixtures -zarr.record
 ```
+
+That records them all. To record only the appends and the changes through
+consolidated metadata, run `-run 'TestAppendFixtures|TestConsolidatedHandleFixtures'`
+instead.
 
 ## What is covered
 
@@ -60,6 +66,8 @@ ZARR_PYTHON=.venv/bin/python go test ./consistency/ -run TestFixtures -zarr.reco
 | `TestDatetimeConversions` | Times converted to datetime64 counts and back, against NumPy's casts between units: 3,000 random times and 3,000 random counts (others with `-zarr.seed`) in every unit with scale factors up to 10^9, before and after 1970, at the limits of int64 nanoseconds and far beyond. Where NumPy overflows, against the exact result. |
 | `TestAttributeJSON` | Attributes stored in Zarr v3 and v2 arrays and written back: 300 documents (more with `-zarr.seed`) mixing number spellings (`-0`, exponents, overflow to infinity, integers beyond 64 bits), string escapes and non-ASCII text, duplicate keys, NaN and ±Infinity, byte-identical with zarr-python's `json.dumps`. |
 | `TestHierarchy` | Groups, implicit parents, attributes and consolidated metadata (v2 and v3), and member listings, with text files beside the nodes. |
+| `TestAppend` | Appends along each axis of 1-d and 2-d arrays (regular, sharded, with edge chunks, all-fill data, zero elements, strings, zstd, v2 in Fortran order), compared after each one. Two appends both must refuse (data of another rank, and of another length along the other axis) leave both stores byte-identical, and the Go array, opened again, keeps its shape and appends from there. |
+| `TestConsolidatedHandles` | Writes, appends, resizes and attribute updates of arrays and groups (the root included) through handles opened from consolidated metadata, in v3 and v2: every stored file compared after each change, then every array read by both from both stores, on its own and through the consolidated metadata, which still holds the arrays as they were consolidated. |
 | `TestReconsolidation` | Consolidating a group again after a group below it was consolidated and then changed, and a consolidated group that lists no members, followed by a new member. |
 | `TestMixedFormats` | Hierarchies mixing Zarr v2 and v3 (built by Go, since zarr-python adds documents of both formats to the root): a group lists and consolidates only nodes of its format, and of a path holding both, the one of its format. |
 | `TestOverwrite` | Creating groups and arrays with overwrite over groups with members, arrays with chunks, files without Zarr metadata and the root: the same files remain. |
@@ -86,6 +94,11 @@ The comparison works around these; Go handles each case correctly.
   because `BitRound` copies the array in C order.
 - An `Ellipsis` after an integer array in an orthogonal selection raises
   `ValueError` (`replace_ellipsis` compares items with `==`).
+- `Array.append` with a negative axis, an axis past the last, or on a 0-d
+  array writes the data over the array instead of appending it: the
+  shape check skips only the dimension whose index equals the axis, so
+  data of the array's whole shape passes and is written over it. Go counts a negative axis from the end, as NumPy does, and refuses the
+  others. `TestAppend` appends along axes from 0.
 - numcodecs' LZ4, Zstd and Blosc cannot decode their own output for an empty
   buffer, and Fletcher32 cannot encode one.
 - Creating a group or array with `overwrite=True` at a path inside an array

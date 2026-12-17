@@ -322,6 +322,8 @@ func recordFixtures(t *testing.T) {
 		manifest = append(manifest, fx)
 	}
 	recordHierarchies(t, o)
+	recordAppends(t, o)
+	recordConsolidatedHandles(t, o)
 	slices.SortFunc(manifest, func(a, b fixture) int { return strings.Compare(a.Name, b.Name) })
 	b, err := json.Marshal(manifest)
 	if err != nil {
