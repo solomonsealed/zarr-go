@@ -377,30 +377,59 @@ func unbzip2(in []byte) ([]byte, error) {
 	return out, nil
 }
 
-func gzipBytes(in []byte, level int) ([]byte, error) {
-	var buf bytes.Buffer
-	w, err := gzip.NewWriterLevel(&buf, level)
-	if err != nil {
-		return nil, fmt.Errorf("zarr: gzip: %w", err)
+// Writers and buffers reused across encodes, as internal/blosc does: a
+// deflate writer allocates about 1 MB of state.
+var (
+	gzipWriters [10]sync.Pool // by level, 0-9
+	zlibWriters [11]sync.Pool // by level + 1, -1 (the default) to 9
+	deflateBufs = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+)
+
+// deflate compresses in with a writer from pool, or one from newWriter if
+// the pool is empty. The result is a copy the caller owns.
+func deflate[W interface {
+	io.WriteCloser
+	Reset(io.Writer)
+}](pool *sync.Pool, in []byte, newWriter func(io.Writer) (W, error)) ([]byte, error) {
+	buf := deflateBufs.Get().(*bytes.Buffer)
+	defer deflateBufs.Put(buf)
+	buf.Reset()
+	w, ok := pool.Get().(W)
+	if ok {
+		w.Reset(buf)
+	} else {
+		var err error
+		if w, err = newWriter(buf); err != nil {
+			return nil, err
+		}
 	}
 	w.Write(in)
 	if err := w.Close(); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	pool.Put(w)
+	return bytes.Clone(buf.Bytes()), nil
+}
+
+func gzipBytes(in []byte, level int) ([]byte, error) {
+	return deflate(&gzipWriters[level], in, func(w io.Writer) (*gzip.Writer, error) {
+		z, err := gzip.NewWriterLevel(w, level)
+		if err != nil {
+			return nil, fmt.Errorf("zarr: gzip: %w", err)
+		}
+		return z, nil
+	})
 }
 
 func zlibBytes(in []byte, level int) ([]byte, error) {
-	var buf bytes.Buffer
-	w, err := zlib.NewWriterLevel(&buf, min(max(level, -1), 9))
-	if err != nil {
-		return nil, fmt.Errorf("zarr: zlib: %w", err)
-	}
-	w.Write(in)
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	level = min(max(level, -1), 9)
+	return deflate(&zlibWriters[level+1], in, func(w io.Writer) (*zlib.Writer, error) {
+		z, err := zlib.NewWriterLevel(w, level)
+		if err != nil {
+			return nil, fmt.Errorf("zarr: zlib: %w", err)
+		}
+		return z, nil
+	})
 }
 
 var (
@@ -475,38 +504,39 @@ func checkZstdSizes(in []byte) error {
 	return nil
 }
 
-type zstdKey struct {
-	level    int
-	checksum bool
+// zstdEncoders holds an encoder for each encoder level and checksum
+// setting, made on first use. zstd levels that map to the same encoder
+// level share one.
+var zstdEncoders [zstd.SpeedBestCompression + 1][2]struct {
+	once sync.Once
+	enc  *zstd.Encoder
+	err  error
 }
-
-var zstdEncoders sync.Map // zstdKey -> *zstd.Encoder
 
 // zstdBytes compresses one frame. Level follows zstd's numbering (0 means
 // the default, 3; negative levels are the fastest); checksum adds the
 // frame checksum.
 func zstdBytes(in []byte, level int, checksum bool) ([]byte, error) {
-	k := zstdKey{level, checksum}
-	e, ok := zstdEncoders.Load(k)
-	if !ok {
-		lvl := level
-		if lvl == 0 {
-			lvl = 3
-		}
-		if lvl < 1 {
-			lvl = 1
-		}
-		enc, err := zstd.NewWriter(nil,
-			zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(lvl)),
+	if level == 0 {
+		level = 3
+	}
+	lvl := zstd.EncoderLevelFromZstd(level)
+	var crc int
+	if checksum {
+		crc = 1
+	}
+	e := &zstdEncoders[lvl][crc]
+	e.once.Do(func() {
+		e.enc, e.err = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(lvl),
 			zstd.WithEncoderCRC(checksum),
 			zstd.WithEncoderConcurrency(1),
 			zstd.WithZeroFrames(true))
-		if err != nil {
-			return nil, err
-		}
-		e, _ = zstdEncoders.LoadOrStore(k, enc)
+	})
+	if e.err != nil {
+		return nil, e.err
 	}
-	return e.(*zstd.Encoder).EncodeAll(in, nil), nil
+	return e.enc.EncodeAll(in, nil), nil
 }
 
 // unlz4Numcodecs decodes numcodecs' LZ4 framing: a little-endian uint32
