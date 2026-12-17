@@ -2,6 +2,7 @@ package zarr
 
 import (
 	"context"
+	"encoding/hex"
 	"slices"
 	"strings"
 	"testing"
@@ -150,5 +151,57 @@ func TestShardEmptiedByFilter(t *testing.T) {
 				t.Errorf("read %v", vals)
 			}
 		})
+	}
+}
+
+// A 0-d array with an empty shard shape is sharded, as zarr-python
+// 3.4.2's create_array(shape=(), chunks=(), shards=()) shards it, and a
+// shard shape with dimensions is refused (#42).
+func TestShardedScalar(t *testing.T) {
+	ctx := context.Background()
+	// The shards zarr-python writes for the value 7.
+	for loc, want := range map[string]string{
+		"end":   "070000000000000000000200000000000000a46008d0",
+		"start": "14000000000000000200000000000000f0e42a000700",
+	} {
+		t.Run(loc, func(t *testing.T) {
+			s := NewMemoryStore()
+			a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{}, ShardShape: []uint64{}, IndexLocation: loc, DataType: "int16", Compressors: []CodecSpec{}}, nil)
+			must(t, err)
+			if c := a.Metadata().Codecs; len(c) != 1 || c[0].Name != "sharding_indexed" {
+				t.Fatalf("codecs %v", c)
+			}
+			if a.Shards() == nil || len(a.Shards()) != 0 || len(a.Chunks()) != 0 {
+				t.Errorf("chunks %v, shards %v; want [] and []", a.Chunks(), a.Shards())
+			}
+			seven, _ := FromSlice([]uint64{}, []int16{7})
+			must(t, a.Set(ctx, seven))
+			if got, _, _ := s.Get(ctx, "a/c", ByteRange{}); hex.EncodeToString(got) != want {
+				t.Errorf("shard %x, want %s", got, want)
+			}
+			b, err := OpenArray(ctx, s, "a", nil)
+			must(t, err)
+			for _, arr := range []*Array{a, b} {
+				got, err := ReadSlice[int16](ctx, arr, nil, nil)
+				if err != nil || len(got) != 1 || got[0] != 7 {
+					t.Errorf("read %v, %v", got, err)
+				}
+			}
+			zero, _ := FromSlice([]uint64{}, []int16{0})
+			must(t, a.Set(ctx, zero))
+			if keys := chunkKeys(t, s); len(keys) != 0 {
+				t.Errorf("a shard of the fill value is stored: %v", keys)
+			}
+		})
+	}
+	// zarr-python: "chunks has 1 dimensions but shape has 0 dimensions".
+	if _, err := CreateArray(ctx, NewMemoryStore(), "a", ArraySpec{Shape: []uint64{}, ShardShape: []uint64{1}, DataType: "int16"}, nil); err == nil || !strings.Contains(err.Error(), "shard shape [1] does not match shape []") {
+		t.Errorf("shard shape [1] for a 0-d array: %v", err)
+	}
+	// Without a shard shape, a 0-d array is not sharded.
+	a, err := CreateArray(ctx, NewMemoryStore(), "a", ArraySpec{Shape: []uint64{}, DataType: "int16"}, nil)
+	must(t, err)
+	if a.Shards() != nil {
+		t.Errorf("shards %v without a shard shape", a.Shards())
 	}
 }

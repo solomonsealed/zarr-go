@@ -50,7 +50,9 @@ type ArraySpec struct {
 	Codecs []CodecSpec
 
 	// ShardShape, if set, stores chunks in shards of this shape (a multiple
-	// of ChunkShape) with the sharding_indexed codec.
+	// of ChunkShape) with the sharding_indexed codec. A 0-d array is
+	// sharded by an empty, non-nil ShardShape, as by zarr-python's
+	// shards=().
 	ShardShape []uint64
 	// IndexLocation is "end" (the default) or "start".
 	IndexLocation string
@@ -300,7 +302,7 @@ func (s ArraySpec) build() (*Metadata, error) {
 		return nil, err
 	}
 	var grid chunkGrid = regularGrid(chunks)
-	if s.ShardShape != nil && len(shape) > 0 { // zarr-python ignores shards for 0-d arrays
+	if s.ShardShape != nil {
 		if len(s.ShardShape) != len(shape) {
 			return nil, fmt.Errorf("zarr: shard shape %v does not match shape %v", s.ShardShape, shape)
 		}
