@@ -35,11 +35,30 @@ func (a *Array) Set(ctx context.Context, data *NDArray, sel ...DimSelector) erro
 			squeezed = append(squeezed, s.len())
 		}
 	}
-	vals, err := a.prepareData(data, squeezed, full)
-	if err != nil {
+	if err := a.validateWriteData(data); err != nil {
 		return err
 	}
-	return a.writeTasks(ctx, orthoTasks(ctx, a.meta.grid, ds), vals, stridesOf(full))
+	var strides []uint64
+	if slices.Equal(data.Shape, full) {
+		strides = stridesOf(full)
+	} else {
+		strides, err = broadcastStrides(data, squeezed)
+		if err != nil {
+			return err
+		}
+		if len(ds) != len(squeezed) {
+			expanded := make([]uint64, len(ds))
+			i := 0
+			for d, s := range ds {
+				if !s.squeeze {
+					expanded[d] = strides[i]
+					i++
+				}
+			}
+			strides = expanded
+		}
+	}
+	return a.writeTasks(ctx, orthoTasks(ctx, a.meta.grid, ds), data, strides)
 }
 
 // Write stores data at the region starting at start (data.Shape is the
@@ -67,11 +86,14 @@ func (a *Array) SetCoordinates(ctx context.Context, data *NDArray, coords ...[]i
 		return err
 	}
 	n := uint64(len(points))
-	vals, err := a.prepareData(data, []uint64{n}, []uint64{n})
+	if err := a.validateWriteData(data); err != nil {
+		return err
+	}
+	strides, err := broadcastStrides(data, []uint64{n})
 	if err != nil {
 		return err
 	}
-	return a.writeTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points)), vals, []uint64{1})
+	return a.writeTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points)), data, strides)
 }
 
 // SetMask writes the elements where mask is true (see GetMask).
@@ -98,38 +120,25 @@ func (a *Array) SetBlocks(ctx context.Context, data *NDArray, sel ...DimSelector
 	return a.Set(ctx, data, s...)
 }
 
-// prepareData checks data against the selection (shape: the result shape
-// of the selection, full: with dropped dimensions as 1) and broadcasts it
-// to full.
-func (a *Array) prepareData(data *NDArray, shape, full []uint64) (*NDArray, error) {
+func (a *Array) validateWriteData(data *NDArray) error {
 	if data == nil {
-		return nil, fmt.Errorf("zarr: no data to write")
+		return fmt.Errorf("zarr: no data to write")
 	}
 	if !data.DataType.Equal(a.meta.DataType) {
-		return nil, fmt.Errorf("zarr: writing %s data to a %s array", data.DataType.Name, a.meta.DataType.Name)
+		return fmt.Errorf("zarr: writing %s data to a %s array", data.DataType.Name, a.meta.DataType.Name)
 	}
-	if err := data.validate(); err != nil {
-		return nil, err
-	}
-	if shape == nil {
-		shape = []uint64{}
-	}
-	if slices.Equal(data.Shape, shape) || slices.Equal(data.Shape, full) {
-		return &NDArray{Shape: full, DataType: data.DataType, Data: data.Data, Strings: data.Strings}, nil
+	return data.validate()
+}
+
+// broadcastStrides maps output coordinates back to the caller's data.
+// A stride of zero reuses one source position along that dimension.
+func broadcastStrides(data *NDArray, shape []uint64) ([]uint64, error) {
+	if slices.Equal(data.Shape, shape) {
+		return stridesOf(shape), nil
 	}
 	if !canAllocate(shape, data.DataType) {
 		return nil, fmt.Errorf("zarr: selection of shape %v is too large", shape)
 	}
-	b, err := broadcastTo(data, shape)
-	if err != nil {
-		return nil, err
-	}
-	b.Shape = full
-	return b, nil
-}
-
-// broadcastTo expands data to shape with NumPy's broadcasting rules.
-func broadcastTo(data *NDArray, shape []uint64) (*NDArray, error) {
 	if len(data.Shape) > len(shape) {
 		return nil, fmt.Errorf("zarr: data of shape %v does not match selection of shape %v", data.Shape, shape)
 	}
@@ -145,21 +154,7 @@ func broadcastTo(data *NDArray, shape []uint64) (*NDArray, error) {
 			return nil, fmt.Errorf("zarr: data of shape %v cannot be broadcast to selection of shape %v", data.Shape, shape)
 		}
 	}
-	out := newFilled(shape, data.DataType, fillValue{})
-	es := uint64(data.DataType.Size)
-	forEachIndex(shape, func(i uint64, idx []uint64) bool {
-		var s uint64
-		for d, x := range idx {
-			s += x * strides[d]
-		}
-		if out.Strings != nil {
-			out.Strings[i] = data.Strings[s]
-		} else {
-			copy(out.Data[i*es:(i+1)*es], data.Data[s*es:(s+1)*es])
-		}
-		return true
-	})
-	return out, nil
+	return strides, nil
 }
 
 // writeTasks applies a write chunk by chunk.
@@ -683,7 +678,7 @@ func (a *Array) Append(ctx context.Context, data *NDArray, axis int) error {
 			return fmt.Errorf("zarr: shape of data to append %v is not compatible with the array's %v", data.Shape, shape)
 		}
 	}
-	if _, err := a.prepareData(data, data.Shape, data.Shape); err != nil {
+	if err := a.validateWriteData(data); err != nil {
 		return err
 	}
 	start := make([]uint64, len(shape))

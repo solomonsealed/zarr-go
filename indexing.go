@@ -396,7 +396,7 @@ func (p *pointProj) walk(chunkShape, outStrides []uint64, fn func(c, cstep, o, o
 		for d := 0; d < p.nd; d++ {
 			lin += p.coords[i*p.nd+d] * st[d]
 		}
-		fn(lin, 1, p.out[i], 1, 1)
+		fn(lin, 1, p.out[i]*outStrides[0], 1, 1)
 	}
 }
 

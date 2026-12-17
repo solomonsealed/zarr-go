@@ -1,6 +1,7 @@
 package zarr
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"iter"
@@ -316,11 +317,34 @@ func (a *Array) GetMask(ctx context.Context, mask *NDArray) (*NDArray, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	coords, err := a.maskCoords(mask)
+	if err := a.validateMask(mask); err != nil {
+		return nil, err
+	}
+	n := len(mask.Data) - bytes.Count(mask.Data, []byte{0})
+	shape := []uint64{uint64(n)}
+	switch {
+	case n == 0:
+		return newFilled(shape, a.meta.DataType, a.meta.fill), nil
+	case n == len(mask.Data):
+		out, err := a.ReadAll(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out.Shape = shape
+		return out, nil
+	}
+	if !canAllocate(shape, a.meta.DataType) {
+		return nil, fmt.Errorf("zarr: selection of shape %v is too large", shape)
+	}
+	tasks, err := a.maskTasks(ctx, mask.Data)
 	if err != nil {
 		return nil, err
 	}
-	return a.GetCoordinates(ctx, coords...)
+	out := newFilled(shape, a.meta.DataType, a.meta.fill)
+	if err := a.readTasks(ctx, slices.Values(tasks), out, []uint64{1}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // GetBlocks reads whole chunks (shards, for sharded arrays) selected by
@@ -450,18 +474,21 @@ func (a *Array) points(coords [][]int64) ([][]uint64, error) {
 	return points, nil
 }
 
-func (a *Array) maskCoords(mask *NDArray) ([][]int64, error) {
-	if mask.DataType.Kind != KindBool || !slices.Equal(mask.Shape, a.meta.Shape) {
-		return nil, fmt.Errorf("zarr: mask must be a bool array of shape %v", a.meta.Shape)
+func (a *Array) validateMask(mask *NDArray) error {
+	if mask == nil || mask.DataType.Kind != KindBool || mask.DataType.Size != 1 || !slices.Equal(mask.Shape, a.meta.Shape) {
+		return fmt.Errorf("zarr: mask must be a bool array of shape %v", a.meta.Shape)
 	}
-	if err := mask.validate(); err != nil {
+	if a.NDim() == 0 {
+		return fmt.Errorf("zarr: coordinate selection on a 0-d array")
+	}
+	return mask.validate()
+}
+
+func (a *Array) maskCoords(mask *NDArray) ([][]int64, error) {
+	if err := a.validateMask(mask); err != nil {
 		return nil, err
 	}
-	nd := a.NDim()
-	coords := make([][]int64, nd)
-	for d := range coords {
-		coords[d] = []int64{}
-	}
+	coords := make([][]int64, a.NDim())
 	forEachIndex(a.meta.Shape, func(i uint64, idx []uint64) bool {
 		if mask.Data[i] != 0 {
 			for d := range idx {
@@ -470,10 +497,50 @@ func (a *Array) maskCoords(mask *NDArray) ([][]int64, error) {
 		}
 		return true
 	})
-	if nd > 0 && len(coords[0]) == 0 {
-		return coords, nil
-	}
 	return coords, nil
+}
+
+// maskTasks groups selected elements by chunk while preserving their flat
+// output positions. Scratch coordinates are reused across the scan.
+func (a *Array) maskTasks(ctx context.Context, mask []byte) ([]chunkTask, error) {
+	nd := a.NDim()
+	axisStrides := stridesOf(a.meta.Shape)
+	gridStrides := stridesOf(a.meta.GridShape())
+	coords, local := make([]uint64, nd), make([]uint64, nd)
+	byChunk := make(map[uint64]*pointProj)
+	var tasks []chunkTask
+	var out uint64
+	for i, set := range mask {
+		if i%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if set == 0 {
+			continue
+		}
+		index := uint64(i)
+		var key uint64
+		for d, stride := range axisStrides {
+			pos := index / stride
+			index %= stride
+			coords[d] = a.meta.grid.index(d, pos)
+			start, _ := a.meta.grid.span(d, coords[d])
+			local[d] = pos - start
+			key += coords[d] * gridStrides[d]
+		}
+		proj := byChunk[key]
+		if proj == nil {
+			proj = &pointProj{nd: nd}
+			byChunk[key] = proj
+			tasks = append(tasks, chunkTask{coords: slices.Clone(coords), proj: proj})
+		}
+		proj.coords = append(proj.coords, local...)
+		proj.out = append(proj.out, out)
+		out++
+	}
+	slices.SortFunc(tasks, func(a, b chunkTask) int { return slices.Compare(a.coords, b.coords) })
+	return tasks, nil
 }
 
 // blockSelection converts a selection over the chunk grid to one over
