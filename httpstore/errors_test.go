@@ -1,9 +1,11 @@
 package httpstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,9 +24,10 @@ func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) { retur
 
 // misbehave serves the key of each request in a way that goes wrong:
 // "status/N" answers with status N, "short" breaks off its body,
-// "clamped" sends bytes 5-9 of 10 whatever was asked, "bad-range" an
-// unreadable Content-Range, "no-range" 3 bytes without one. Other keys
-// are served as "0123456789", honouring ranges.
+// "clamped" sends bytes 5-9 of 10 whatever was asked, "unsized" the same
+// without the size, "bad-range" an unreadable Content-Range, "no-range" 3
+// bytes without one. Other keys are served as "0123456789", honouring
+// ranges.
 func misbehave(w http.ResponseWriter, r *http.Request, key string) {
 	switch {
 	case strings.HasPrefix(key, "status/"):
@@ -34,8 +37,12 @@ func misbehave(w http.ResponseWriter, r *http.Request, key string) {
 	case key == "short":
 		w.Header().Set("Content-Length", "10")
 		w.Write([]byte("012"))
-	case key == "clamped":
-		w.Header().Set("Content-Range", "bytes 5-9/10")
+	case key == "clamped" || key == "unsized":
+		size := "10"
+		if key == "unsized" {
+			size = "*"
+		}
+		w.Header().Set("Content-Range", "bytes 5-9/"+size)
 		w.WriteHeader(http.StatusPartialContent)
 		w.Write([]byte("56789"))
 	case key == "bad-range":
@@ -57,30 +64,108 @@ func getErrors(t *testing.T, s zarr.Store) {
 	for _, tc := range []struct {
 		key  string
 		r    zarr.ByteRange
-		want string // "" for an error
+		want string // "!" for an error, "range" for a *zarr.RangeError
 	}{
 		{"v", zarr.ByteRange{Offset: 3, Length: 4}, "3456"},
 		{"v", zarr.ByteRange{Offset: 7}, "789"},
 		{"v", zarr.ByteRange{Offset: -2}, "89"},
-		// Servers shorten ranges past the end; other stores refuse them.
-		{"v", zarr.ByteRange{Offset: 5, Length: 10}, ""},
-		{"v", zarr.ByteRange{Offset: -20}, ""},
-		{"v", zarr.ByteRange{Offset: 20}, ""},
-		{"clamped", zarr.ByteRange{Offset: 4, Length: 5}, ""},
+		{"v", zarr.ByteRange{Offset: 10}, ""},
+		// Servers shorten ranges past the end and refuse those starting
+		// past it (416); other stores refuse both.
+		{"v", zarr.ByteRange{Offset: 5, Length: 10}, "range"},
+		{"v", zarr.ByteRange{Offset: -20}, "range"},
+		{"v", zarr.ByteRange{Offset: 20}, "range"},
+		{"unsized", zarr.ByteRange{Offset: 5, Length: 10}, "range"},
+		{"unsized", zarr.ByteRange{Offset: 5}, "56789"},
+		{"status/416", zarr.ByteRange{Offset: 1}, "range"},
+		{"clamped", zarr.ByteRange{Offset: 4, Length: 5}, "!"},
 		{"clamped", zarr.ByteRange{Offset: 5}, "56789"},
-		{"clamped", zarr.ByteRange{}, ""},
-		{"bad-range", zarr.ByteRange{Offset: 5}, ""},
+		{"clamped", zarr.ByteRange{}, "!"},
+		{"bad-range", zarr.ByteRange{Offset: 5}, "!"},
 		{"no-range", zarr.ByteRange{Offset: 5, Length: 3}, "567"},
-		{"no-range", zarr.ByteRange{Offset: -4}, ""},
-		{"short", zarr.ByteRange{}, ""},
-		{"status/500", zarr.ByteRange{}, ""},
-		{"status/403", zarr.ByteRange{Offset: 1}, ""},
+		{"no-range", zarr.ByteRange{Offset: -4}, "!"},
+		{"short", zarr.ByteRange{}, "!"},
+		{"status/500", zarr.ByteRange{}, "!"},
+		{"status/403", zarr.ByteRange{Offset: 1}, "!"},
 	} {
-		got, _, err := s.Get(ctx, tc.key, tc.r)
-		if tc.want == "" && err == nil {
-			t.Errorf("Get(%s, %v) = %q, want an error", tc.key, tc.r, got)
-		} else if tc.want != "" && (err != nil || string(got) != tc.want) {
-			t.Errorf("Get(%s, %v) = %q, %v, want %q", tc.key, tc.r, got, err, tc.want)
+		got, ok, err := s.Get(ctx, tc.key, tc.r)
+		var re *zarr.RangeError
+		switch tc.want {
+		case "!":
+			if err == nil || errors.As(err, &re) || errors.Is(err, zarr.ErrOutOfRange) {
+				t.Errorf("Get(%s, %v) = %q, %v, want an error other than a RangeError", tc.key, tc.r, got, err)
+			}
+		case "range":
+			if !ok || !errors.As(err, &re) || re.Range != tc.r || !errors.Is(err, zarr.ErrOutOfRange) {
+				t.Errorf("Get(%s, %v) = %q, %v, %v, want a RangeError", tc.key, tc.r, got, ok, err)
+			}
+		default:
+			if err != nil || !ok || string(got) != tc.want {
+				t.Errorf("Get(%s, %v) = %q, %v, %v, want %q", tc.key, tc.r, got, ok, err, tc.want)
+			}
+		}
+	}
+}
+
+// A range outside a value is a *zarr.RangeError with the value's size,
+// as from a MemoryStore, though servers shorten a range that runs past the
+// end (206) and refuse one that starts past it (416); a server that does
+// not give the size gives a Size of -1 (#49).
+func TestRangeErrors(t *testing.T) {
+	ctx := context.Background()
+	mem := zarr.NewMemoryStore()
+	mem.Set(ctx, "v", []byte("0123456789"))
+	mem.Set(ctx, "empty", nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/root/"), "/bucket/")
+		if v, ok, _ := mem.Get(r.Context(), key, zarr.ByteRange{}); ok {
+			http.ServeContent(w, r, key, time.Time{}, bytes.NewReader(v))
+			return
+		}
+		misbehave(w, r, key)
+	}))
+	defer srv.Close()
+	hs, err := New(srv.URL+"/root", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stores := map[string]zarr.Store{"HTTP": hs, "S3": NewS3(S3Config{Bucket: "bucket", Endpoint: srv.URL}, nil)}
+	for name, s := range stores {
+		for _, tc := range []struct {
+			key string
+			r   zarr.ByteRange
+		}{
+			{"v", zarr.ByteRange{Offset: 3, Length: 7}},
+			{"v", zarr.ByteRange{Offset: 3, Length: 8}},
+			{"v", zarr.ByteRange{Offset: 9, Length: 100}},
+			{"v", zarr.ByteRange{Offset: 1, Length: math.MaxInt64}},
+			{"v", zarr.ByteRange{Offset: 10, Length: 1}},
+			{"v", zarr.ByteRange{Offset: 11, Length: 1}},
+			{"v", zarr.ByteRange{Offset: 10}},
+			{"v", zarr.ByteRange{Offset: 11}},
+			{"v", zarr.ByteRange{Offset: -10}},
+			{"v", zarr.ByteRange{Offset: -11}},
+			{"empty", zarr.ByteRange{Offset: 0, Length: 1}},
+			{"empty", zarr.ByteRange{Offset: 1}},
+		} {
+			want, _, wantErr := mem.Get(ctx, tc.key, tc.r)
+			got, ok, err := s.Get(ctx, tc.key, tc.r)
+			var wantRE, gotRE *zarr.RangeError
+			if errors.As(wantErr, &wantRE) {
+				if !ok || !errors.As(err, &gotRE) || *gotRE != *wantRE || !errors.Is(err, zarr.ErrOutOfRange) {
+					t.Errorf("%s: Get(%s, %v) = %v, %v, want %v", name, tc.key, tc.r, ok, err, wantErr)
+				}
+			} else if !ok || err != nil || !bytes.Equal(got, want) {
+				t.Errorf("%s: Get(%s, %v) = %q, %v, %v, want %q", name, tc.key, tc.r, got, ok, err, want)
+			}
+		}
+		for _, key := range []string{"unsized", "status/416"} {
+			r := zarr.ByteRange{Offset: 5, Length: 10}
+			_, ok, err := s.Get(ctx, key, r)
+			var re *zarr.RangeError
+			if !ok || !errors.As(err, &re) || *re != (zarr.RangeError{Range: r, Size: -1}) {
+				t.Errorf("%s: Get(%s, %v) = %v, %v, want a RangeError without the size", name, key, r, ok, err)
+			}
 		}
 	}
 }
