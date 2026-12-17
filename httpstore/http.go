@@ -27,7 +27,7 @@ var _ zarr.Store = (*HTTP)(nil)
 // partial reads. It cannot list keys, so groups need consolidated
 // metadata to enumerate their members.
 type HTTP struct {
-	base   string
+	base   *url.URL // without a fragment
 	client *http.Client
 	// Header is added to every request (e.g. Authorization).
 	Header http.Header
@@ -35,20 +35,23 @@ type HTTP struct {
 	mu sync.Mutex
 }
 
-// New returns a store reading keys below baseURL. A nil client means
-// http.DefaultClient.
+// New returns a store reading keys below baseURL. Each key goes into the
+// URL's path, escaped segment by segment, and the URL's query, which may
+// name a version or hold a signature, is sent with every request. A nil
+// client means http.DefaultClient.
 func New(baseURL string, client *http.Client) (*HTTP, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("httpstore: needs an http(s) URL, not %q", baseURL)
 	}
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &HTTP{base: strings.TrimSuffix(baseURL, "/"), client: client, Header: http.Header{}}, nil
+	u.Fragment, u.RawFragment = "", ""
+	return &HTTP{base: u, client: client, Header: http.Header{}}, nil
 }
 
 func (s *HTTP) url(key string) string {
@@ -56,7 +59,10 @@ func (s *HTTP) url(key string) string {
 	for i, p := range parts {
 		parts[i] = url.PathEscape(p)
 	}
-	return s.base + "/" + strings.Join(parts, "/")
+	u := *s.base
+	u.RawPath = strings.TrimSuffix(u.EscapedPath(), "/") + "/" + strings.Join(parts, "/")
+	u.Path, _ = url.PathUnescape(u.RawPath) // valid: every part is escaped
+	return u.String()
 }
 
 func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {

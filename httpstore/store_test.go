@@ -210,3 +210,72 @@ func TestS3Signature(t *testing.T) {
 		}
 	}
 }
+
+// A base URL's query, which may name a version or hold a signature, stays
+// after the path: each key goes into the path, escaped segment by segment.
+func TestHTTPBaseURL(t *testing.T) {
+	ctx := context.Background()
+	var uri string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uri = r.RequestURI
+	}))
+	defer srv.Close()
+	for _, tc := range []struct{ base, key, want string }{
+		{"", "zarr.json", "/zarr.json"},
+		{"/", "a/zarr.json", "/a/zarr.json"},
+		{"/root", "a/c/0/1", "/root/a/c/0/1"},
+		{"/root/", "a/c/0/1", "/root/a/c/0/1"},
+		{"?version=1", "zarr.json", "/zarr.json?version=1"},
+		{"/root?version=1", "a/zarr.json", "/root/a/zarr.json?version=1"},
+		{"/root/?version=1", "a/zarr.json", "/root/a/zarr.json?version=1"},
+		{"/my%20data/a%2Fb.zarr/?sig=a%2Fb%3D&v=1&flag", "zarr.json", "/my%20data/a%2Fb.zarr/zarr.json?sig=a%2Fb%3D&v=1&flag"},
+		{"/root?v=1#part", "zarr.json", "/root/zarr.json?v=1"},
+		{"/root", "a b/c%d/e?f#g;h", "/root/a%20b/c%25d/e%3Ff%23g%3Bh"},
+	} {
+		s, err := New(srv.URL+tc.base, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uri = ""
+		if _, _, err := s.Get(ctx, tc.key, zarr.ByteRange{}); err != nil || uri != tc.want {
+			t.Errorf("%s with key %q: requested %s, %v; want %s", tc.base, tc.key, uri, err, tc.want)
+		}
+	}
+
+	// A hierarchy whose server refuses requests without the signature.
+	mem := zarr.NewMemoryStore()
+	a, _ := zarr.CreateArray(ctx, mem, "arr", zarr.ArraySpec{Shape: []uint64{4}, ChunkShape: []uint64{2}, DataType: "uint8"}, nil)
+	d, _ := zarr.FromSlice([]uint64{4}, []uint8{1, 2, 3, 4})
+	a.Set(ctx, d)
+	if _, err := zarr.ConsolidateMetadata(ctx, mem, ""); err != nil {
+		t.Fatal(err)
+	}
+	signed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "X-Amz-Signature=a%2Fb&versionId=7" {
+			http.Error(w, "bad signature", http.StatusForbidden)
+			return
+		}
+		v, ok, _ := mem.Get(r.Context(), strings.TrimPrefix(r.URL.Path, "/data.zarr/"), zarr.ByteRange{})
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(v)
+	}))
+	defer signed.Close()
+	s, err := New(signed.URL+"/data.zarr?X-Amz-Signature=a%2Fb&versionId=7", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := zarr.OpenGroup(ctx, s, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arr, err := g.OpenArray(ctx, "arr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := arr.Get(ctx, zarr.Index(3)); err != nil || got.Data[0] != 4 {
+		t.Errorf("signed read = %v, %v", got, err)
+	}
+}
