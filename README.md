@@ -174,7 +174,13 @@ client, do not link `net/http`. A `Store` is a small interface: `Get` with an
 optional byte range (including suffix ranges), plus `Set`/`Delete` and
 `List`/`ListDir` for writable and listable stores. A store can also have
 its own `DeleteDir`, zarr-python's `delete_dir`, which `Overwrite` then
-calls to clear the path, as zarr-python does.
+calls to clear the path, as zarr-python does, and its own
+`SetIfNotExists`, zarr-python's `set_if_not_exists`, which stores a value
+only where its key is absent, in one step. Creating a node stores the
+parent groups it creates with it, as zarr-python does, so that a parent
+another caller creates at the same time keeps its attributes. `MemoryStore`,
+`LocalStore` and `ZipStore` have it; with other stores the key is read
+first, which concurrent writers can still race.
 
 **Cancellation.** Every call taking a `context.Context` fails with its
 error once it is done, before anything else, even with nothing to do (an

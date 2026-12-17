@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 )
@@ -71,6 +72,64 @@ func storeContract(t *testing.T, s Store) {
 	}
 	if err := ws.Delete(ctx, "never"); err != nil {
 		t.Errorf("deleting a missing key: %v", err)
+	}
+	// Each store here can set a key only where it is absent.
+	for _, v := range []string{"first", "second"} {
+		if err := s.(SetIfNotExister).SetIfNotExists(ctx, "a/new", []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, ok, err := s.Get(ctx, "a/new", ByteRange{}); !ok || err != nil || string(got) != "first" {
+		t.Errorf("SetIfNotExists twice: %q, %v, %v", got, ok, err)
+	}
+	if err := ws.Delete(ctx, "a/new"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setIfNotExists keeps a stored value on stores without SetIfNotExists
+// too.
+func TestSetIfNotExistsFallback(t *testing.T) {
+	ctx := context.Background()
+	s := struct{ WritableStore }{NewMemoryStore()}
+	for _, v := range []string{"first", "second"} {
+		if err := setIfNotExists(ctx, s, "k", []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _, _ := s.Get(ctx, "k", ByteRange{}); string(got) != "first" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// LocalStore.SetIfNotExists keeps a stored file, leaves no temporary
+// file behind, and works on file systems without hard links.
+func TestLocalStoreSetIfNotExists(t *testing.T) {
+	ctx := context.Background()
+	defer func(link func(string, string) error) { linkFile = link }(linkFile)
+	for _, links := range []bool{true, false} {
+		if !links {
+			linkFile = func(old, new string) error { return &os.LinkError{Op: "link", Old: old, New: new, Err: syscall.EPERM} }
+		}
+		dir := t.TempDir()
+		s := NewLocalStore(dir)
+		for _, v := range []string{"first", "second"} {
+			if err := s.SetIfNotExists(ctx, "a/zarr.json", []byte(v)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, _, err := s.Get(ctx, "a/zarr.json", ByteRange{}); string(got) != "first" || err != nil {
+			t.Errorf("links %v: got %q, %v", links, got, err)
+		}
+		if names, err := os.ReadDir(filepath.Join(dir, "a")); err != nil || len(names) != 1 {
+			t.Errorf("links %v: files %v, %v", links, names, err)
+		}
+	}
+	if err := NewLocalStoreReadOnly(t.TempDir()).SetIfNotExists(ctx, "k", nil); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("read-only store: %v", err)
+	}
+	if err := NewLocalStore(t.TempDir()).SetIfNotExists(ctx, "../k", nil); err == nil {
+		t.Error("escaping key accepted")
 	}
 }
 
@@ -200,6 +259,9 @@ func TestZipStoreWriteAndReopen(t *testing.T) {
 	if err := zr.Delete(ctx, "zarr.json"); !errors.Is(err, ErrReadOnly) {
 		t.Errorf("Delete on a read archive: %v", err)
 	}
+	if err := zr.SetIfNotExists(ctx, "k", nil); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("SetIfNotExists on a read archive: %v", err)
+	}
 	if _, err := OpenZipStore(filepath.Join(t.TempDir(), "missing.zip")); err == nil {
 		t.Error("opened a missing archive")
 	}
@@ -236,6 +298,7 @@ func TestZipStoreClosed(t *testing.T) {
 			}
 		}
 		closed("Set", s.Set(ctx, "k", []byte("two")))
+		closed("SetIfNotExists", s.SetIfNotExists(ctx, "new", []byte("two")))
 		closed("Delete", s.Delete(ctx, "k"))
 		for _, key := range []string{"k", "missing"} {
 			_, _, err := s.Get(ctx, key, ByteRange{})
