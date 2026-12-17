@@ -342,6 +342,10 @@ Icechunk repositories.
 
 ## Testing
 
+`./scripts/check` runs the Ubuntu CI checks from any working directory.
+It checks formatting and module tidiness, runs vet, and runs the full
+Go suite under the race detector, including recorded Python fixtures.
+
 `go test ./...` runs the unit tests, replays the recorded zarr-python
 fixtures and runs every fuzz target on its seeds. The live comparison with
 zarr-python is described in [consistency](consistency/README.md).
