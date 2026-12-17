@@ -96,6 +96,26 @@ func TestNDArrayJSON(t *testing.T) {
 	if err != nil || string(b) != `{"shape":[3],"dtype":"float64","data":[0,null,2.5]}` {
 		t.Errorf("json = %s, %v", b, err)
 	}
+
+	// Fields of structs, nested ones included, are converted as elements
+	// are (#31).
+	field := func(name, dt string) StructField { return StructField{Name: name, Type: MustDataType(dt)} }
+	inner := Struct(field("x", "float32"), field("z", "complex128"), field("n", "int32"))
+	outer := Struct(field("a", "float64"), field("c", "complex64"), StructField{Name: "b", Type: RawBytes(2)}, field("u", "uint8"), StructField{Name: "s", Type: inner})
+	n, err = FromValues([]uint64{2}, outer, []map[string]any{
+		{"a": math.Inf(1), "c": complex(float32(math.NaN()), 1), "b": []byte{1, 2}, "u": uint8(200),
+			"s": map[string]any{"x": float32(math.NaN()), "z": complex(1, math.Inf(-1)), "n": int32(-3)}},
+		{"a": 0.5, "c": complex64(2 - 1i), "b": []byte{0, 255}, "u": uint8(0),
+			"s": map[string]any{"x": float32(-1.5), "z": complex128(0), "n": int32(7)}},
+	})
+	must(t, err)
+	b, err = json.Marshal(n)
+	want := `{"shape":[2],"dtype":"struct","data":[` +
+		`{"a":null,"b":"AQI=","c":[null,1],"s":{"n":-3,"x":null,"z":[1,null]},"u":200},` +
+		`{"a":0.5,"b":"AP8=","c":[2,-1],"s":{"n":7,"x":-1.5,"z":[0,0]},"u":0}]}`
+	if err != nil || string(b) != want {
+		t.Errorf("json = %s, %v\nwant   %s", b, err, want)
+	}
 }
 
 // A panicking chunk source becomes an error instead of crashing the program.
