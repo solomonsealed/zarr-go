@@ -764,3 +764,74 @@ func TestForEachOutside(t *testing.T) {
 		t.Fatalf("did not stop: %d calls", n)
 	}
 }
+
+// An array created with one name of a type takes data built with the
+// other (#86): an array created as "bytes" is reopened as
+// "variable_length_bytes", and "struct" and the legacy "structured" are
+// the same type.
+func TestDataTypeAliasWrite(t *testing.T) {
+	ctx := context.Background()
+	types := map[string]DataType{
+		"bytes":                 MustDataType("bytes"),
+		"variable_length_bytes": MustDataType("variable_length_bytes"),
+	}
+	for name, raw := range map[string]string{
+		"struct":     `{"name": "struct", "configuration": {"fields": [{"name": "a", "data_type": "int16"}, {"name": "b", "data_type": "float64"}]}}`,
+		"structured": `{"name": "structured", "configuration": {"fields": [["a", "int16"], ["b", "float64"]]}}`,
+	} {
+		d, err := ParseDataTypeJSON(json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		types[name] = d
+	}
+	structs := []map[string]any{{"a": 1, "b": 2.5}, {"a": -3, "b": -0.5}}
+	values := map[string]any{
+		"bytes":                 [][]byte{{1, 2}, {3}},
+		"variable_length_bytes": [][]byte{{1, 2}, {3}},
+		"struct":                structs,
+		"structured":            structs,
+	}
+	for _, names := range [][2]string{{"bytes", "variable_length_bytes"}, {"struct", "structured"}} {
+		if !types[names[0]].Equal(types[names[1]]) || !types[names[1]].Equal(types[names[0]]) {
+			t.Errorf("%s and %s are unequal", names[0], names[1])
+		}
+		for _, created := range names {
+			for _, given := range names {
+				for _, format := range []int{3, 2} {
+					spec := ArraySpec{ZarrFormat: format, Shape: []uint64{2}, Type: types[created]}
+					if created == "bytes" {
+						spec = ArraySpec{ZarrFormat: format, Shape: []uint64{2}, DataType: created}
+					}
+					a, err := CreateArray(ctx, NewMemoryStore(), "a", spec, nil)
+					if err != nil {
+						t.Fatalf("zarr_format %d, %s: %v", format, created, err)
+					}
+					d, err := FromValues([]uint64{2}, types[given], values[given])
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := a.Write(ctx, []uint64{0}, d); err != nil {
+						t.Errorf("zarr_format %d: array created as %s (now %s), data of %s: %v", format, created, a.DataType().Name, given, err)
+						continue
+					}
+					got, err := a.ReadAll(ctx)
+					if err != nil || !bytes.Equal(got.Data, d.Data) || !slices.Equal(got.Strings, d.Strings) {
+						t.Errorf("zarr_format %d, %s data in a %s array: read %v, %v", format, given, created, got, err)
+					}
+				}
+			}
+		}
+	}
+	// Other types stay apart.
+	other, _ := ParseDataTypeJSON(json.RawMessage(`{"name": "structured", "configuration": {"fields": [["a", "int16"], ["c", "float64"]]}}`))
+	for _, c := range [][2]DataType{
+		{types["bytes"], MustDataType("string")},
+		{types["struct"], other},
+		{types["variable_length_bytes"], NullTerminatedBytes(2)},
+	} {
+		if c[0].Equal(c[1]) {
+			t.Errorf("%s and %s are equal", c[0].Name, c[1].Name)
+		}
+	}
+}
