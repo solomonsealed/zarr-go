@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -298,5 +300,68 @@ func TestBareNonFiniteMetadata(t *testing.T) {
 	must(t, a.Set(ctx, data))
 	if chunk, _, _ := s.Get(ctx, "a/0", ByteRange{}); hex.EncodeToString(chunk) != "000000000000f87f000000000000f87f" {
 		t.Errorf("stored %x", chunk)
+	}
+}
+
+// zarr-python 2 stored integer fill values for variable-length strings (0
+// when none was given). zarr-python 3.4.2 opens such arrays in both
+// formats, reads the integer as its decimal text and writes that text back
+// (#84).
+func TestStringIntegerFill(t *testing.T) {
+	ctx := context.Background()
+	short := func(s string) string {
+		if len(s) > 30 {
+			return fmt.Sprintf("%d digits", len(s))
+		}
+		return s
+	}
+	for _, c := range []struct{ name, key, doc string }{
+		{"v2", "s/.zarray", `{"chunks":[2],"compressor":null,"dtype":"|O","fill_value":0,"filters":[{"id":"vlen-utf8"}],"order":"C","shape":[2],"zarr_format":2}`},
+		{"v3", "s/zarr.json", `{"shape":[2],"data_type":"string","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"vlen-utf8","configuration":{}}],"attributes":{},"zarr_format":3,"node_type":"array"}`},
+	} {
+		store := NewMemoryStore()
+		if err := store.Set(ctx, c.key, []byte(c.doc)); err != nil {
+			t.Fatal(err)
+		}
+		a, err := OpenArray(ctx, store, "s", nil)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		got, err := a.ReadAll(ctx)
+		if err != nil || !slices.Equal(got.Strings, []string{"0", "0"}) {
+			t.Errorf("%s: read %q, %v; want [0 0]", c.name, got.Strings, err)
+		}
+		if err := a.Resize(ctx, []uint64{3}); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		doc, _, _ := store.Get(ctx, c.key, ByteRange{})
+		if !strings.Contains(string(doc), `"fill_value": "0"`) {
+			t.Errorf("%s: written back as\n%s", c.name, doc)
+		}
+	}
+	for in, want := range map[string]string{
+		`0`: "0", `-0`: "0", `7`: "7", `-3`: "-3", ` 5`: "5", `"x"`: "x",
+		`12345678901234567890123`: "12345678901234567890123",
+
+		strings.Repeat("9", 4300): strings.Repeat("9", 4300),
+		// Python refuses integers of more than 4300 digits.
+		strings.Repeat("9", 4301): "",
+
+		// zarr-python reads floats and booleans through Python's str
+		// too ("1.5", "100.0", "nan", "True"). No writer is known to
+		// store them, so they stay refused.
+		`1.5`: "", `0.0`: "", `1e2`: "", `NaN`: "", `true`: "",
+		`[1]`: "", `{}`: "", `-`: "", `01`: "",
+	} {
+		f, err := parseFillValue(json.RawMessage(in), MustDataType("string"))
+		switch {
+		case want == "" && err == nil:
+			t.Errorf("%s: accepted as %q", short(in), short(f.str))
+		case want != "" && err != nil:
+			t.Errorf("%s: refused", short(in))
+		case f.str != want:
+			t.Errorf("%s: read as %q, want %q", short(in), short(f.str), short(want))
+		}
 	}
 }
