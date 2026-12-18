@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -231,10 +232,11 @@ type pipeline struct {
 // buildPipeline instantiates and orders codecs for chunks described by in.
 // For Zarr v2 (v2 true), names are numcodecs ids and the bytes codec is
 // implied; array codecs after bytes codecs work on the bytes reinterpreted
-// as the current data type, as numcodecs does.
+// as the current data type, as numcodecs does (see filterOnBytes).
 func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) {
 	p := &pipeline{}
 	cur := in
+	big := false // the byte order of the bytes after the implied bytes codec
 	for _, s := range specs {
 		c, err := newCodec(s, cur, v2)
 		if err != nil {
@@ -243,7 +245,16 @@ func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) 
 		switch c := c.(type) {
 		case ArrayToArrayCodec:
 			if p.ab != nil {
-				return nil, fmt.Errorf("zarr: array-to-array codec %q after the array-to-bytes codec", s.Name)
+				if _, implied := p.ab.(*bytesCodec); !v2 || !implied || len(p.bb) == 0 {
+					return nil, fmt.Errorf("zarr: array-to-array codec %q after the array-to-bytes codec", s.Name)
+				}
+				f, next, err := newFilterOnBytes(c, cur, big)
+				if err != nil {
+					return nil, fmt.Errorf("zarr: codec %q after a bytes-to-bytes codec: %w", s.Name, err)
+				}
+				p.bb = append(p.bb, f)
+				cur, big = next, f.outBig
+				break
 			}
 			p.aa = append(p.aa, c)
 			if cur, err = c.Resolve(cur); err != nil {
@@ -261,7 +272,8 @@ func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) 
 			if p.ab == nil {
 				// The bytes codec is implied when missing (single-byte
 				// types written by older tools, and Zarr v2).
-				if p.ab, err = newBytesSerializer(cur, v2BigEndian(p.aa, in, v2)); err != nil {
+				big = v2BigEndian(p.aa, in, v2)
+				if p.ab, err = newBytesSerializer(cur, big); err != nil {
 					return nil, err
 				}
 				p.names = append(p.names, "bytes")
@@ -279,6 +291,92 @@ func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) 
 		p.names = append(p.names, "bytes")
 	}
 	return p, nil
+}
+
+// filterOnBytes runs a Zarr v2 array filter that follows a bytes filter
+// (delta after shuffle) as numcodecs does: on the bytes taken as a flat
+// array of the data type the filters before it produced, in their byte
+// order. Its output is serialized the same way, in the byte order of its
+// output data type. Filters that change the number of elements
+// (packbits) are refused there, as decoding could not tell how many to
+// produce.
+type filterOnBytes struct {
+	codec         ArrayToArrayCodec
+	in, out       DataType
+	inBig, outBig bool
+}
+
+// newFilterOnBytes wraps codec c, built for chunks described by cur whose
+// bytes have the byte order big. It also returns the spec of its output.
+func newFilterOnBytes(c ArrayToArrayCodec, cur ChunkSpec, big bool) (*filterOnBytes, ChunkSpec, error) {
+	if cur.DataType.Variable() || cur.DataType.Size == 0 {
+		return nil, cur, fmt.Errorf("cannot take the bytes as %s data", cur.DataType.Name)
+	}
+	in := ChunkSpec{Shape: []uint64{3}, DataType: cur.DataType, bigEndian: big, v2: true}
+	out, err := c.Resolve(in)
+	if err != nil {
+		return nil, cur, err
+	}
+	if !slices.Equal(out.Shape, in.Shape) || out.DataType.Variable() || out.DataType.Size == 0 {
+		return nil, cur, fmt.Errorf("its output is not one fixed-size element per input element")
+	}
+	f := &filterOnBytes{codec: c, in: cur.DataType, out: out.DataType, inBig: big, outBig: big}
+	if bo, ok := c.(byteOrderer); ok {
+		if b, known := bo.outputBigEndian(); known {
+			f.outBig = b
+		}
+	}
+	next := cur
+	next.DataType, next.bigEndian, next.FillValue = f.out, f.outBig, nil
+	return f, next, nil
+}
+
+// spec describes n elements entering the filter.
+func (f *filterOnBytes) spec(n int) ChunkSpec {
+	return ChunkSpec{Shape: []uint64{uint64(n)}, DataType: f.in, bigEndian: f.inBig, v2: true}
+}
+
+func (f *filterOnBytes) Encode(b []byte) ([]byte, error) {
+	if len(b)%f.in.Size != 0 {
+		return nil, fmt.Errorf("zarr: %d bytes are not whole %s elements", len(b), f.in.Name)
+	}
+	in := f.spec(len(b) / f.in.Size)
+	if f.inBig {
+		b = byteSwap(f.in, b)
+	}
+	out, err := f.codec.Encode(context.Background(), &NDArray{Shape: in.Shape, DataType: f.in, Data: b}, in)
+	if err != nil {
+		return nil, err
+	}
+	if len(out.Data) != len(b)/f.in.Size*f.out.Size {
+		return nil, fmt.Errorf("zarr: filter encoded %d bytes, expected %d", len(out.Data), len(b)/f.in.Size*f.out.Size)
+	}
+	if f.outBig {
+		return byteSwap(f.out, out.Data), nil
+	}
+	return out.Data, nil
+}
+
+func (f *filterOnBytes) Decode(b []byte) ([]byte, error) {
+	if len(b)%f.out.Size != 0 {
+		return nil, fmt.Errorf("zarr: %d bytes are not whole %s elements", len(b), f.out.Name)
+	}
+	n := len(b) / f.out.Size
+	data := slices.Clone(b) // b may be a stored value
+	if f.outBig {
+		swapInPlace(f.out, data)
+	}
+	a, err := f.codec.Decode(context.Background(), &NDArray{Shape: []uint64{uint64(n)}, DataType: f.out, Data: data}, f.spec(n))
+	if err != nil {
+		return nil, err
+	}
+	if len(a.Data) != n*f.in.Size {
+		return nil, fmt.Errorf("zarr: filter decoded %d bytes, expected %d", len(a.Data), n*f.in.Size)
+	}
+	if f.inBig {
+		return byteSwap(f.in, a.Data), nil
+	}
+	return a.Data, nil
 }
 
 // byteOrderer is implemented by Zarr v2 filters whose output data type

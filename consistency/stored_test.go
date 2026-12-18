@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -309,6 +310,54 @@ func (h *harness) setAttributes(attrs map[string]any) {
 		t.Fatalf("set attributes: python %v; go %v", pyErr, goErr)
 	}
 	h.compareStores("after setting attributes")
+}
+
+// TestV2FilterOrderRecording reads the store zarr-python 3.4.1 with
+// numcodecs 0.17.1 wrote in testdata/v2-filter-order, a Zarr v2 array
+// whose filters put shuffle before delta (#85), and writes the same array
+// with Go: the same values, documents and chunks, byte for byte. It was
+// written with
+//
+//	a = zarr.create_array("sd", shape=(8,), chunks=(4,), dtype="<i4", zarr_format=2,
+//	                      filters=[numcodecs.Shuffle(elementsize=4), numcodecs.Delta(dtype="<i4")],
+//	                      compressors=None, fill_value=0)
+//	a[:] = np.arange(8, dtype="<i4") * 1000
+//
+// TestCodecsV2 compares the same filters with zarr-python live.
+func TestV2FilterOrderRecording(t *testing.T) {
+	ctx := context.Background()
+	py := zarr.NewLocalStoreReadOnly("testdata/v2-filter-order")
+	a, err := zarr.OpenArray(ctx, py, "sd", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := a.ReadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vals, _ := all.Values(); !slices.Equal(vals.([]int32), []int32{0, 1000, 2000, 3000, 4000, 5000, 6000, 7000}) {
+		t.Errorf("read %v", vals)
+	}
+	m := a.Metadata()
+	zarray, _ := m.Document()
+	zattrs, _ := m.AttributesDocument()
+	goStore := zarr.NewMemoryStore()
+	must(t, goStore.Set(ctx, "sd/.zarray", zarray))
+	g, err := zarr.OpenArray(ctx, goStore, "sd", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t, g.Write(ctx, []uint64{0}, all))
+	must(t, goStore.Set(ctx, "sd/.zattrs", zattrs))
+	for _, key := range []string{"sd/.zarray", "sd/.zattrs", "sd/0", "sd/1"} {
+		want, _, err := py.Get(ctx, key, zarr.ByteRange{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _, _ := goStore.Get(ctx, key, zarr.ByteRange{}); !bytes.Equal(got, want) {
+			t.Errorf("%s: go %q, zarr-python %q", key, got, want)
+		}
+	}
 }
 
 // TestTruncatedShards checks that both implementations refuse shards too

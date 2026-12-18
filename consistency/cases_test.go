@@ -276,6 +276,9 @@ func codecCasesV2() []Case {
 		{name: "bitround", dtype: `"<f4"`, filters: []string{`{"id": "bitround", "keepbits": 4}`}},
 		{name: "categorize", dtype: `"<U3"`, filters: []string{`{"id": "categorize", "labels": ["ab", "c", "xyz"], "dtype": "<U3", "astype": "|u1"}`}},
 		{name: "big-endian-delta", dtype: `">i4"`, filters: []string{`{"id": "delta", "dtype": ">i4"}`}, safe: true},
+		// An array filter after a bytes filter takes its bytes as its
+		// dtype (#85).
+		{name: "shuffle-delta", dtype: `"<i4"`, filters: []string{`{"id": "shuffle", "elementsize": 4}`, `{"id": "delta", "dtype": "<i4"}`}, safe: true},
 		{name: "strings-zlib", dtype: `"|O"`, compressors: []string{`{"id": "zlib", "level": 1}`}},
 	}
 	var out []Case

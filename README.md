@@ -304,6 +304,9 @@ Icechunk repositories.
   not built in; `RegisterCodec` can add them. (numcodecs 0.17.1 and
   zarr-python 3.4.2 refuse to decode `pickle` by default, as it can run
   arbitrary code.)
+- A Zarr v2 array filter after a bytes filter (`delta` after `shuffle`)
+  works on the bytes taken as its data type, as numcodecs does, except
+  `packbits`, which is refused there.
 - Zarr v3 metadata is written back as it was stored, with the changes made
   to it and the normalizations zarr-python 3.4.2 applies to the fill value,
   `μs` time units, rectilinear grids and the `template` chunk key encoding; zarr-python re-renders all of it,
