@@ -316,6 +316,10 @@ Icechunk repositories.
   `"NaN"`. Hex fill values need two digits per byte (`"0x7fc00001"`) and
   are refused for integers and in Zarr v2, and `rN` fill values must have
   exactly N/8 bytes.
+- A `string` fill value stored as an integer, as zarr-python 2 stored them,
+  is read and written back as its decimal text (`0` as `"0"`), as
+  zarr-python 3.4.2 does. One stored as a float or a boolean, which
+  zarr-python reads through Python's `str` (`"1.5"`, `"True"`), is refused.
 - Arrays whose chunk key template gives several chunks the same key
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.

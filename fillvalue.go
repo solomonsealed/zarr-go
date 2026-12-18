@@ -122,10 +122,17 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 		}
 	case KindString:
 		var s string
-		if json.Unmarshal(raw, &s) != nil {
-			return bad()
+		if json.Unmarshal(raw, &s) == nil {
+			return fillValue{str: s}, nil
 		}
-		return fillValue{str: s}, nil
+		// zarr-python 2 stored integer fill values for variable-length
+		// strings (0 when none was given). zarr-python 3.4.2 reads an
+		// integer as its decimal text, in both formats, and writes that
+		// text back (check_vlen_string_json_scalar).
+		if n, ok := pythonIntText(raw); ok {
+			return fillValue{str: n}, nil
+		}
+		return bad()
 	case KindBytes:
 		b, ok := parseBytesFill(raw)
 		if !ok {
@@ -155,6 +162,27 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 		copy(out, b)
 	}
 	return fillValue{fixed: out}, nil
+}
+
+// pythonIntText returns the text Python's str gives a JSON number written
+// without a fraction or an exponent, which Python's json reads as an int:
+// the number as written, but "0" for "-0". Python refuses integers of more
+// than 4300 digits (sys.int_info.default_max_str_digits).
+func pythonIntText(raw json.RawMessage) (string, bool) {
+	s := strings.TrimSpace(string(raw))
+	digits := strings.TrimPrefix(s, "-")
+	if digits == "" || len(digits) > 4300 || len(digits) > 1 && digits[0] == '0' {
+		return "", false
+	}
+	for _, c := range []byte(digits) {
+		if c < '0' || c > '9' {
+			return "", false
+		}
+	}
+	if digits == "0" {
+		return "0", true
+	}
+	return s, true
 }
 
 // parseBytesFill accepts base64 strings (zarr-python) and integer lists

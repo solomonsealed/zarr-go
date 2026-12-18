@@ -145,6 +145,12 @@ func storedCases() []storedCase {
 		v2("v2-dtype-generic-scale", v2Doc(`[5]`, `[2]`, `"<m8[2generic]"`, `null`, ``)),
 		v2("v2-dtype-big-scaled", v2Doc(`[5]`, `[2]`, `">M8[2s]"`, `null`, ``)),
 		v2("v2-extra-key", v2Doc(`[5]`, `[2]`, `"<i4"`, `0`, `, "extra": 1`)),
+		// Variable-length strings with an integer fill value, as
+		// zarr-python 2 stored them (0 when none was given): read and
+		// written back as its decimal text (#84).
+		v2("v2-string-fill-int", `{"zarr_format": 2, "shape": [5], "chunks": [2], "dtype": "|O", "fill_value": 0, "order": "C", "filters": [{"id": "vlen-utf8"}], "compressor": null}`),
+		v2("v2-string-fill-int-negative", `{"zarr_format": 2, "shape": [5], "chunks": [2], "dtype": "|O", "fill_value": -12, "order": "C", "filters": [{"id": "vlen-utf8"}], "compressor": null}`),
+		v3("v3-string-fill-int", v3Doc(`[5]`, `"string"`, regular(`[2]`), `0`, `[{"name": "vlen-utf8", "configuration": {}}]`, ``)),
 		{name: "v2-zstd", compressed: true, docs: map[string]string{".zarray": `{"zarr_format": 2, "shape": [5], "chunks": [2], "dtype": "<f4", "fill_value": 0, "order": "C", "filters": null, "compressor": {"id": "zstd", "level": 1}}`}},
 		v3("v3-dtype-μs", v3Doc(`[5]`, `{"name": "numpy.datetime64", "configuration": {"unit": "μs", "scale_factor": 3}}`, regular(`[2]`), `"NaT"`, bytesLE, ``)),
 		v3("v3-dtype-generic-scale", v3Doc(`[5]`, `{"name": "numpy.timedelta64", "configuration": {"unit": "generic", "scale_factor": 2}}`, regular(`[2]`), `"NaT"`, bytesLE, ``)),
