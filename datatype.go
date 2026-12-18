@@ -81,9 +81,11 @@ func (d DataType) Variable() bool { return d.Kind == KindString || d.Kind == Kin
 
 func (d DataType) String() string { return d.Name }
 
-// Equal reports whether two data types are the same.
+// Equal reports whether two data types are the same. The two names of
+// one type ("bytes" and "variable_length_bytes", "struct" and the legacy
+// "structured") are the same type.
 func (d DataType) Equal(o DataType) bool {
-	if d.Name != o.Name || d.Size != o.Size || d.Unit != o.Unit || d.ScaleFactor != o.ScaleFactor || len(d.Fields) != len(o.Fields) {
+	if canonicalName(d.Name) != canonicalName(o.Name) || d.Size != o.Size || d.Unit != o.Unit || d.ScaleFactor != o.ScaleFactor || len(d.Fields) != len(o.Fields) {
 		return false
 	}
 	for i := range d.Fields {
@@ -92,6 +94,19 @@ func (d DataType) Equal(o DataType) bool {
 		}
 	}
 	return true
+}
+
+// canonicalName returns the name of the type a data type name spells: an
+// array created as "bytes" is stored, and reopened, as
+// "variable_length_bytes", and "structured" is the legacy name of "struct".
+func canonicalName(name string) string {
+	switch name {
+	case "bytes":
+		return "variable_length_bytes"
+	case "structured":
+		return "struct"
+	}
+	return name
 }
 
 // floatFormat returns the conversion rules of a narrow float type (or of
