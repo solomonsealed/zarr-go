@@ -626,6 +626,8 @@ var decodeSpecs = []ArraySpec{
 	{ZarrFormat: 2, Shape: []uint64{6, 5}, ChunkShape: []uint64{4, 3}, DataType: ">i8", Order: "F", Compressors: []CodecSpec{Codec("zlib", nil)}},
 	{Shape: []uint64{6, 5}, ChunkShape: []uint64{4, 3}, DataType: "bool", Compressors: []CodecSpec{Blosc("blosclz", 9, "bitshuffle")}},
 	{Shape: []uint64{6, 5}, ChunkShape: []uint64{2, 3}, ShardShape: []uint64{4, 6}, DataType: "int16", Compressors: []CodecSpec{Codec("numcodecs.lz4", nil)}},
+	{ZarrFormat: 2, Shape: []uint64{6, 5}, ChunkShape: []uint64{4, 3}, DataType: "<i4", Filters: []CodecSpec{Codec("shuffle", map[string]any{"elementsize": 4}),
+		Codec("delta", map[string]any{"dtype": "<i4", "astype": ">i2"})}, Compressors: []CodecSpec{Codec("zlib", nil)}},
 }
 
 // fuzzChunks serves one chunk's bytes for every chunk and keeps writes.

@@ -6,6 +6,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -359,6 +360,102 @@ func BenchmarkCompressors(b *testing.B) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// A Zarr v2 array filter after a bytes filter works on the bytes as
+// numcodecs leaves them (#85): Delta views Shuffle's output as its dtype.
+// The chunks are those zarr-python 3.4.1 with numcodecs 0.17.1 writes for
+// the same arrays (consistency/testdata/v2-filter-order holds the first).
+func TestV2BytesFilterBeforeArrayFilter(t *testing.T) {
+	ctx := context.Background()
+	shuffle := func(n int) string { return fmt.Sprintf(`{"id":"shuffle","elementsize":%d}`, n) }
+	for _, c := range []struct {
+		name, dtype, filters string
+		values               []float64 // written
+		read                 []float64 // read back (lossy filters)
+		chunks               [2]string // in hex
+	}{
+		{"shuffle-delta", `"<i4"`, shuffle(4) + `,{"id":"delta","dtype":"<i4","astype":"<i4"}`,
+			[]float64{0, 1000, 2000, 3000, 4000, 5000, 6000, 7000}, nil,
+			[2]string{"00e8d0b8001b365200fdf8f400000000", "a08870586f8aa6c2f1ece8e400000000"}},
+		{"big-endian", `">i4"`, shuffle(4) + `,{"id":"delta","dtype":">i4","astype":">i4"}`,
+			[]float64{0, 1000, 2000, 3000, 4000, 5000, 6000, 7000}, nil,
+			[2]string{"00000000000000000003070b00e5c9ad", "00000000000000000f13171b9175593d"}},
+		{"shuffle-delta-shuffle", `"<i4"`, shuffle(4) + `,{"id":"delta","dtype":"<i4","astype":"<i4"},` + shuffle(4),
+			[]float64{0, 1000, 2000, 3000, 4000, 5000, 6000, 7000}, nil,
+			[2]string{"00000000e81bfd00d036f800b852f400", "a06ff100888aec0070a6e80058c2e400"}},
+		// FixedScaleOffset rounds the shuffled bytes taken as float64s.
+		{"shuffle-astype-fixedscaleoffset", `"<f8"`, shuffle(8) + `,{"id":"astype","encode_dtype":"<f8","decode_dtype":"<f8"},{"id":"fixedscaleoffset","scale":1,"offset":0,"dtype":"<f8","astype":"<f8"}`,
+			[]float64{0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5}, []float64{0, 0, 0, 0, 0, math.Copysign(0, -1), 2, 2},
+			[2]string{strings.Repeat("00", 32), strings.Repeat("00", 29) + "804040"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := `{"shape":[8],"chunks":[4],"dtype":` + c.dtype + `,"fill_value":0,"order":"C","filters":[` + c.filters + `],"dimension_separator":".","compressor":null,"zarr_format":2}`
+			// Writing gives zarr-python's chunks.
+			store := NewMemoryStore()
+			must(t, store.Set(ctx, "a/.zarray", []byte(doc)))
+			a, err := OpenArray(ctx, store, "a", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := FromValues([]uint64{8}, a.DataType(), c.values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			must(t, a.Write(ctx, []uint64{0}, data))
+			for i, want := range c.chunks {
+				got, _, _ := store.Get(ctx, fmt.Sprintf("a/%d", i), ByteRange{})
+				if hex.EncodeToString(got) != want {
+					t.Errorf("chunk %d: %x, want %s", i, got, want)
+				}
+			}
+			// Reading zarr-python's chunks gives its values.
+			py := NewMemoryStore()
+			must(t, py.Set(ctx, "a/.zarray", []byte(doc)))
+			for i, h := range c.chunks {
+				b, _ := hex.DecodeString(h)
+				must(t, py.Set(ctx, fmt.Sprintf("a/%d", i), b))
+			}
+			pa, err := OpenArray(ctx, py, "a", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := c.read
+			if read == nil {
+				read = c.values
+			}
+			got, err := pa.ReadAll(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vals, _ := got.Values()
+			if fmt.Sprint(vals) != fmt.Sprint(read) {
+				t.Errorf("read %v, want %v", vals, read)
+			}
+		})
+	}
+}
+
+// Array filters after the array-to-bytes codec stay refused in Zarr v3,
+// and in Zarr v2 for filters that change the number of elements.
+func TestArrayFilterAfterBytesRefused(t *testing.T) {
+	ctx := context.Background()
+	for name, doc := range map[string]string{
+		"v3 transpose after bytes":  `{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default"},"fill_value":0,"codecs":[{"name":"bytes"},{"name":"transpose","configuration":{"order":[1,0]}}]}`,
+		"v2 packbits after shuffle": `{"zarr_format":2,"shape":[8],"chunks":[8],"dtype":"|b1","fill_value":false,"order":"C","filters":[{"id":"shuffle","elementsize":1},{"id":"packbits"}],"compressor":null}`,
+	} {
+		store := NewMemoryStore()
+		key := "a/zarr.json"
+		if strings.Contains(doc, `"zarr_format":2`) {
+			key = "a/.zarray"
+		}
+		must(t, store.Set(ctx, key, []byte(doc)))
+		if _, err := OpenArray(ctx, store, "a", nil); err == nil {
+			t.Errorf("%s: opened", name)
+		} else {
+			t.Logf("%s: %v", name, err)
 		}
 	}
 }
