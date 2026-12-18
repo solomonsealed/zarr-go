@@ -165,7 +165,9 @@ func writeTemp(name string, value []byte) (string, error) {
 }
 
 // Delete removes a key; deleting a directory removes everything below it,
-// as zarr-python's LocalStore does.
+// as zarr-python's LocalStore does. A key below a file is missing, as Get
+// reads it, so deleting it is not an error (zarr-python 3.4.1's LocalStore
+// raises NotADirectoryError there).
 func (s *LocalStore) Delete(_ context.Context, key string) error {
 	if s.readOnly {
 		return ErrReadOnly
@@ -175,7 +177,7 @@ func (s *LocalStore) Delete(_ context.Context, key string) error {
 		return err
 	}
 	fi, err := os.Stat(name)
-	if errors.Is(err, fs.ErrNotExist) {
+	if missingPath(err) {
 		return nil
 	}
 	if err != nil {
@@ -184,7 +186,7 @@ func (s *LocalStore) Delete(_ context.Context, key string) error {
 	if fi.IsDir() {
 		return os.RemoveAll(name)
 	}
-	if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := os.Remove(name); err != nil && !missingPath(err) {
 		return err
 	}
 	return nil

@@ -52,6 +52,7 @@ func storeContract(t *testing.T, s Store) {
 	checkOutside(t, s, "a/c/0/1", 10)
 	checkOutside(t, s, "b/x", 0)
 	checkBelowValue(t, s, "a/c/0/1")
+	checkDeleteBelowValue(t, ws, "a/c/0/1", "0123456789")
 	if ls, ok := s.(ListableStore); ok {
 		keys, err := ls.List(ctx, "a/")
 		if err != nil || !slices.Equal(keys, []string{"a/c/0/1", "a/zarr.json"}) {
@@ -168,7 +169,43 @@ func checkBelowValue(t *testing.T, s Store, key string) {
 	}
 }
 
+// checkDeleteBelowValue checks that deleting keys below the value at key,
+// which are missing, is not an error and keeps the value (#87).
+func checkDeleteBelowValue(t *testing.T, s WritableStore, key, value string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, k := range []string{key + "/zarr.json", key + "/c/0"} {
+		if err := s.Delete(ctx, k); err != nil {
+			t.Errorf("Delete(%q) below a value: %v", k, err)
+		}
+	}
+	if got, ok, err := s.Get(ctx, key, ByteRange{}); !ok || err != nil || string(got) != value {
+		t.Errorf("after deleting below it, Get(%q) = %q, %v, %v", key, got, ok, err)
+	}
+}
+
 func TestMemoryStore(t *testing.T) { storeContract(t, NewMemoryStore()) }
+
+// WritableStore.Delete's contract is that deleting a missing key is not an
+// error, and LocalStore reads a key below a file as missing (#87).
+func TestLocalStoreDeleteBelowFile(t *testing.T) {
+	ctx := context.Background()
+	s := NewLocalStore(t.TempDir())
+	if err := s.Set(ctx, "a", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.Get(ctx, "a/b", ByteRange{}); ok || err != nil {
+		t.Fatalf("Get(a/b) = %v, %v; want missing", ok, err)
+	}
+	for _, k := range []string{"a/b", "a/b/c"} {
+		if err := s.Delete(ctx, k); err != nil {
+			t.Errorf("Delete of the missing key %s: %v", k, err)
+		}
+	}
+	if got, ok, err := s.Get(ctx, "a", ByteRange{}); !ok || err != nil || string(got) != "x" {
+		t.Errorf("Get(a) = %q, %v, %v", got, ok, err)
+	}
+}
 
 func TestLocalStore(t *testing.T) {
 	dir := t.TempDir()

@@ -42,6 +42,16 @@ func storeContract(t *testing.T, s zarr.Store) {
 			t.Errorf("Get(%v) = %q, %v, %v", tc.r, got, ok, err)
 		}
 	}
+	// Keys below a value are missing, and deleting a missing key is not
+	// an error (zarr#87).
+	for _, k := range []string{"a/c/0/1/zarr.json", "a/c/0/1/c/0"} {
+		if err := ws.Delete(ctx, k); err != nil {
+			t.Errorf("Delete(%q) below a value: %v", k, err)
+		}
+	}
+	if got, ok, err := s.Get(ctx, "a/c/0/1", zarr.ByteRange{}); !ok || err != nil || string(got) != "0123456789" {
+		t.Errorf("after deleting below it, Get = %q, %v, %v", got, ok, err)
+	}
 	ls := s.(zarr.ListableStore)
 	keys, err := ls.List(ctx, "a/")
 	if err != nil || !slices.Equal(keys, []string{"a/c/0/1", "a/zarr.json"}) {
