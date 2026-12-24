@@ -162,12 +162,27 @@ type numcodecsFilter struct {
 	requireFloat   bool
 }
 
+// realNumbers reports whether elements of dt are single real numbers, which
+// readNumeric and writeNumeric handle: not complex numbers, strings, raw
+// bytes or structs.
+func realNumbers(dt DataType) bool {
+	switch dt.Kind {
+	case KindBool, KindInt, KindUint, KindFloat, KindDatetime, KindTimedelta:
+		return true
+	}
+	return false
+}
+
 func (f *numcodecsFilter) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	if f.requireFloat && in.DataType.Kind != KindFloat {
 		return in, fmt.Errorf("needs floating-point data, not %s", in.DataType.Name)
 	}
-	if in.DataType.Variable() {
-		return in, fmt.Errorf("does not support %s data", in.DataType.Name)
+	// The filters read each element as one real number. Of anything else
+	// they would read the first eight bytes, or panic on a wider element.
+	for _, dt := range []DataType{in.DataType, f.astype} {
+		if !realNumbers(dt) {
+			return in, fmt.Errorf("does not support %s data", dt.Name)
+		}
 	}
 	out := in
 	out.DataType = f.astype

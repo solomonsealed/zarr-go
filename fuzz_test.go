@@ -848,6 +848,11 @@ func FuzzParseMetadata(f *testing.F) {
 	for _, d := range metadataSeeds() {
 		f.Add(d)
 	}
+	// Filters that compute on numbers, over data that is not one real
+	// number per element.
+	for _, dtype := range []string{`"<c16"`, `"<U4"`, `[["a","<i8"],["b","<f8"]]`} {
+		f.Add([]byte(`{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":` + dtype + `,"compressor":null,"fill_value":null,"order":"C","filters":[{"id":"delta"}]}`))
+	}
 	f.Fuzz(func(t *testing.T, doc []byte) {
 		if bigElement.Match(doc) {
 			return

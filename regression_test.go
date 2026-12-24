@@ -195,6 +195,45 @@ func TestChunkSizeHeadersAreBounded(t *testing.T) {
 	}
 }
 
+// The numcodecs filters that compute on elements refuse data that is not one
+// real number per element. A delta filter on complex128 data used to panic
+// while the array was opened, and on complex64 it summed the bit patterns.
+func TestNumericFiltersRefuseOtherData(t *testing.T) {
+	v2 := func(dtype, filter string) string {
+		return `{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":` + dtype + `,"compressor":null,"fill_value":null,"order":"C","filters":[` + filter + `]}`
+	}
+	v3 := func(dtype, codec string) string {
+		return `{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"` + dtype + `","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4]}},` +
+			`"chunk_key_encoding":{"name":"default"},"fill_value":[0,0],"codecs":[` + codec + `,{"name":"bytes","configuration":{"endian":"little"}}]}`
+	}
+	for name, doc := range map[string]string{
+		"delta on complex128":            v2(`"<c16"`, `{"id":"delta","dtype":"<c16"}`),
+		"delta on complex64":             v2(`"<c8"`, `{"id":"delta","dtype":"<c8"}`),
+		"delta on fixed-length strings":  v2(`"<U4"`, `{"id":"delta","dtype":"<U4"}`),
+		"delta on fixed-length bytes":    v2(`"|S9"`, `{"id":"delta","dtype":"|S9"}`),
+		"delta on a struct":              v2(`[["a","<i8"],["b","<f8"]]`, `{"id":"delta","dtype":"|V16"}`),
+		"delta to complex128":            v2(`"<f8"`, `{"id":"delta","dtype":"<f8","astype":"<c16"}`),
+		"fixedscaleoffset on complex128": v2(`"<c16"`, `{"id":"fixedscaleoffset","offset":0,"scale":1,"dtype":"<c16","astype":"<i8"}`),
+		"astype on complex128":           v2(`"<c16"`, `{"id":"astype","encode_dtype":"<f8","decode_dtype":"<c16"}`),
+		"v3 delta on complex128":         v3("complex128", `{"name":"numcodecs.delta","configuration":{"dtype":"<c16"}}`),
+	} {
+		_, err := NewArray([]byte(doc), &mapChunks{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "does not support") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// The same filters on real numbers still open.
+	for name, doc := range map[string]string{
+		"delta on int32":      v2(`"<i4"`, `{"id":"delta","dtype":"<i4"}`),
+		"delta on datetime64": v2(`"<M8[s]"`, `{"id":"delta","dtype":"<M8[s]"}`),
+		"astype on float64":   v2(`"<f8"`, `{"id":"astype","encode_dtype":"<f4","decode_dtype":"<f8"}`),
+	} {
+		if _, err := NewArray([]byte(doc), &mapChunks{}, nil); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func zstdFrame(t *testing.T, b []byte) []byte {
 	t.Helper()
 	z, err := zstdBytes(b, 19, true)
