@@ -30,7 +30,8 @@ var fillTypes = []DataType{
 
 // FuzzFillValue parses fill values: one that parses is written back as a
 // fill value that parses to the same bits (Zarr v3), or to the same value
-// with any NaN made the canonical one (Zarr v2, which has no other).
+// with a float or complex NaN made the canonical one (Zarr v2, which
+// writes those as "NaN"; a struct is base64 there and keeps its bits).
 func FuzzFillValue(f *testing.F) {
 	for i := range fillTypes {
 		for _, s := range []string{`0`, `-1`, `1.5`, `"NaN"`, `"-Infinity"`, `"0x7fc00001"`, `"0xffff"`, `"NaT"`,
@@ -68,30 +69,21 @@ func FuzzFillValue(f *testing.F) {
 	})
 }
 
-// canonicalNaNs returns f with each float NaN (struct fields included)
-// replaced by the canonical NaN, keeping its sign.
+// canonicalNaNs returns a float or complex f with each NaN replaced by the
+// canonical NaN, as writing it for Zarr v2 as "NaN" does. A struct is left
+// as it is, NaN fields included: Zarr v2 writes it as the base64 of its
+// bytes, which zarr-python 3.4.1 does too and reads back bit for bit.
 func canonicalNaNs(d DataType, f fillValue) fillValue {
-	if f.fixed == nil {
+	if f.fixed == nil || d.Kind != KindFloat && d.Kind != KindComplex {
 		return f
 	}
 	out := fillValue{fixed: bytes.Clone(f.fixed), str: f.str}
-	var walk func(d DataType, b []byte)
-	walk = func(d DataType, b []byte) {
-		switch d.Kind {
-		case KindFloat, KindComplex:
-			size := d.componentSize()
-			for o := 0; o+size <= len(b); o += size {
-				if isNaNBits(d, getUint(b[o:], size)) {
-					putUint(b[o:o+size], canonicalNaN(d))
-				}
-			}
-		case KindStruct:
-			for _, fl := range d.Fields {
-				walk(fl.Type, b[fl.Offset:fl.Offset+fl.Type.Size])
-			}
+	size := d.componentSize()
+	for o := 0; o+size <= len(out.fixed); o += size {
+		if isNaNBits(d, getUint(out.fixed[o:], size)) {
+			putUint(out.fixed[o:o+size], canonicalNaN(d))
 		}
 	}
-	walk(d, out.fixed)
 	return out
 }
 

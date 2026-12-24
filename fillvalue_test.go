@@ -201,6 +201,41 @@ func TestNaNFillKept(t *testing.T) {
 	}
 }
 
+// TestStructNaNFillKept checks that a Zarr v2 struct fill value keeps the
+// bits of a NaN field (#97): it is stored as the base64 of the struct's
+// bytes, which zarr-python 3.4.1 writes and reads bit for bit. A float
+// fill value has only "NaN" in Zarr v2.
+func TestStructNaNFillKept(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	// As zarr-python writes it for the fill value (19923, NaN), the NaN
+	// being 0x7fbdd334.
+	doc := `{"shape": [3], "chunks": [3], "dtype": [["a", "<i2"], ["b", "<f4"]], "fill_value": "0000071/",
+		"order": "C", "filters": null, "dimension_separator": ".", "compressor": null, "zarr_format": 2}`
+	st.Set(ctx, "a/.zarray", []byte(doc))
+	a, err := OpenArray(ctx, st, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same fill value given from Go is written as the same text.
+	b, err := CreateArray(ctx, st, "b", ArraySpec{ZarrFormat: 2, Shape: []uint64{3}, Type: a.DataType(), FillValue: json.RawMessage(`"0000071/"`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written, _ := b.Metadata().Document(); !strings.Contains(string(written), `"fill_value": "0000071/"`) {
+		t.Errorf("b:\n%s", written)
+	}
+	for _, arr := range []*Array{a, b} {
+		got, err := arr.ReadAll(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := strings.Repeat("d34d34d3bd7f", 3); hex.EncodeToString(got.Data) != want {
+			t.Errorf("%s: missing chunks read % x", arr.Path(), got.Data)
+		}
+	}
+}
+
 // Python's json writes non-finite floats bare, and zarr-python 3.4.2 reads
 // them in fill values and codec configurations (#41): fill values as the
 // strings "NaN", "Infinity" and "-Infinity", which both write back, and
