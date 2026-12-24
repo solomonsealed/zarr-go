@@ -159,6 +159,42 @@ func TestShardEmptiedByFilter(t *testing.T) {
 	}
 }
 
+// The fill value goes through a filter as the chunks do. With an integer
+// dtype on float data that is as its bit pattern (#94), so an inner chunk
+// of fill values still equals the filtered fill value and is left out of
+// the shard.
+func TestShardFillThroughFilterDType(t *testing.T) {
+	ctx := context.Background()
+	codecs := []CodecSpec{
+		Codec("numcodecs.astype", map[string]any{"encode_dtype": "<i8", "decode_dtype": "<i4"}),
+		Sharding([]uint64{2}, []CodecSpec{Bytes("")}, nil, "end"),
+	}
+	s := NewMemoryStore()
+	a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{4}, ChunkShape: []uint64{4}, DataType: "float32", FillValue: float32(1.5), Codecs: codecs}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := FromSlice([]uint64{4}, []float32{2.5, 3.5, 1.5, 1.5})
+	if err := a.Set(ctx, data); err != nil {
+		t.Fatal(err)
+	}
+	// One inner chunk of two int64s, the 32-byte index and its checksum.
+	keys := chunkKeys(t, s)
+	if len(keys) != 1 {
+		t.Fatalf("stored %v", keys)
+	}
+	if b, _, _ := s.Get(ctx, keys[0], ByteRange{}); len(b) != 16+32+4 {
+		t.Errorf("shard of %d bytes, want 52", len(b))
+	}
+	got, err := a.ReadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Data, data.Data) {
+		t.Errorf("read % x, want % x", got.Data, data.Data)
+	}
+}
+
 // peakStore counts the Get calls in progress, each of which waits a while
 // so that calls made in parallel overlap.
 type peakStore struct {
