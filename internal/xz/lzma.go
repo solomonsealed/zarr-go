@@ -141,9 +141,10 @@ func readAll(out []byte, r io.Reader, limit int64, hint int) (res []byte, err er
 		}
 		buf := out[len(out):cap(out)]
 		if limit >= 0 {
-			// Ask for at most one byte beyond the limit.
-			if rem := limit - int64(len(out)-start) + 1; int64(len(buf)) > rem {
-				buf = buf[:rem]
+			// Ask for at most one byte beyond the limit, without adding to
+			// the limit: an .xz block header can declare 2^63-1 bytes.
+			if rem := limit - int64(len(out)-start); int64(len(buf))-1 > rem {
+				buf = buf[:rem+1]
 			}
 		}
 		n, rerr := r.Read(buf)
