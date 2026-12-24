@@ -307,6 +307,13 @@ Icechunk repositories.
 - A Zarr v2 array filter after a bytes filter (`delta` after `shuffle`)
   works on the bytes taken as its data type, as numcodecs does, except
   `packbits`, which is refused there.
+- A numcodecs filter (`delta`, `fixedscaleoffset`, `astype`) whose `dtype`
+  is an integer type of another kind than the data computes on the bytes
+  taken as that type, as numcodecs does: `delta` with `"<i4"` on float32
+  data differences the bit patterns, which loses nothing. A float, bool or
+  other `dtype` of another kind than the data is refused; numcodecs loses
+  data through the first two. In Zarr v3, zarr-python 3.4.1 writes the same
+  chunks, but reads float data back as the values of its bit patterns.
 - Zarr v3 metadata is written back as it was stored, with the changes made
   to it and the normalizations zarr-python 3.4.2 applies to the fill value,
   `μs` time units, rectilinear grids and the `template` chunk key encoding; zarr-python re-renders all of it,
