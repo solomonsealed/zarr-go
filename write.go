@@ -67,6 +67,9 @@ func (a *Array) Write(ctx context.Context, start []uint64, data *NDArray) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if data == nil {
+		return fmt.Errorf("zarr: no data to write")
+	}
 	sel, err := a.regionSelection(start, data.Shape)
 	if err != nil {
 		return err
