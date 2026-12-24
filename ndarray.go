@@ -409,17 +409,13 @@ func (n *NDArray) Values() (any, error) {
 }
 
 func utf32String(b []byte) string {
+	// numpy strips trailing NULs only; embedded ones are kept. The text
+	// ends with the code point that holds the last byte that is not zero.
+	end := (len(bytes.TrimRight(b, "\x00")) + 3) &^ 3
 	var sb strings.Builder
-	for j := 0; j+4 <= len(b); j += 4 {
-		r := binary.LittleEndian.Uint32(b[j:])
-		if r == 0 {
-			// numpy strips trailing NULs only; embedded ones are kept.
-			rest := b[j:]
-			if bytes.Count(rest, []byte{0}) == len(rest) {
-				break
-			}
-		}
-		sb.WriteRune(rune(r))
+	sb.Grow(end / 4)
+	for j := 0; j < end && j+4 <= len(b); j += 4 {
+		sb.WriteRune(rune(binary.LittleEndian.Uint32(b[j:])))
 	}
 	return sb.String()
 }
