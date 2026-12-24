@@ -51,6 +51,12 @@ func (o *jsonObject) del(key string) {
 	*o = slices.DeleteFunc(*o, func(m jsonMember) bool { return m.Key == key })
 }
 
+// byteList is a list of bytes that is written as a JSON array of their
+// numbers, as the fill value of a raw type is. It shares the bytes it is
+// made from: an element of r8388608 is a megabyte, and a []any of it would
+// take sixteen.
+type byteList []byte
+
 // MarshalJSON lets jsonObject values be passed to encoding/json too.
 func (o jsonObject) MarshalJSON() ([]byte, error) { return marshalPython(o, -1) }
 
@@ -407,6 +413,28 @@ func writePython(buf *bytes.Buffer, v any, indent, depth int) error {
 			if err := writePython(buf, e, indent, depth+1); err != nil {
 				return err
 			}
+		}
+		newline(depth)
+		buf.WriteByte(']')
+		return nil
+	case byteList:
+		if len(x) == 0 {
+			buf.WriteString("[]")
+			return nil
+		}
+		// The line break and the indentation before each number.
+		pad := ""
+		if indent >= 0 {
+			pad = "\n" + strings.Repeat(" ", indent*(depth+1))
+		}
+		buf.Grow(len(x) * (len(sep) + len(pad) + 3))
+		buf.WriteByte('[')
+		for i, b := range x {
+			if i > 0 {
+				buf.WriteString(sep)
+			}
+			buf.WriteString(pad)
+			buf.Write(strconv.AppendUint(buf.AvailableBuffer(), uint64(b), 10))
 		}
 		newline(depth)
 		buf.WriteByte(']')
