@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -416,19 +417,20 @@ func (p *pipeline) resolve(in ChunkSpec) ([]ChunkSpec, error) {
 }
 
 func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDArray, error) {
-	var err error
+	specs, err := p.resolve(in)
+	if err != nil {
+		return nil, err
+	}
+	var buf [4]int
+	limits := p.decodeLimits(buf[:0], specs[len(p.aa)])
 	// data may be shared (a stored value, a cache entry, part of a
 	// shard); a decompressor's output is not, and need not be copied.
 	owned := false
 	for i := len(p.bb) - 1; i >= 0; i-- {
-		if data, err = p.bb[i].Decode(data); err != nil {
+		if data, err = decodeAtMost(p.bb[i], data, limits[i]); err != nil {
 			return nil, err
 		}
 		owned = decodesOwned(p.bb[i], owned)
-	}
-	specs, err := p.resolve(in)
-	if err != nil {
-		return nil, err
 	}
 	var a *NDArray
 	if bc, ok := p.ab.(*bytesCodec); ok {
@@ -494,6 +496,48 @@ func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte
 		}
 	}
 	return out, nil
+}
+
+// decodeLimits appends to limits, for each bytes-to-bytes codec, the most
+// bytes its Decode may return for a chunk that the array-to-bytes codec
+// reads as last, or -1 where the chunk's shape does not fix that.
+//
+// The first codec decodes to exactly what the array-to-bytes codec wrote. A
+// codec after a checksum or shuffle decodes to that plus a fixed overhead,
+// and one after a compressor to that compressor's output, which no encoder
+// makes much larger than its input: twice the size and 64 KiB allows for
+// base64 and for any container's framing.
+func (p *pipeline) decodeLimits(limits []int, last ChunkSpec) []int {
+	n := -1
+	if sz, ok := p.ab.(interface {
+		encodedSize(ChunkSpec) (int, bool)
+	}); ok {
+		if size, ok := sz.encodedSize(last); ok {
+			n = size
+		}
+	}
+	for _, c := range p.bb {
+		limits = append(limits, n)
+		switch s, ok := c.(EncodedSizer); {
+		case n < 0:
+		case ok:
+			n = s.EncodedSize(n)
+		case n > (math.MaxInt-64<<10)/2:
+			n = -1
+		default:
+			n = 2*n + 64<<10
+		}
+	}
+	return limits
+}
+
+// decodeAtMost decodes in with c, which may return at most max bytes if max
+// is not negative. Codecs that cannot stop early decode all of in.
+func decodeAtMost(c BytesCodec, in []byte, max int) ([]byte, error) {
+	if f, ok := c.(bytesFuncs); ok && max >= 0 && f.decMax != nil {
+		return f.decMax(in, max)
+	}
+	return c.Decode(in)
 }
 
 // encodedSize returns the encoded size of chunks described by in, if it

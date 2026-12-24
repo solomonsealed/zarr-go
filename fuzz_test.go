@@ -710,6 +710,27 @@ var decodeDocs = sync.OnceValue(func() (out [][2][]byte) {
 	return out
 })
 
+// stopsAtChunkSize reports whether every decompressor of p reads no further
+// than the size its chunk has, so that decoding costs what the chunk holds
+// and not what the stored bytes claim.
+func stopsAtChunkSize(p *pipeline) bool {
+	if _, ok := p.ab.(*bytesCodec); !ok || len(p.bb) == 0 {
+		return false
+	}
+	for _, c := range p.bb {
+		switch c := c.(type) {
+		case sizedBytesFuncs:
+		case bytesFuncs:
+			if c.decMax == nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func FuzzDecodeChunk(f *testing.F) {
 	for i, d := range decodeDocs() {
 		f.Add(uint8(i), d[1])
@@ -726,6 +747,21 @@ func FuzzDecodeChunk(f *testing.F) {
 	f.Add(uint8(2), []byte{0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0x00, 0, 0, 0, 0xc0, 3, 0, 0, 0, 1, 0, 0})
 	f.Add(uint8(5), []byte{0, 0, 0, 0x80, 0, 0, 0, 0, 0})
 	f.Add(uint8(7), []byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0})
+	// Chunks that decompress to 8 MiB for the gzip, zlib and bz2 arrays,
+	// whose chunks hold 96 bytes or fewer.
+	zeros := make([]byte, 8<<20)
+	for which, compress := range map[uint8]func() ([]byte, error){
+		3:  func() ([]byte, error) { return gzipBytes(zeros, 1) },
+		9:  func() ([]byte, error) { return zlibBytes(zeros, 1) },
+		14: func() ([]byte, error) { return bz2Compress(zeros, 1) },
+		29: func() ([]byte, error) { return zlibBytes(zeros, 1) },
+	} {
+		bomb, err := compress()
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(which, bomb)
+	}
 	f.Fuzz(func(t *testing.T, which uint8, chunk []byte) {
 		ctx := context.Background()
 		doc := decodeDocs()[int(which)%len(decodeSpecs)][0]
@@ -739,7 +775,10 @@ func FuzzDecodeChunk(f *testing.F) {
 		zeros := make([]uint64, a.NDim())
 		_, spec := a.chunkSpec(zeros)
 		// Not through the pool, which turns panics into errors.
-		a.pipe.decode(ctx, chunk, spec)
+		n := allocated(func() { a.pipe.decode(ctx, chunk, spec) })
+		if stopsAtChunkSize(a.pipe) && n > 8<<20+2*uint64(len(chunk)) {
+			t.Fatalf("decoding a %d-byte chunk of an array with small chunks allocated %d MB", len(chunk), n>>20)
+		}
 		a.ReadChunk(ctx, zeros)
 		sel := make([]DimSelector, a.NDim())
 		for d := range sel {

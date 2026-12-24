@@ -195,6 +195,65 @@ func TestChunkSizeHeadersAreBounded(t *testing.T) {
 	}
 }
 
+// A gzip, zlib or bz2 chunk is read no further than the size its array's
+// chunks have. These decoders used to read whatever the stream held and
+// compare sizes afterwards, so 30 KiB of chunk could allocate 32 MiB.
+func TestDecompressionStopsAtTheChunkSize(t *testing.T) {
+	ctx := context.Background()
+	zeros := make([]byte, 32<<20)
+	for _, c := range []struct {
+		name   string
+		codecs []CodecSpec
+		bomb   func() ([]byte, error)
+	}{
+		{"gzip", []CodecSpec{Gzip(5)}, func() ([]byte, error) { return gzipBytes(zeros, 5) }},
+		{"numcodecs.gzip", []CodecSpec{Codec("numcodecs.gzip", nil)}, func() ([]byte, error) { return gzipBytes(zeros, 5) }},
+		{"numcodecs.zlib", []CodecSpec{Codec("numcodecs.zlib", nil)}, func() ([]byte, error) { return zlibBytes(zeros, 5) }},
+		{"numcodecs.bz2", []CodecSpec{Codec("numcodecs.bz2", nil)}, func() ([]byte, error) { return bz2Compress(zeros, 1) }},
+		{"shuffle, zlib", []CodecSpec{Codec("numcodecs.shuffle", nil), Codec("numcodecs.zlib", nil)}, func() ([]byte, error) { return zlibBytes(zeros, 5) }},
+		{"gzip twice", []CodecSpec{Gzip(5), Gzip(5)}, func() ([]byte, error) {
+			inner, err := gzipBytes(zeros, 5)
+			if err != nil {
+				return nil, err
+			}
+			return gzipBytes(inner, 5)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc, err := ArraySpec{Shape: []uint64{8}, DataType: "uint16", Compressors: c.codecs}.Metadata()
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := NewArray(doc, &mapChunks{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, spec := a.chunkSpec([]uint64{0})
+			bomb, err := c.bomb()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := allocated(func() { _, err = a.pipe.decode(ctx, bomb, spec) }); err == nil || n > 4<<20 {
+				t.Errorf("a %d-byte chunk of %d zeros for 16-byte chunks: %v, %d KiB allocated", len(bomb), len(zeros), err, n>>10)
+			}
+
+			// A chunk of the right size still decodes.
+			want, err := FromSlice(spec.Shape, []uint16{1, 2, 3, 4, 5, 6, 7, 8})
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunk, err := a.pipe.encode(ctx, want, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := a.pipe.decode(ctx, chunk, spec)
+			if err != nil || !bytes.Equal(got.Data, want.Data) {
+				t.Errorf("a %d-byte chunk of 16 bytes: %v", len(chunk), err)
+			}
+		})
+	}
+}
+
 func zstdFrame(t *testing.T, b []byte) []byte {
 	t.Helper()
 	z, err := zstdBytes(b, 19, true)
