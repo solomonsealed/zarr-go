@@ -173,7 +173,7 @@ func (f *numcodecsFilter) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	out.DataType = f.astype
 	// The fill value through the filter.
 	if in.FillValue != nil {
-		out.FillValue = f.encode(in.FillValue, f.source(in.DataType), f.astype)
+		out.FillValue = f.encode(in.FillValue, in.DataType, f.astype)
 		out.FillValue.Shape = []uint64{}
 	}
 	return out, nil
