@@ -3,7 +3,9 @@ package blosc
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -321,13 +323,66 @@ func TestDecompressCorrupt(t *testing.T) {
 	}
 }
 
+// snappyClaim returns a frame of one unsplit snappy block that claims n
+// decoded bytes and holds nothing but that claim: the split is a bare snappy
+// length preamble.
+func snappyClaim(n int) []byte {
+	split := binary.AppendUvarint(nil, uint64(n))
+	frame := []byte{versionFormat, versionLZ, formatSnappy<<5 | flagDontSplit, 1}
+	frame = binary.LittleEndian.AppendUint32(frame, uint32(n))                        // nbytes
+	frame = binary.LittleEndian.AppendUint32(frame, uint32(n))                        // blocksize
+	frame = binary.LittleEndian.AppendUint32(frame, uint32(headerLen+4+4+len(split))) // cbytes
+	frame = binary.LittleEndian.AppendUint32(frame, uint32(headerLen+4))              // offset of block 0
+	frame = binary.LittleEndian.AppendUint32(frame, uint32(len(split)))               // split size
+	return append(frame, split...)
+}
+
+// A snappy split states its own decoded length, so that length agreeing with
+// the header says nothing about the frame. A 29-byte frame used to make
+// Decompress allocate the 683 MiB it claimed before failing.
+func TestDecompressSnappyClaim(t *testing.T) {
+	big := snappyClaim(maxBlockSize)
+	if f, err := parseFrame(big); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("a %d-byte frame claiming %d bytes: %v", len(big), f.nbytes, err)
+	}
+
+	const claim = 32 << 20
+	frame := snappyClaim(claim)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := Decompress(frame)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("a %d-byte frame claiming %d bytes: %v", len(frame), claim, err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got >= claim {
+		t.Errorf("Decompress allocated %d bytes for a %d-byte frame", got, len(frame))
+	}
+
+	// What the bound must still let through: the densest snappy data.
+	src := make([]byte, 1<<20)
+	enc, err := Compress(src, Options{Compressor: "snappy", Level: 9, Shuffle: NoShuffle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := Decompress(enc); err != nil || !bytes.Equal(out, src) {
+		t.Fatalf("1 MiB of zeros in a %d-byte snappy frame: %v", len(enc), err)
+	}
+}
+
 func FuzzDecompress(f *testing.F) {
 	for _, s := range corruptionSeeds() {
 		f.Add(s)
 	}
+	f.Add(snappyClaim(maxBlockSize))
 	f.Fuzz(func(t *testing.T, frame []byte) {
 		if n, _, _, err := Sizes(frame); err == nil && n > 1<<22 {
-			return // keep allocations small; sizes are bounded by parseFrame anyway
+			// Keep allocations small, and check what keeps them small for
+			// callers: no format expands more than zstd's 32768 to 1.
+			if _, err := parseFrame(frame); err == nil && int64(n) > 32768*int64(len(frame)) {
+				t.Fatalf("a %d-byte frame may decode to %d bytes", len(frame), n)
+			}
+			return
 		}
 		out, err := Decompress(frame)
 		if err != nil {
