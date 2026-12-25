@@ -355,6 +355,19 @@ Icechunk repositories.
   chunk. The old rule still holds where a `scale_offset` or `cast_value`
   behind the filter cannot encode the array's fill value: zarr-python
   refuses such arrays.
+- If the `dtype` or `astype` of `delta` is a float, the stored differences are
+  added up in the type NumPy promotes the two to, as in numcodecs. zarr-go up
+  to v0.3.1 took `astype` and misread arrays such as `"<f8"` ones with
+  `"<f4"` differences. Chunks it wrote whole are right and need no rewriting.
+  A chunk it changed in part, as an append does, holds the misread values, and
+  the right ones are lost. Some arrays that v0.3.1 returned as written now
+  read as in numcodecs: numbers that a float `astype` holds exactly can carry
+  the rounding errors of the differences, and float data with `"<i8"` or
+  `"<u8"` differences can be off after a number above 2^53. With `"<u8"`, each
+  stored difference below zero also adds 2^64 to the numbers from there on. A
+  first number below zero and the padding of an edge chunk do the same. To
+  keep such an array, copy it with v0.3.1 to one without the filter before a
+  later version writes to it.
 - Arrays whose chunk key template gives several chunks the same key
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.
