@@ -172,6 +172,17 @@ func TestKnownPythonIssues(t *testing.T) {
 				}
 			}
 		}},
+		{"filtered_shard_lost", "a chunk is not stored if a filter before the sharding codec encodes it to the fill value everywhere, though its data is not the fill value: 5, 10, 15, 20 through delta with fill value 5 read back as 5, 5, 5, 5", func(t *testing.T) {
+			a := newArray(t, zarr.ArraySpec{Shape: []uint64{4}, DataType: "int32", FillValue: 5, Compressors: []zarr.CodecSpec{},
+				Filters:    []zarr.CodecSpec{zarr.CodecJSON("numcodecs.delta", `{"dtype": "<i4"}`)},
+				Serializer: &[]zarr.CodecSpec{zarr.Sharding([]uint64{2}, []zarr.CodecSpec{zarr.BytesLE()}, nil, "end")}[0]})
+			v, _ := zarr.FromSlice([]uint64{4}, []int32{5, 10, 15, 20})
+			must(t, a.Set(ctx, v))
+			got, _ := a.ReadAll(ctx)
+			if !bytes.Equal(got.Data, v.Data) {
+				t.Fatalf("round trip changed the data: % x", got.Data)
+			}
+		}},
 		{"empty_buffers", "numcodecs LZ4, Zstd and Blosc cannot decode their own output for empty buffers, and Fletcher32 cannot encode one", func(t *testing.T) {
 			for _, spec := range []string{`{"name": "numcodecs.lz4"}`, `{"name": "numcodecs.zstd"}`, `{"name": "numcodecs.blosc"}`, `{"name": "numcodecs.fletcher32"}`} {
 				var cs zarr.CodecSpec

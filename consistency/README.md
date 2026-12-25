@@ -133,14 +133,22 @@ The comparison works around these; Go handles each case correctly.
   covers only 6 × 3, and the last row reads as the first. Go requires both:
   it refuses to create either, and reads stored arrays whose inner chunks
   split the transposed chunk.
+- A chunk is not stored if a filter before the sharding codec encodes it to
+  the fill value everywhere, though its data is not the fill value: 5, 10,
+  15, 20 through `numcodecs.delta` with fill value 5 read back as 5, 5, 5, 5.
+  Go stores a shard whose index marks every inner chunk missing, which both
+  read as the data.
 - A Zarr v3 hex fill value is read by its number of digits (4, 8 or 16 as
   float16, float32 or float64), not by the data type: `"0x3c00"` is 1.0 in
   a float32 array, where TensorStore reads it zero-extended. Go refuses hex
   of the wrong width.
 
-One rule is shared rather than worked around: any NaN counts as a NaN fill
-value, so a chunk of NaNs with other bits is not stored and reads back as
-the fill. Go does the same so that both store the same chunks.
+Two rules are shared rather than worked around, so that both store the same
+chunks. Any NaN counts as a NaN fill value, so a chunk of NaNs with other
+bits is not stored and reads back as the fill. And in shards behind a
+`numcodecs.*` filter, a missing inner chunk holds the array's fill value
+converted to the filter's output type, not the filtered fill value, which
+the specifications of `scale_offset` and `cast_value` prescribe for those.
 
 zarr-python 3.4.1 fixed one issue listed for 3.4.0: reading a single
 element of a `variable_length_bytes` array no longer drops trailing NUL

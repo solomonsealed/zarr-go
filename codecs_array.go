@@ -171,12 +171,20 @@ func (f *numcodecsFilter) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	}
 	out := in
 	out.DataType = f.astype
-	// The fill value through the filter.
+	return keepFill(in, out), nil
+}
+
+// keepFill returns out, what a numcodecs filter makes of chunks described by
+// in, with the fill value of in converted to out's data type. The filter is
+// not applied to it: zarr-python leaves the fill value alone, so a missing
+// inner chunk of a shard behind these filters holds the array's fill value.
+// (scale_offset and cast_value do transform it, as they are specified to.)
+func keepFill(in, out ChunkSpec) ChunkSpec {
 	if in.FillValue != nil {
-		out.FillValue = f.encode(in.FillValue, in.DataType, f.astype)
-		out.FillValue.Shape = []uint64{}
+		out.fillFrom = cmp.Or(in.fillFrom, in.FillValue)
+		out.FillValue = castArray(out.fillFrom, out.fillFrom.DataType, out.DataType)
 	}
-	return out, nil
+	return out
 }
 
 func (f *numcodecsFilter) outputBigEndian() (bool, bool) { return f.astypeBig, f.astypeBigKnown }
@@ -495,7 +503,7 @@ func (packBits) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	}
 	n := numElements(in.Shape)
 	u8 := MustDataType("uint8")
-	return ChunkSpec{Shape: []uint64{1 + (n+7)/8}, DataType: u8, FillValue: fillValue{fixed: []byte{0}}.ndarray(u8)}, nil
+	return keepFill(in, ChunkSpec{Shape: []uint64{1 + (n+7)/8}, DataType: u8, FillValue: fillValue{fixed: []byte{0}}.ndarray(u8)}), nil
 }
 
 func (packBits) Encode(_ context.Context, a *NDArray, in ChunkSpec) (*NDArray, error) {
@@ -630,7 +638,7 @@ func (s *scaleOffset) Resolve(in ChunkSpec) (ChunkSpec, error) {
 			return in, fmt.Errorf("scale_offset fill value: %w", err)
 		}
 		f.Shape = []uint64{}
-		out.FillValue = f
+		out.FillValue, out.fillFrom = f, nil
 	}
 	return out, nil
 }
@@ -784,7 +792,7 @@ func (c *castValue) Resolve(in ChunkSpec) (ChunkSpec, error) {
 			return in, fmt.Errorf("cast_value fill value: %w", err)
 		}
 		f.Shape = []uint64{}
-		out.FillValue = f
+		out.FillValue, out.fillFrom = f, nil
 	} else {
 		out.FillValue = fillValue{fixed: make([]byte, c.to.Size)}.ndarray(c.to)
 	}

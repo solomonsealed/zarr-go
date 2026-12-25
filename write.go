@@ -391,7 +391,7 @@ func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data
 	}
 	if enc == nil {
 		// A shard whose inner chunks all hold the fill value once encoded
-		// (codecs before sharding can make them so).
+		// (codecs before sharding can make them so), and decode to it.
 		return w.DeleteChunk(ctx, t.coords)
 	}
 	return w.SetChunk(ctx, t.coords, enc)

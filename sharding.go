@@ -1,6 +1,7 @@
 package zarr
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -169,7 +170,7 @@ func (s *shardingCodec) Encode(ctx context.Context, a *NDArray, spec ChunkSpec) 
 			lo[d] = coords[d] * s.inner[d]
 		}
 		copyBox(inner, make([]uint64, len(coords)), a, lo, s.inner)
-		if !s.writeEmpty && isFill(inner, spec.fill()) {
+		if !s.writeEmpty && spec.isFill(inner) {
 			return true
 		}
 		enc, err := s.innerPipe.encode(ctx, inner, innerSpec)
@@ -218,18 +219,37 @@ func (s *shardingCodec) assemble(ctx context.Context, grid []uint64, chunks [][]
 	if !any {
 		return nil, nil
 	}
-	ixSpec := s.indexSpec(grid)
-	encIndex, err := s.indexPipe.encode(ctx, &NDArray{Shape: ixSpec.Shape, DataType: indexType, Data: index}, ixSpec)
+	encIndex, err := s.encodeIndex(ctx, grid, index)
 	if err != nil {
 		return nil, err
-	}
-	if len(encIndex) != idxSize {
-		return nil, fmt.Errorf("zarr: shard index encoded to %d bytes, expected %d", len(encIndex), idxSize)
 	}
 	if s.indexAtStart {
 		return append(encIndex, body...), nil
 	}
 	return append(body, encIndex...), nil
+}
+
+// emptyShard returns a shard without inner chunks: an index that marks each
+// one missing.
+func (s *shardingCodec) emptyShard(ctx context.Context, shape []uint64) ([]byte, error) {
+	grid, err := s.gridShape(shape)
+	if err != nil {
+		return nil, err
+	}
+	return s.encodeIndex(ctx, grid, bytes.Repeat([]byte{0xff}, 16*int(numElements(grid))))
+}
+
+// encodeIndex encodes the (offset, nbytes) pairs of a shard index.
+func (s *shardingCodec) encodeIndex(ctx context.Context, grid []uint64, index []byte) ([]byte, error) {
+	spec := s.indexSpec(grid)
+	enc, err := s.indexPipe.encode(ctx, &NDArray{Shape: spec.Shape, DataType: indexType, Data: index}, spec)
+	if err != nil {
+		return nil, err
+	}
+	if size := s.indexSize(grid); int64(len(enc)) != size {
+		return nil, fmt.Errorf("zarr: shard index encoded to %d bytes, expected %d", len(enc), size)
+	}
+	return enc, nil
 }
 
 // mortonOrder lists the coordinates of grid in zarr-python's "compressed"
@@ -503,7 +523,7 @@ func (s *shardingCodec) writePartial(ctx context.Context, existing []byte, spec 
 			return false
 		}
 		scatter(c, data, dataStrides, p)
-		if !s.writeEmpty && isFill(c, fill) {
+		if !s.writeEmpty && innerSpec.isFill(c) {
 			chunks[i], present[i] = nil, false
 			return true
 		}
