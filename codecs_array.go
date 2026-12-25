@@ -348,6 +348,27 @@ func parseFilter(in ChunkSpec, dtypeStr, astypeStr string) (*numcodecsFilter, er
 	return f, nil
 }
 
+// sumType returns the type in which delta adds up differences of type a to
+// decode them as type b: the one np.cumsum(enc, out=dec) takes, to which
+// NumPy promotes the two. With a float on either side it is the smallest
+// float that holds both, where an integer of n bytes takes 2n, up to 8.
+// Integers add up as integers, which loses nothing. (NumPy adds uint64 and
+// signed integers in float64, which loses the last digits of large numbers.)
+func sumType(a, b DataType) DataType {
+	if a.Kind != KindFloat {
+		a, b = b, a
+	}
+	switch n := min(2*b.Size, 8); {
+	case a.Kind != KindFloat:
+		return a
+	case b.Kind == KindFloat && b.Size > a.Size:
+		return b
+	case b.Kind != KindFloat && n > a.Size:
+		return MustDataType(fmt.Sprintf("float%d", 8*n))
+	}
+	return a
+}
+
 func init() {
 	RegisterCodec("numcodecs.delta", func(cfg json.RawMessage, in ChunkSpec) (any, error) {
 		var c struct{ DType, AsType string }
@@ -380,20 +401,20 @@ func init() {
 			})
 		}
 		f.decode = func(a *NDArray, from, to DataType) *NDArray {
-			// np.cumsum(enc, out=dec): accumulate in astype (integers in
-			// int64), store as dtype.
+			// np.cumsum(enc, out=dec): accumulate in sumType, store as dtype.
+			sum := sumType(from, to)
 			first := true
 			var accF float64
 			var accI uint64
 			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
 				switch {
-				case from.Kind != KindFloat:
+				case sum.Kind != KindFloat:
 					accI += v.bits()
 					return numeric{i: int64(accI), u: accI, unsigned: to.Kind == KindUint}
 				case first:
-					accF = v.f
+					accF = v.float()
 				default:
-					accF = floatOp(from, add, accF, v.f)
+					accF = floatOp(sum, add, accF, v.float())
 				}
 				first = false
 				return numeric{isFloat: true, f: accF}

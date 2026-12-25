@@ -184,6 +184,8 @@ var codecCases = []codecCase{
 	// numcodecs filters.
 	{name: "numcodecs.delta", dtype: `"float64"`, filters: []string{`{"name": "numcodecs.delta", "configuration": {"dtype": "<f8"}}`}, safe: true},
 	{name: "numcodecs.delta-astype", dtype: `"int32"`, filters: []string{`{"name": "numcodecs.delta", "configuration": {"dtype": "<i4", "astype": "<i2"}}`}, safe: true},
+	// The differences are rounded, and add up in float64.
+	{name: "numcodecs.delta-float-astype", dtype: `"float64"`, filters: []string{`{"name": "numcodecs.delta", "configuration": {"dtype": "<f8", "astype": "<f4"}}`}},
 	{name: "numcodecs.delta-int8", dtype: `"int8"`, filters: []string{`{"name": "numcodecs.delta", "configuration": {"dtype": "|i1"}}`}},
 	{name: "numcodecs.fixedscaleoffset", dtype: `"float64"`, filters: []string{`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 1000, "scale": 10, "dtype": "<f8", "astype": "<i4"}}`}, safe: true},
 	{name: "numcodecs.fixedscaleoffset-f32", dtype: `"float32"`, filters: []string{`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 0.5, "scale": 4.0}}`}, safe: true},
@@ -265,6 +267,7 @@ func codecCasesV2() []Case {
 		{name: "delta", dtype: `"<i4"`, filters: []string{`{"id": "delta", "dtype": "<i4"}`}, compressors: []string{`{"id": "zlib", "level": 1}`}, safe: true},
 		{name: "delta-astype", dtype: `"<i8"`, filters: []string{`{"id": "delta", "dtype": "i8", "astype": "i2"}`}, safe: true},
 		{name: "delta-float", dtype: `"<f4"`, filters: []string{`{"id": "delta", "dtype": "float32"}`}, safe: true},
+		{name: "delta-float-astype", dtype: `"<f8"`, filters: []string{`{"id": "delta", "dtype": "<f8", "astype": "<f4"}`}},
 		{name: "fixedscaleoffset", dtype: `"<f8"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 1000, "scale": 10, "dtype": "<f8", "astype": "<u2"}`}, safe: true},
 		{name: "fixedscaleoffset-f2", dtype: `"<f2"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 0.25, "scale": 3.0, "dtype": "<f2"}`}, safe: true},
 		{name: "quantize", dtype: `"<f8"`, filters: []string{`{"id": "quantize", "digits": 2, "dtype": "<f8"}`}, safe: true},
