@@ -75,11 +75,36 @@ type ChunkSpec struct {
 	// FillValue is a 0-d array holding the fill value at this stage.
 	FillValue *NDArray
 
+	// fillFrom is the value FillValue was converted from, in its own data
+	// type, behind numcodecs filters (see keepFill); nil elsewhere.
+	fillFrom *NDArray
+	// filterFill has numcodecs filters transform the fill value instead (see
+	// resolveFill).
+	filterFill bool
+
 	bigEndian bool // Zarr v2: the dtype's stored byte order
 	v2        bool // building a Zarr v2 pipeline
 }
 
 func (s ChunkSpec) fill() fillValue { return fillOf(s.FillValue) }
+
+// isFill reports whether every element of a, a chunk s describes, equals the
+// fill value. One that was converted has to equal the original by value, as
+// for zarr-python: no integer equals a fill value of 0.5 or NaN. Nor does a
+// number equal a time: zarr-python cannot turn NaT, or most other times, into
+// the integers of a missing inner chunk.
+func (s ChunkSpec) isFill(a *NDArray) bool {
+	if s.fillFrom != nil {
+		if k := s.fillFrom.DataType.Kind; k != s.DataType.Kind && (k == KindDatetime || k == KindTimedelta) {
+			return false
+		}
+		from, to := readNumeric(s.fillFrom.DataType, s.fillFrom.Data), readNumeric(s.DataType, s.FillValue.Data)
+		if !numericEqual(from, to) && !(math.IsNaN(from.float()) && math.IsNaN(to.float())) {
+			return false
+		}
+	}
+	return isFill(a, s.fill())
+}
 
 func (s ChunkSpec) withShape(shape []uint64) ChunkSpec {
 	s.Shape = shape
@@ -294,6 +319,26 @@ func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) 
 	return p, nil
 }
 
+// resolveFill calls build with in, which describes an array's chunks, and
+// returns its result and the spec it succeeded with.
+//
+// Behind a numcodecs filter, scale_offset and cast_value can refuse the
+// array's fill value though they take the filtered data: 1000 is no uint8,
+// but 0 is, which fixedscaleoffset with that offset makes of it. zarr-python
+// refuses such an array. zarr-go up to v0.3.1 passed the fill value through
+// the filters too, and for these arrays it still does: they stay readable.
+func resolveFill[T any](in ChunkSpec, build func(ChunkSpec) (T, error)) (T, ChunkSpec, error) {
+	out, err := build(in)
+	if err != nil {
+		filtered := in
+		filtered.filterFill = true
+		if out, err := build(filtered); err == nil {
+			return out, filtered, nil
+		}
+	}
+	return out, in, err
+}
+
 // filterOnBytes runs a Zarr v2 array filter that follows a bytes filter
 // (delta after shuffle) as numcodecs does: on the bytes taken as a flat
 // array of the data type the filters before it produced, in their byte
@@ -444,15 +489,24 @@ func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDAr
 	if err != nil {
 		return nil, err
 	}
-	for i := len(p.aa) - 1; i >= 0; i-- {
-		if a, err = p.aa[i].Decode(ctx, a, specs[i]); err != nil {
-			return nil, err
-		}
+	if a, err = p.decodeArray(ctx, a, specs); err != nil {
+		return nil, err
 	}
 	if err := a.validate(); err != nil {
 		return nil, fmt.Errorf("zarr: decoded chunk: %w", err)
 	}
 	a.Shape, a.DataType = in.Shape, in.DataType
+	return a, nil
+}
+
+// decodeArray undoes the array-to-array codecs. specs are those of resolve.
+func (p *pipeline) decodeArray(ctx context.Context, a *NDArray, specs []ChunkSpec) (*NDArray, error) {
+	var err error
+	for i := len(p.aa) - 1; i >= 0; i-- {
+		if a, err = p.aa[i].Decode(ctx, a, specs[i]); err != nil {
+			return nil, err
+		}
+	}
 	return a, nil
 }
 
@@ -484,10 +538,19 @@ func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	if out == nil && p.shard() != nil {
-		// A shard without inner chunks is no chunk at all (zarr-python's
-		// None), not one for the codecs after it to encode.
-		return nil, nil
+	if sc := p.shard(); sc != nil && out == nil {
+		// Every inner chunk holds the shard's fill value. If that decodes to
+		// the fill value of in, the shard is no chunk at all (zarr-python's
+		// None), not one for the codecs after it to encode. Otherwise (delta
+		// encodes 5, 10, 15 as 5, 5, 5) an absent chunk would lose the data,
+		// as it does in zarr-python: store a shard without inner chunks.
+		last := specs[len(p.aa)]
+		if a, err = p.decodeArray(ctx, newFilled(last.Shape, last.DataType, last.fill()), specs); err != nil || in.isFill(a) {
+			return nil, err
+		}
+		if out, err = sc.emptyShard(ctx, last.Shape); err != nil {
+			return nil, err
+		}
 	}
 	for i, c := range p.bb {
 		enc, ok := c.(BytesEncoder)

@@ -689,6 +689,23 @@ def op_known_issue(req):
         a[:] = np.arange(1, 25, dtype="i2").reshape(4, 6)
         got = a[:]
         return {"occurs": got[3].tolist() != list(range(19, 25)), "detail": f"{refused}; (2, 3) reads row 3 as {got[3].tolist()}"}
+    if name == "filtered_shard_lost":
+        from zarr.codecs import BytesCodec, ShardingCodec
+        from zarr.codecs.numcodecs import Delta
+
+        a = zarr.create_array(store, name="a", shape=(4,), chunks=(4,), dtype="i4", fill_value=5, filters=[Delta(dtype="<i4")],
+                              serializer=ShardingCodec(chunk_shape=(2,), codecs=[BytesCodec()]), compressors=None)
+        x = np.array([5, 10, 15, 20], dtype="i4")
+        a[:] = x
+        lost = a[:].tolist()
+        # What Go stores: a shard whose index marks both inner chunks missing.
+        chunks = os.path.join(req["store"], "a", "c")
+        os.makedirs(chunks, exist_ok=True)
+        with open(os.path.join(chunks, "0"), "wb") as f:
+            f.write(bytes.fromhex("ff" * 32 + "43aba862"))
+        if not np.array_equal(a[:], x):
+            raise ValueError(f"the shard Go stores reads as {a[:].tolist()}")
+        return {"occurs": lost != x.tolist(), "detail": str(lost)}
     if name == "empty_buffers":
         failing = []
         for c in [numcodecs.LZ4(), numcodecs.Zstd(), numcodecs.Blosc()]:

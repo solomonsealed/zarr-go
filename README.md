@@ -330,6 +330,15 @@ Icechunk repositories.
   is read and written back as its decimal text (`0` as `"0"`), as
   zarr-python 3.4.2 does. One stored as a float or a boolean, which
   zarr-python reads through Python's `str` (`"1.5"`, `"True"`), is refused.
+- In a shard behind a `numcodecs.*` filter, a missing inner chunk holds the
+  array's fill value, as in zarr-python. zarr-go up to v0.3.1 took it to
+  hold the filtered fill value: where the filter changes that value (such as
+  `fixedscaleoffset` with an offset), arrays it wrote with inner chunks left
+  out read as other values now, as they always did in zarr-python. Rewriting
+  them first, with that version and `WriteEmptyChunks`, stores every inner
+  chunk. The old rule still holds where a `scale_offset` or `cast_value`
+  behind the filter cannot encode the array's fill value: zarr-python
+  refuses such arrays.
 - Arrays whose chunk key template gives several chunks the same key
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.

@@ -65,9 +65,8 @@ func NewArrayFromMetadata(meta *Metadata, src ChunkSource, opts *Options) (*Arra
 		}
 		a.writeEmpty = opts.WriteEmptyChunks
 	}
-	a.elem = meta.chunkSpec()
 	var err error
-	if a.pipe, err = chunkPipeline(meta, a.elem); err != nil {
+	if a.pipe, a.elem, err = chunkPipeline(meta); err != nil {
 		return nil, err
 	}
 	if sc := a.pipe.shard(); sc != nil {
@@ -92,13 +91,18 @@ func (a *Array) chunkWriter() (ChunkWriter, error) {
 	return w, nil
 }
 
-// chunkPipeline builds the codec pipeline of an array's chunks.
-func chunkPipeline(meta *Metadata, elem ChunkSpec) (*pipeline, error) {
+// chunkPipeline builds the codec pipeline of an array's chunks and returns
+// it with the spec of the chunks that enter it.
+func chunkPipeline(meta *Metadata) (*pipeline, ChunkSpec, error) {
+	elem := meta.chunkSpec()
 	if err := meta.checkChunkSize(); err != nil {
-		return nil, err
+		return nil, elem, err
+	}
+	build := func(specs []CodecSpec, v2 bool) (*pipeline, ChunkSpec, error) {
+		return resolveFill(elem, func(in ChunkSpec) (*pipeline, error) { return buildPipeline(specs, in, v2) })
 	}
 	if meta.ZarrFormat != 2 {
-		return buildPipeline(meta.Codecs, elem, false)
+		return build(meta.Codecs, false)
 	}
 	var specs []CodecSpec
 	if meta.Order == "F" && len(meta.Shape) > 1 {
@@ -112,7 +116,7 @@ func chunkPipeline(meta *Metadata, elem ChunkSpec) (*pipeline, error) {
 	if meta.Compressor != nil {
 		specs = append(specs, *meta.Compressor)
 	}
-	return buildPipeline(specs, elem, true)
+	return build(specs, true)
 }
 
 // setWriteEmpty passes Options.WriteEmptyChunks to the sharding codec and

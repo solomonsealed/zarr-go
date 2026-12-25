@@ -345,6 +345,18 @@ func shardingCases() []Case {
 			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
 		{Name: "nested-checksum-write-empty", Shape: []uint64{8, 8}, Chunks: []uint64{4, 4}, DataType: raw(`"uint16"`), Compressors: none, WriteEmptyChunks: true,
 			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 4], "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 2], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}, {"name": "crc32c"}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "start"}}`)},
+		// Behind a numcodecs filter, the inner chunks left out are those that
+		// equal the array's fill value, not the filtered one: values near 3
+		// here. (1-d, since zarr-python 3.4.1 fails on others there.)
+		{Name: "fixedscaleoffset-outside", Shape: []uint64{20}, Chunks: []uint64{6}, DataType: raw(`"float64"`), Compressors: none, Safe: true,
+			Filters:    rawList(`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 3, "scale": 1, "dtype": "<f8", "astype": "<i4"}}`),
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [1], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
+		{Name: "quantize-outside", Shape: []uint64{20}, Chunks: []uint64{6}, DataType: raw(`"float64"`), FillValue: raw(`0.4`), Compressors: none, Safe: true,
+			Filters:    rawList(`{"name": "numcodecs.quantize", "configuration": {"digits": 0, "dtype": "<f8"}}`),
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [1], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
+		{Name: "packbits-outside", Shape: []uint64{40}, Chunks: []uint64{16}, DataType: raw(`"bool"`), FillValue: raw(`true`), Compressors: none,
+			Filters:    rawList(`{"name": "numcodecs.packbits", "configuration": {}}`),
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [1], "codecs": [{"name": "bytes"}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
 		// Inner chunks must split every chunk of the grid as stored, before
 		// a transpose (both refuse; see TestKnownPythonIssues).
 		{Name: "transpose-outside-indivisible", Shape: []uint64{4, 6}, Chunks: []uint64{4, 6}, DataType: raw(`"int16"`), Compressors: none,
