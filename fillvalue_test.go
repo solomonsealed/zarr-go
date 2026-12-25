@@ -235,6 +235,64 @@ func TestNaNFillKept(t *testing.T) {
 	}
 }
 
+// TestStructNaNFillKept checks that a struct fill value keeps the bits of
+// a NaN field in both formats (#97). Zarr v2 stores the struct as the
+// base64 of its bytes, which zarr-python 3.4.1 writes and reads bit for
+// bit; a float fill value has only "NaN" there. Zarr v3 stores it field by
+// field, the NaN as its bits (zarr-python writes "NaN" for the field).
+func TestStructNaNFillKept(t *testing.T) {
+	d := Struct(StructField{Name: "a", Type: MustDataType("int16")}, StructField{Name: "b", Type: MustDataType("float32")})
+	const bits = "d34d34d3bd7f" // 19923 and the NaN 0x7fbdd334
+	for _, tc := range []struct {
+		format  int
+		in, out string
+	}{
+		{2, `"0000071/"`, `"0000071/"`},
+		{3, `"0000071/"`, `{"a": 19923, "b": "0x7fbdd334"}`},
+		{3, `{"a": 19923, "b": "0x7fbdd334"}`, `{"a": 19923, "b": "0x7fbdd334"}`},
+	} {
+		parse := parseFillValue
+		if tc.format == 2 {
+			parse = parseV2Fill
+		}
+		f, err := parse(json.RawMessage(tc.in), d)
+		if err != nil || hex.EncodeToString(f.fixed) != bits {
+			t.Errorf("v%d %s: parsed as % x (%v)", tc.format, tc.in, f.fixed, err)
+			continue
+		}
+		if b, err := marshalPython(fillJSON(d, f, tc.format), -1); err != nil || string(b) != tc.out {
+			t.Errorf("v%d %s: written as %s (%v), want %s", tc.format, tc.in, b, err, tc.out)
+		}
+	}
+
+	// The document zarr-python writes for that fill value, and arrays
+	// created from Go with it in both formats: missing chunks read as it.
+	ctx := context.Background()
+	st := NewMemoryStore()
+	doc := `{"shape": [3], "chunks": [3], "dtype": [["a", "<i2"], ["b", "<f4"]], "fill_value": "0000071/",
+		"order": "C", "filters": null, "dimension_separator": ".", "compressor": null, "zarr_format": 2}`
+	st.Set(ctx, "a/.zarray", []byte(doc))
+	for format := 2; format <= 3; format++ {
+		spec := ArraySpec{ZarrFormat: format, Shape: []uint64{3}, Type: d, FillValue: json.RawMessage(`"0000071/"`)}
+		if _, err := CreateArray(ctx, st, fmt.Sprintf("v%d", format), spec, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{"a", "v2", "v3"} {
+		arr, err := OpenArray(ctx, st, path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := arr.ReadAll(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := strings.Repeat(bits, 3); hex.EncodeToString(got.Data) != want {
+			t.Errorf("%s: missing chunks read % x", path, got.Data)
+		}
+	}
+}
+
 // Python's json writes non-finite floats bare, and zarr-python 3.4.2 reads
 // them in fill values and codec configurations (#41): fill values as the
 // strings "NaN", "Infinity" and "-Infinity", which both write back, and
