@@ -353,7 +353,7 @@ func shardingCases() []Case {
 			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [1], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
 		{Name: "packbits-outside", Shape: []uint64{40}, Chunks: []uint64{16}, DataType: raw(`"bool"`), FillValue: raw(`true`), Compressors: none,
 			Filters:    rawList(`{"name": "numcodecs.packbits", "configuration": {}}`),
-			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [1], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
+			Serializer: raw(`{"name": "sharding_indexed", "configuration": {"chunk_shape": [1], "codecs": [{"name": "bytes"}], "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], "index_location": "end"}}`)},
 		// Inner chunks must split every chunk of the grid as stored, before
 		// a transpose (both refuse; see TestKnownPythonIssues).
 		{Name: "transpose-outside-indivisible", Shape: []uint64{4, 6}, Chunks: []uint64{4, 6}, DataType: raw(`"int16"`), Compressors: none,
