@@ -282,6 +282,13 @@ func codecCasesV2() []Case {
 		// A filter computes on the chunk's bytes taken as its dtype, here
 		// float32s as int32s, which loses nothing (#94).
 		{name: "delta-int-on-float", dtype: `"<f4"`, filters: []string{`{"id": "delta", "dtype": "<i4"}`}},
+		// The byte order of the dtype counts, too (#120). The data of a later
+		// filter has the one that the filter before it writes.
+		{name: "delta-other-order", dtype: `">i4"`, filters: []string{`{"id": "delta", "dtype": "<i4", "astype": "<i8"}`}},
+		{name: "fixedscaleoffset-other-order", dtype: `">i2"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 5, "scale": 1, "dtype": "<i2", "astype": ">i4"}`}},
+		{name: "quantize-other-order", dtype: `"<f8"`, filters: []string{`{"id": "quantize", "digits": 2, "dtype": ">f8"}`}},
+		{name: "astype-other-order", dtype: `"<f2"`, filters: []string{`{"id": "astype", "encode_dtype": "<f4", "decode_dtype": ">f2"}`}},
+		{name: "chain-other-order", dtype: `"<f8"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 1000, "scale": 10, "dtype": "<f8", "astype": ">i4"}`, `{"id": "delta", "dtype": "<i4"}`}, safe: true},
 		{name: "strings-zlib", dtype: `"|O"`, compressors: []string{`{"id": "zlib", "level": 1}`}},
 	}
 	var out []Case
