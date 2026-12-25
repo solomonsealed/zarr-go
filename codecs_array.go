@@ -188,7 +188,11 @@ type numcodecsFilter struct {
 	// it computes on the elements with their bytes reversed.
 	swap           bool
 	encode, decode func(a *NDArray, in, out DataType) *NDArray
-	requireFloat   bool
+	// check, if set, returns an error for chunks that encode must not store.
+	// Resolve does not ask it about the fill value: an array whose fill value
+	// is refused in a chunk can still be created and read, as in zarr-python.
+	check        func(a *NDArray, in, out DataType) error
+	requireFloat bool
 }
 
 // realNumbers reports whether elements of dt are single real numbers, which
@@ -297,7 +301,13 @@ func (f *numcodecsFilter) Encode(_ context.Context, a *NDArray, in ChunkSpec) (*
 	if f.swap {
 		a = &NDArray{Shape: a.Shape, DataType: a.DataType, Data: byteSwap(f.dtype, a.Data)}
 	}
-	out := f.encode(a, f.source(in.DataType), f.astype)
+	from := f.source(in.DataType)
+	if f.check != nil {
+		if err := f.check(a, from, f.astype); err != nil {
+			return nil, err
+		}
+	}
+	out := f.encode(a, from, f.astype)
 	out.Shape = in.Shape
 	return out, nil
 }
@@ -369,6 +379,35 @@ func sumType(a, b DataType) DataType {
 	return a
 }
 
+// checkFirst refuses a chunk for delta if to, the astype, is a signed integer
+// type that does not hold the first number. The others are added to that one,
+// so a wrong one spoils the chunk. numcodecs refuses it too: for signed integers
+// NumPy checks the assignment enc[0] = arr[0], but not the array of differences
+// that follows. Of the other types it checks neither.
+//
+// numcodecs also refuses unsigned numbers that wrap around and back. As an
+// int16, 40000 is -25536, which reads as the uint16 40000, here and in
+// numcodecs. Nothing is lost, so zarr-go writes them.
+func checkFirst(a *NDArray, from, to DataType) error {
+	if to.Kind != KindInt || elementCount(a) == 0 {
+		return nil
+	}
+	first := readNumeric(from, a.Data)
+	buf := make([]byte, to.Size)
+	fits := func(n numeric) bool { return castOne(buf, n, to, roundTowardsZero, "") == nil }
+	if fits(first) || first.unsigned && fits(numeric{i: intAt(a.Data, from.Size, from.Bits)}) {
+		return nil
+	}
+	var v any = first.i
+	switch {
+	case first.isFloat:
+		v = first.f
+	case first.unsigned:
+		v = first.u
+	}
+	return fmt.Errorf("zarr: delta: first number %v does not fit astype %s", v, to.Name)
+}
+
 func init() {
 	RegisterCodec("numcodecs.delta", func(cfg json.RawMessage, in ChunkSpec) (any, error) {
 		var c struct{ DType, AsType string }
@@ -382,6 +421,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
+		f.check = checkFirst
 		f.encode = func(a *NDArray, from, to DataType) *NDArray {
 			first, prev := true, numeric{}
 			tmp := make([]byte, from.Size)

@@ -319,10 +319,9 @@ Icechunk repositories.
   another filter, that filter's output) computes on the elements with their
   bytes reversed, as numcodecs does. That can lose data, as it does in
   numcodecs. `delta` on integers loses nothing without an `astype`. With a
-  narrower one the reversed differences rarely fit, and the data is lost:
-  numcodecs refuses some of those arrays, zarr-go writes them all without an
-  error. Zarr v3 data has no byte order, so there the one of a `dtype` is
-  ignored.
+  narrower one the reversed numbers rarely fit: the data is lost without an
+  error, or the write fails (see below). Zarr v3 data has no byte order, so
+  there the one of a `dtype` is ignored.
 - zarr-go up to v0.3.1 ignored the byte order of such a `dtype`. It also gave
   an `astype` or `encode_dtype` without a byte order mark (`"i4"`) the one of
   the data; now it is little-endian, as in numcodecs. zarr-go and numcodecs
@@ -355,6 +354,17 @@ Icechunk repositories.
   chunk. The old rule still holds where a `scale_offset` or `cast_value`
   behind the filter cannot encode the array's fill value: zarr-python
   refuses such arrays.
+- With a signed integer `astype`, `delta` refuses a chunk whose first number
+  does not fit it, such as 300 with `"|i1"`, or NaN, and the write fails, as in
+  numcodecs. The other numbers are added to the first, so the chunk would be
+  lost; zarr-go up to v0.3.1 stored it without an error. The first number can
+  be the fill value, if the write leaves out the start of a chunk that is not
+  stored yet. The numcodecs filters refuse no other number that does not fit.
+  As in numcodecs, later differences, numbers for an unsigned `astype` and
+  those that `astype` or `fixedscaleoffset` turn into integers are cut off
+  without an error. Unlike numcodecs, zarr-go writes unsigned numbers that wrap
+  around and back: 40000 as `"<u2"` with `"<i2"` is stored as -25536, which
+  both read as 40000.
 - If the `dtype` or `astype` of `delta` is a float, the stored differences are
   added up in the type NumPy promotes the two to, as in numcodecs. zarr-go up
   to v0.3.1 took `astype` and misread arrays such as `"<f8"` ones with
