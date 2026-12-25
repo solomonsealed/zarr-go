@@ -237,7 +237,7 @@ type pipeline struct {
 func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) {
 	p := &pipeline{}
 	cur := in
-	big := false // the byte order of the bytes after the implied bytes codec
+	cur.bigEndian = v2 && in.bigEndian
 	for _, s := range specs {
 		c, err := newCodec(s, cur, v2)
 		if err != nil {
@@ -249,18 +249,20 @@ func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) 
 				if _, implied := p.ab.(*bytesCodec); !v2 || !implied || len(p.bb) == 0 {
 					return nil, fmt.Errorf("zarr: array-to-array codec %q after the array-to-bytes codec", s.Name)
 				}
-				f, next, err := newFilterOnBytes(c, cur, big)
+				f, next, err := newFilterOnBytes(c, cur)
 				if err != nil {
 					return nil, fmt.Errorf("zarr: codec %q after a bytes-to-bytes codec: %w", s.Name, err)
 				}
 				p.bb = append(p.bb, f)
-				cur, big = next, f.outBig
+				cur = next
 				break
 			}
 			p.aa = append(p.aa, c)
+			big := v2 && outputBigEndian(c, cur)
 			if cur, err = c.Resolve(cur); err != nil {
 				return nil, fmt.Errorf("zarr: codec %q: %w", s.Name, err)
 			}
+			cur.bigEndian = big
 		case ArrayToBytesCodec:
 			if p.ab != nil {
 				return nil, fmt.Errorf("zarr: more than one array-to-bytes codec (%q)", s.Name)
@@ -273,8 +275,7 @@ func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) 
 			if p.ab == nil {
 				// The bytes codec is implied when missing (single-byte
 				// types written by older tools, and Zarr v2).
-				big = v2BigEndian(p.aa, in, v2)
-				if p.ab, err = newBytesSerializer(cur, big); err != nil {
+				if p.ab, err = newBytesSerializer(cur, cur.bigEndian); err != nil {
 					return nil, err
 				}
 				p.names = append(p.names, "bytes")
@@ -284,7 +285,7 @@ func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) 
 		p.names = append(p.names, s.Name)
 	}
 	if p.ab == nil {
-		ab, err := newBytesSerializer(cur, v2BigEndian(p.aa, in, v2))
+		ab, err := newBytesSerializer(cur, cur.bigEndian)
 		if err != nil {
 			return nil, err
 		}
@@ -307,13 +308,13 @@ type filterOnBytes struct {
 	inBig, outBig bool
 }
 
-// newFilterOnBytes wraps codec c, built for chunks described by cur whose
-// bytes have the byte order big. It also returns the spec of its output.
-func newFilterOnBytes(c ArrayToArrayCodec, cur ChunkSpec, big bool) (*filterOnBytes, ChunkSpec, error) {
+// newFilterOnBytes wraps codec c, built for chunks described by cur. It also
+// returns the spec of its output.
+func newFilterOnBytes(c ArrayToArrayCodec, cur ChunkSpec) (*filterOnBytes, ChunkSpec, error) {
 	if cur.DataType.Variable() || cur.DataType.Size == 0 {
 		return nil, cur, fmt.Errorf("cannot take the bytes as %s data", cur.DataType.Name)
 	}
-	in := ChunkSpec{Shape: []uint64{3}, DataType: cur.DataType, bigEndian: big, v2: true}
+	in := ChunkSpec{Shape: []uint64{3}, DataType: cur.DataType, bigEndian: cur.bigEndian, v2: true}
 	out, err := c.Resolve(in)
 	if err != nil {
 		return nil, cur, err
@@ -321,12 +322,7 @@ func newFilterOnBytes(c ArrayToArrayCodec, cur ChunkSpec, big bool) (*filterOnBy
 	if !slices.Equal(out.Shape, in.Shape) || out.DataType.Variable() || out.DataType.Size == 0 {
 		return nil, cur, fmt.Errorf("its output is not one fixed-size element per input element")
 	}
-	f := &filterOnBytes{codec: c, in: cur.DataType, out: out.DataType, inBig: big, outBig: big}
-	if bo, ok := c.(byteOrderer); ok {
-		if b, known := bo.outputBigEndian(); known {
-			f.outBig = b
-		}
-	}
+	f := &filterOnBytes{codec: c, in: cur.DataType, out: out.DataType, inBig: cur.bigEndian, outBig: outputBigEndian(c, cur)}
 	next := cur
 	next.DataType, next.bigEndian, next.FillValue = f.out, f.outBig, nil
 	return f, next, nil
@@ -386,21 +382,15 @@ func (f *filterOnBytes) Decode(b []byte) ([]byte, error) {
 // byteOrderer is implemented by Zarr v2 filters whose output data type
 // names a byte order (numcodecs "astype" strings such as ">i2").
 type byteOrderer interface {
-	outputBigEndian() (big, known bool)
+	outputBigEndian() bool
 }
 
-// v2BigEndian returns the byte order of the implied bytes codec of a v2
-// pipeline: that of the last filter naming one, else of the array's dtype.
-func v2BigEndian(aa []ArrayToArrayCodec, in ChunkSpec, v2 bool) bool {
-	if !v2 {
-		return false
-	}
-	for i := len(aa) - 1; i >= 0; i-- {
-		if bo, ok := aa[i].(byteOrderer); ok {
-			if big, known := bo.outputBigEndian(); known {
-				return big
-			}
-		}
+// outputBigEndian returns the byte order in which numcodecs leaves the
+// output of the Zarr v2 filter c for chunks described by in: that of its
+// output data type if it names one, else that of its input.
+func outputBigEndian(c ArrayToArrayCodec, in ChunkSpec) bool {
+	if bo, ok := c.(byteOrderer); ok {
+		return bo.outputBigEndian()
 	}
 	return in.bigEndian
 }

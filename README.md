@@ -314,6 +314,14 @@ Icechunk repositories.
   other `dtype` of another kind than the data is refused; numcodecs loses
   data through the first two. In Zarr v3, zarr-python 3.4.1 writes the same
   chunks, but reads float data back as the values of its bit patterns.
+- A Zarr v2 filter (`delta`, `fixedscaleoffset`, `quantize`, `astype`) whose
+  `dtype` has the other byte order than the data computes on the elements
+  with their bytes reversed, as numcodecs does. `delta` on integers loses
+  nothing that way; other filters can lose data, as they do in numcodecs.
+  zarr-go up to v0.3.1 ignored that byte order, so arrays it wrote with such
+  a filter read as other values now, as in zarr-python. To keep one, copy it
+  with that version to an array whose filter has the data's byte order.
+  Zarr v3 data has no byte order, so there the one of a `dtype` is ignored.
 - Zarr v3 metadata is written back as it was stored, with the changes made
   to it and the normalizations zarr-python 3.4.2 applies to the fill value,
   `μs` time units, rectilinear grids and the `template` chunk key encoding; zarr-python re-renders all of it,

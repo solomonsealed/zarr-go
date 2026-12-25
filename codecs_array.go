@@ -144,9 +144,35 @@ func mapArray(a *NDArray, from, to DataType, shape []uint64, f func(numeric) num
 	return out
 }
 
-// castArray converts a to type to with NumPy's astype rules.
+// castArray converts a to type to with NumPy's astype rules. They cover the
+// bits of NaNs, which are data to a filter that takes numbers in the other
+// byte order: 287.25 as a float16 is a NaN with its bytes reversed.
 func castArray(a *NDArray, from, to DataType) *NDArray {
-	return mapArray(a, from, to, a.Shape, func(v numeric) numeric { return v })
+	if from.Equal(to) {
+		return &NDArray{Shape: a.Shape, DataType: to, Data: slices.Clone(a.Data)}
+	}
+	out := mapArray(a, from, to, a.Shape, func(v numeric) numeric { return v })
+	// NumPy converts a float16 NaN itself, keeping the sign and the leading
+	// bits of the payload. Between float32 and float64 the processor does.
+	mantissa := map[string]int{"float16": 10, "float32": 23, "float64": 52}
+	m, n := mantissa[from.Name], mantissa[to.Name]
+	if m == 0 || n == 0 || min(m, n) > 10 {
+		return out
+	}
+	sign, outSign := uint64(1)<<(8*from.Size-1), uint64(1)<<(8*to.Size-1)
+	inf, outInf := sign-1<<m, outSign-1<<n
+	for i := range elementCount(a) {
+		b := getUint(a.Data[i*from.Size:], from.Size)
+		if b&^sign <= inf {
+			continue
+		}
+		nan := outInf | max((b&^sign-inf)<<(52-m)>>(52-n), 1)
+		if b&sign != 0 {
+			nan |= outSign
+		}
+		putUint(out.Data[i*to.Size:(i+1)*to.Size], nan)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -155,10 +181,12 @@ func castArray(a *NDArray, from, to DataType) *NDArray {
 // numcodecsFilter is a shape-preserving filter with an optional change of
 // data type (astype).
 type numcodecsFilter struct {
-	dtype, astype  DataType
-	dtypeBig       bool
-	astypeBig      bool
-	astypeBigKnown bool
+	dtype, astype       DataType
+	dtypeBig, astypeBig bool
+	// swap is set if dtype has the other byte order than the data, which
+	// only Zarr v2 data has. numcodecs takes a chunk's bytes as dtype, so
+	// it computes on the elements with their bytes reversed.
+	swap           bool
 	encode, decode func(a *NDArray, in, out DataType) *NDArray
 	requireFloat   bool
 }
@@ -225,7 +253,7 @@ func (f *numcodecsFilter) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	return out, nil
 }
 
-func (f *numcodecsFilter) outputBigEndian() (bool, bool) { return f.astypeBig, f.astypeBigKnown }
+func (f *numcodecsFilter) outputBigEndian() bool { return f.astypeBig }
 
 // wholeInts reports whether elements of dt are integers that fill their
 // bytes (datetimes and timedeltas are int64 counts): any bytes of that size
@@ -252,6 +280,9 @@ func (f *numcodecsFilter) source(dt DataType) DataType {
 }
 
 func (f *numcodecsFilter) Encode(_ context.Context, a *NDArray, in ChunkSpec) (*NDArray, error) {
+	if f.swap {
+		a = &NDArray{Shape: a.Shape, DataType: a.DataType, Data: byteSwap(f.dtype, a.Data)}
+	}
 	out := f.encode(a, f.source(in.DataType), f.astype)
 	out.Shape = in.Shape
 	return out, nil
@@ -259,6 +290,9 @@ func (f *numcodecsFilter) Encode(_ context.Context, a *NDArray, in ChunkSpec) (*
 
 func (f *numcodecsFilter) Decode(_ context.Context, a *NDArray, in ChunkSpec) (*NDArray, error) {
 	out := f.decode(a, f.astype, f.source(in.DataType))
+	if f.swap {
+		swapInPlace(f.dtype, out.Data)
+	}
 	// The bytes computed as source are the chunk's.
 	out.Shape, out.DataType = in.Shape, in.DataType
 	return out, nil
@@ -288,6 +322,7 @@ func parseFilter(in ChunkSpec, dtypeStr, astypeStr string) (*numcodecsFilter, er
 			}
 		}
 		f.dtype, f.astype = dt, dt
+		f.astypeBig, f.swap = big, in.v2 && big != in.bigEndian
 	}
 	if astypeStr != "" {
 		dt, big, err := parseNumpyDType(astypeStr)
@@ -295,7 +330,6 @@ func parseFilter(in ChunkSpec, dtypeStr, astypeStr string) (*numcodecsFilter, er
 			return nil, err
 		}
 		f.astype, f.astypeBig = dt, big
-		f.astypeBigKnown = strings.HasPrefix(astypeStr, "<") || strings.HasPrefix(astypeStr, ">")
 	}
 	return f, nil
 }
@@ -620,7 +654,7 @@ type categorize struct {
 	big    bool
 }
 
-func (c *categorize) outputBigEndian() (bool, bool) { return c.big, true }
+func (c *categorize) outputBigEndian() bool { return c.big }
 
 func (c *categorize) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	if in.DataType.Kind != KindString && in.DataType.Kind != KindFixedString {
