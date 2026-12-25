@@ -279,6 +279,9 @@ func codecCasesV2() []Case {
 		// An array filter after a bytes filter takes its bytes as its
 		// dtype (#85).
 		{name: "shuffle-delta", dtype: `"<i4"`, filters: []string{`{"id": "shuffle", "elementsize": 4}`, `{"id": "delta", "dtype": "<i4"}`}, safe: true},
+		// A filter computes on the chunk's bytes taken as its dtype, here
+		// float32s as int32s, which loses nothing (#94).
+		{name: "delta-int-on-float", dtype: `"<f4"`, filters: []string{`{"id": "delta", "dtype": "<i4"}`}},
 		{name: "strings-zlib", dtype: `"|O"`, compressors: []string{`{"id": "zlib", "level": 1}`}},
 	}
 	var out []Case

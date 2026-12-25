@@ -181,15 +181,40 @@ func (f *numcodecsFilter) Resolve(in ChunkSpec) (ChunkSpec, error) {
 
 func (f *numcodecsFilter) outputBigEndian() (bool, bool) { return f.astypeBig, f.astypeBigKnown }
 
+// wholeInts reports whether elements of dt are integers that fill their
+// bytes (datetimes and timedeltas are int64 counts): any bytes of that size
+// are one of its values, and reading and writing it changes no bit.
+func wholeInts(dt DataType) bool {
+	switch dt.Kind {
+	case KindInt, KindUint, KindDatetime, KindTimedelta:
+		return dt.Bits == 0
+	}
+	return false
+}
+
+// source returns the data type the filter computes on for chunks of type
+// dt. numcodecs takes a chunk's bytes as the configured dtype, whatever the
+// array's: delta with dtype "<i4" on float32 data differences the bit
+// patterns, and decoding returns them unchanged. An integer dtype of
+// another kind than dt is therefore the type computed on. For numbers,
+// parseFilter refuses the other dtypes of another kind.
+func (f *numcodecsFilter) source(dt DataType) DataType {
+	if f.dtype.Kind != dt.Kind && f.dtype.Size == dt.Size && wholeInts(f.dtype) {
+		return f.dtype
+	}
+	return dt
+}
+
 func (f *numcodecsFilter) Encode(_ context.Context, a *NDArray, in ChunkSpec) (*NDArray, error) {
-	out := f.encode(a, in.DataType, f.astype)
+	out := f.encode(a, f.source(in.DataType), f.astype)
 	out.Shape = in.Shape
 	return out, nil
 }
 
 func (f *numcodecsFilter) Decode(_ context.Context, a *NDArray, in ChunkSpec) (*NDArray, error) {
-	out := f.decode(a, f.astype, in.DataType)
-	out.Shape = in.Shape
+	out := f.decode(a, f.astype, f.source(in.DataType))
+	// The bytes computed as source are the chunk's.
+	out.Shape, out.DataType = in.Shape, in.DataType
 	return out, nil
 }
 
@@ -204,6 +229,16 @@ func parseFilter(in ChunkSpec, dtypeStr, astypeStr string) (*numcodecsFilter, er
 		}
 		if in.DataType.Kind != 0 && dt.Size != in.DataType.Size {
 			return nil, fmt.Errorf("dtype %s does not match the %s data", dtypeStr, in.DataType.Name)
+		}
+		// Numbers taken as a dtype of another kind (see source) keep their
+		// bits only as integers: reading a float32 quiets a signaling NaN,
+		// a bool is one bit, and other types are not one number. numcodecs
+		// loses data through float and bool dtypes too.
+		switch in.DataType.Kind {
+		case KindBool, KindInt, KindUint, KindFloat, KindDatetime, KindTimedelta:
+			if dt.Kind != in.DataType.Kind && !wholeInts(dt) {
+				return nil, fmt.Errorf("dtype %s does not match the %s data", dtypeStr, in.DataType.Name)
+			}
 		}
 		f.dtype, f.astype = dt, dt
 	}

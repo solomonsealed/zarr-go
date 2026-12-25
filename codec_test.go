@@ -459,3 +459,125 @@ func TestArrayFilterAfterBytesRefused(t *testing.T) {
 		}
 	}
 }
+
+// A numcodecs filter computes on the chunk's bytes taken as its dtype,
+// whatever the array's (#94): Delta with dtype "<i4" on float32 data
+// differences the bit patterns, which loses nothing. The chunks are those
+// zarr-python 3.4.1 with numcodecs 0.17.1 writes for the same arrays
+// (consistency/testdata/v2-filter-dtype holds the first).
+func TestFilterDTypeOfAnotherKind(t *testing.T) {
+	ctx := context.Background()
+	const one, two = `"shape":[4],"chunks":[4],"order":"C"`, `"shape":[8],"chunks":[4],"order":"C"`
+	v2 := func(layout, dtype, filters string) string {
+		return `{` + layout + `,"dtype":` + dtype + `,"fill_value":null,"filters":[` + filters + `],"dimension_separator":".","compressor":null,"zarr_format":2}`
+	}
+	v3 := func(dataType, filters string) string {
+		return `{"zarr_format":3,"node_type":"array","shape":[8],"data_type":"` + dataType + `","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4]}},` +
+			`"chunk_key_encoding":{"name":"default"},"fill_value":0,"codecs":[` + filters + `,{"name":"bytes","configuration":{"endian":"little"}}]}`
+	}
+	nan := float32(math.NaN())
+	floats := []float32{1, 2, 1.5, 2.25, float32(math.Copysign(0, -1)), nan, float32(math.Inf(1)), math.Float32frombits(1)}
+	for _, c := range []struct {
+		name, doc string
+		values    any
+		chunks    map[string]string // in hex, by key
+	}{
+		{"delta-int-on-float", v2(two, `"<f4"`, `{"id":"delta","dtype":"<i4","astype":"<i4"}`), floats,
+			map[string]string{"0": "0000803f000080000000c0ff00005000", "1": "000000800000c0ff0000c0ff01008080"}},
+		{"big-endian", v2(two, `">f4"`, `{"id":"delta","dtype":">i4","astype":">i4"}`), floats,
+			map[string]string{"0": "3f80000000800000ffc0000000500000", "1": "80000000ffc00000ffc0000080800001"}},
+		{"fortran-order", v2(`"shape":[2,4],"chunks":[2,4],"order":"F"`, `"<f4"`, `{"id":"delta","dtype":"<i4","astype":"<i4"}`), floats,
+			map[string]string{"0.0": "0000803f00008040000000c00000c03f000000c00000c03f000090c00100f0bf"}},
+		// zarr-python writes the same chunks through its Zarr v3 codec, and
+		// then reads the bit patterns back as values (1065353216 for 1).
+		{"v3-delta-int-on-float", v3("float32", `{"name":"numcodecs.delta","configuration":{"dtype":"<i4"}}`), floats,
+			map[string]string{"c/0": "0000803f000080000000c0ff00005000", "c/1": "000000800000c0ff0000c0ff01008080"}},
+		{"delta-int-on-float64", v2(one, `"<f8"`, `{"id":"delta","dtype":"<i8","astype":"<i8"}`), []float64{0.1, 0.2, 0.30000000000000004, -1e300},
+			map[string]string{"0": "9a9999999999b93f00000000000010009a999999999909006842cd5409b164be"}},
+		// The first element is the uint32 4294967295, not -1.
+		{"delta-uint-on-int-wider", v2(one, `"<i4"`, `{"id":"delta","dtype":"<u4","astype":"<i8"}`), []int32{-1, 2, math.MinInt32, 7},
+			map[string]string{"0": "ffffffff000000000300000000000000feffff7f000000000700008000000000"}},
+		{"delta-int-on-bool", v2(one, `"|b1"`, `{"id":"delta","dtype":"|i1","astype":"|i1"}`), []bool{true, false, true, true},
+			map[string]string{"0": "01ff0100"}},
+		// 65535, 5, 32768 and 100 as float32.
+		{"fixedscaleoffset-uint-on-int", v2(one, `"<i2"`, `{"id":"fixedscaleoffset","scale":1,"offset":0,"dtype":"<u2","astype":"<f4"}`), []int16{-1, 5, math.MinInt16, 100},
+			map[string]string{"0": "00ff7f470000a040000000470000c842"}},
+		// The bit patterns as int64, sign-extended.
+		{"astype-int-on-float", v2(one, `"<f4"`, `{"id":"astype","encode_dtype":"<i8","decode_dtype":"<i4"}`), []float32{1.5, -2, nan, 0.5},
+			map[string]string{"0": "0000c03f00000000000000c0ffffffff0000c07f000000000000003f00000000"}},
+		// After another filter, the dtype is compared with that filter's
+		// output: bytes taken as float32, and the int32s -1, 2, 1000, -30.
+		{"shuffle-delta", v2(one, `"<f4"`, `{"id":"shuffle","elementsize":4},{"id":"delta","dtype":"<i4","astype":"<i4"}`), []float32{1.5, -2, nan, 0.5},
+			map[string]string{"0": "0000000000000000c000c0007fbfbf3e"}},
+		{"fixedscaleoffset-delta", v2(one, `"<f8"`, `{"id":"fixedscaleoffset","scale":10,"offset":0,"dtype":"<f8","astype":"<i4"},{"id":"delta","dtype":"<u4","astype":"<i8"}`), []float64{-0.1, 0.2, 100, -3},
+			map[string]string{"0": "ffffffff000000000300000000000000e603000000000000fafbffff00000000"}},
+		// Integers, datetimes and timedeltas of one size hold the same bits.
+		{"delta-uint-on-int", v2(one, `"<i4"`, `{"id":"delta","dtype":"<u4","astype":"<u4"}`), []int32{-1, 2, math.MinInt32, 7},
+			map[string]string{"0": "ffffffff03000000feffff7f07000080"}},
+		{"delta-int-on-datetime", v2(one, `"<M8[s]"`, `{"id":"delta","dtype":"<i8","astype":"<i8"}`), []int64{0, 1000, -5, 86400},
+			map[string]string{"0": "0000000000000000e80300000000000013fcffffffffffff8551010000000000"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			meta := "a/.zarray"
+			if strings.Contains(c.doc, `"zarr_format":3`) {
+				meta = "a/zarr.json"
+			}
+			// Writing gives zarr-python's chunks.
+			store := NewMemoryStore()
+			must(t, store.Set(ctx, meta, []byte(c.doc)))
+			a, err := OpenArray(ctx, store, "a", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := FromValues(a.Shape(), a.DataType(), c.values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			must(t, a.Set(ctx, data))
+			for key, want := range c.chunks {
+				got, _, _ := store.Get(ctx, "a/"+key, ByteRange{})
+				if hex.EncodeToString(got) != want {
+					t.Errorf("chunk %s: %x, want %s", key, got, want)
+				}
+			}
+			// Reading zarr-python's chunks gives the values, bit for bit.
+			py := NewMemoryStore()
+			must(t, py.Set(ctx, meta, []byte(c.doc)))
+			for key, h := range c.chunks {
+				b, _ := hex.DecodeString(h)
+				must(t, py.Set(ctx, "a/"+key, b))
+			}
+			pa, err := OpenArray(ctx, py, "a", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := pa.ReadAll(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.DataType.Equal(a.DataType()) || !bytes.Equal(got.Data, data.Data) {
+				t.Errorf("read %s % x, want % x", got.DataType, got.Data, data.Data)
+			}
+		})
+	}
+
+	// A dtype of another kind that is not an integer type is refused.
+	// numcodecs loses data through a float or bool dtype (Delta with "<f4"
+	// reads the int32s -5000000, 2, 3, 4 back as -5000000 and three times
+	// -805696), computes on pairs of float32 for "<c8", and fails on "|S4".
+	for name, doc := range map[string]string{
+		"delta float on int":            v2(one, `"<i4"`, `{"id":"delta","dtype":"<f4"}`),
+		"delta bool on uint":            v2(one, `"|u1"`, `{"id":"delta","dtype":"|b1"}`),
+		"delta complex on float":        v2(one, `"<f8"`, `{"id":"delta","dtype":"<c8","astype":"<f8"}`),
+		"delta bytes on int":            v2(one, `"<i4"`, `{"id":"delta","dtype":"|S4","astype":"<i4"}`),
+		"fixedscaleoffset float on int": v2(one, `"<i8"`, `{"id":"fixedscaleoffset","scale":1,"offset":0,"dtype":"<f8","astype":"<i4"}`),
+		"astype float on int":           v2(one, `"<i4"`, `{"id":"astype","encode_dtype":"<i2","decode_dtype":"<f4"}`),
+		"quantize on int":               v2(one, `"<i4"`, `{"id":"quantize","digits":1,"dtype":"<f4"}`),
+		"v3 delta float on int":         v3("int32", `{"name":"numcodecs.delta","configuration":{"dtype":"<f4"}}`),
+	} {
+		_, err := NewArray([]byte(doc), &mapChunks{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

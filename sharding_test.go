@@ -159,6 +159,52 @@ func TestShardEmptiedByFilter(t *testing.T) {
 	}
 }
 
+// A filter with an integer dtype on float data before the sharding codec
+// (#94) writes the shards zarr-python 3.4.1 writes. The fill value at the
+// sharding codec is the array's converted by value, as zarr-python has it:
+// 1 for 1.0, so the inner chunk left out is the one that holds the bit
+// pattern 1, and reading fills it in with that. (zarr-python itself reads
+// such an array as the values of its bit patterns.)
+func TestShardAfterFilterDType(t *testing.T) {
+	ctx := context.Background()
+	codecs := []CodecSpec{
+		Codec("numcodecs.astype", map[string]any{"encode_dtype": "<i8", "decode_dtype": "<i4"}),
+		Sharding([]uint64{2}, []CodecSpec{Bytes("")}, nil, "end"),
+	}
+	for _, c := range []struct{ name, data, shard string }{
+		{"bit pattern of the fill value", "01000000010000000000204000006040",
+			"00002040000000000000604000000000ffffffffffffffffffffffffffffffff000000000000000010000000000000000d74814b"},
+		{"fill values", "0000803f0000803f0000204000006040",
+			"0000803f000000000000803f00000000000020400000000000006040000000000000000000000000100000000000000010000000000000001000000000000000da136a9d"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewMemoryStore()
+			a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{4}, ChunkShape: []uint64{4}, DataType: "float32", FillValue: float32(1), Codecs: codecs}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := hex.DecodeString(c.data)
+			if err := a.Set(ctx, &NDArray{Shape: []uint64{4}, DataType: a.DataType(), Data: raw}); err != nil {
+				t.Fatal(err)
+			}
+			keys := chunkKeys(t, s)
+			if len(keys) != 1 {
+				t.Fatalf("stored %v", keys)
+			}
+			if b, _, _ := s.Get(ctx, keys[0], ByteRange{}); hex.EncodeToString(b) != c.shard {
+				t.Errorf("shard %x, want %s", b, c.shard)
+			}
+			got, err := a.ReadAll(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hex.EncodeToString(got.Data) != c.data {
+				t.Errorf("read %x, want %s", got.Data, c.data)
+			}
+		})
+	}
+}
+
 // peakStore counts the Get calls in progress, each of which waits a while
 // so that calls made in parallel overlap.
 type peakStore struct {

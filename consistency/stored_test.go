@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -356,6 +357,55 @@ func TestV2FilterOrderRecording(t *testing.T) {
 	must(t, g.Write(ctx, []uint64{0}, all))
 	must(t, goStore.Set(ctx, "sd/.zattrs", zattrs))
 	for _, key := range []string{"sd/.zarray", "sd/.zattrs", "sd/0", "sd/1"} {
+		want, _, err := py.Get(ctx, key, zarr.ByteRange{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _, _ := goStore.Get(ctx, key, zarr.ByteRange{}); !bytes.Equal(got, want) {
+			t.Errorf("%s: go %q, zarr-python %q", key, got, want)
+		}
+	}
+}
+
+// TestV2FilterDTypeRecording reads the store zarr-python 3.4.1 with
+// numcodecs 0.17.1 wrote in testdata/v2-filter-dtype, a Zarr v2 float32
+// array whose delta filter has an integer dtype (#94), and writes the same
+// array with Go: the same values, documents and chunks, byte for byte. It
+// was written with
+//
+//	a = zarr.create_array("fd", shape=(8,), chunks=(4,), dtype="<f4", zarr_format=2,
+//	                      filters=[numcodecs.Delta(dtype="<i4")], compressors=None, fill_value=0)
+//	a[:] = np.array([1, 2, 1.5, 2.25, -0.0, np.nan, np.inf, 1e-45], dtype="<f4")
+//
+// TestCodecsV2 compares the same filter with zarr-python live.
+func TestV2FilterDTypeRecording(t *testing.T) {
+	ctx := context.Background()
+	py := zarr.NewLocalStoreReadOnly("testdata/v2-filter-dtype")
+	a, err := zarr.OpenArray(ctx, py, "fd", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := a.ReadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Compared as bytes: the NaN and the negative zero keep their bits.
+	want, _ := zarr.FromSlice([]uint64{8}, []float32{1, 2, 1.5, 2.25, float32(math.Copysign(0, -1)), float32(math.NaN()), float32(math.Inf(1)), math.SmallestNonzeroFloat32})
+	if !bytes.Equal(all.Data, want.Data) {
+		t.Errorf("read % x, want % x", all.Data, want.Data)
+	}
+	m := a.Metadata()
+	zarray, _ := m.Document()
+	zattrs, _ := m.AttributesDocument()
+	goStore := zarr.NewMemoryStore()
+	must(t, goStore.Set(ctx, "fd/.zarray", zarray))
+	g, err := zarr.OpenArray(ctx, goStore, "fd", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t, g.Write(ctx, []uint64{0}, all))
+	must(t, goStore.Set(ctx, "fd/.zattrs", zattrs))
+	for _, key := range []string{"fd/.zarray", "fd/.zattrs", "fd/0", "fd/1"} {
 		want, _, err := py.Get(ctx, key, zarr.ByteRange{})
 		if err != nil {
 			t.Fatal(err)
