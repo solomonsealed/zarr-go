@@ -431,8 +431,9 @@ type byteOrderer interface {
 }
 
 // outputBigEndian returns the byte order in which numcodecs leaves the
-// output of the Zarr v2 filter c for chunks described by in: that of its
-// output data type if it names one, else that of its input.
+// output of the Zarr v2 filter c for chunks described by in: that of the
+// output data type it is configured with, little-endian if that has no mark
+// ("i4"), else that of its input.
 func outputBigEndian(c ArrayToArrayCodec, in ChunkSpec) bool {
 	if bo, ok := c.(byteOrderer); ok {
 		return bo.outputBigEndian()
