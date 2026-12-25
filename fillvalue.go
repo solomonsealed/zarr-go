@@ -316,11 +316,7 @@ func fillJSON(d DataType, f fillValue, format int) any {
 		h := d.Size / 2
 		return []any{floatFillJSON(d, f.fixed, format), floatFillJSON(d, f.fixed[h:], format)}
 	case KindRaw:
-		out := make([]any, len(f.fixed))
-		for i, b := range f.fixed {
-			out[i] = int(b)
-		}
-		return out
+		return byteList(f.fixed)
 	case KindFixedBytes:
 		b := f.fixed
 		if d.Name == "null_terminated_bytes" {
