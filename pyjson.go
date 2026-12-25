@@ -120,23 +120,26 @@ var nonFiniteFloats = [3]float64{math.NaN(), math.Inf(1), math.Inf(-1)}
 func pythonNonFinite(raw []byte) ([]byte, nonFiniteMarks, bool) {
 	// The marks share an exponent that raw does not contain, and overflow
 	// float64, so that decoding one into a float64 fails: E+99999999 and
-	// one zero more than follow it anywhere in raw.
+	// the first number that does not follow it anywhere in raw. If it
+	// occurs n times, one of the n+1 numbers up to n is free, so the marks
+	// stay short whatever raw holds.
 	exp := "E+99999999"
-	zeros := 1
+	n := bytes.Count(raw, []byte(exp))
+	width := len(strconv.Itoa(n))
+	used := make([]bool, n+1)
 	for rest := raw; ; {
-		i := bytes.Index(rest, []byte(exp))
-		if i < 0 {
+		_, after, ok := bytes.Cut(rest, []byte(exp))
+		if !ok {
 			break
 		}
-		rest = rest[i+len(exp):]
-		n := 0
-		for n < len(rest) && rest[n] == '0' {
-			n++
+		if len(after) >= width {
+			if d, err := strconv.ParseUint(string(after[:width]), 10, 64); err == nil && d <= uint64(n) {
+				used[d] = true
+			}
 		}
-		zeros = max(zeros, n+1)
-		rest = rest[n:]
+		rest = after
 	}
-	exp += strings.Repeat("0", zeros)
+	exp += fmt.Sprintf("%0*d", width, slices.Index(used, false))
 	marks := nonFiniteMarks{"1" + exp, "2" + exp, "3" + exp}
 	// A token touching a letter, digit, sign or point, as in -NaN or
 	// NaN1, is not one: it is left for the decoder to refuse.

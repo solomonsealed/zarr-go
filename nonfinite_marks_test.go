@@ -1,7 +1,7 @@
 package zarr
 
 import (
-	"bytes"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"strconv"
@@ -9,31 +9,23 @@ import (
 	"testing"
 )
 
-// slowMarkExponent is the exponent of the marks as pythonNonFinite chose it
-// before: a zero added for as long as the document held the result, with a
-// search of the whole document for each one.
-func slowMarkExponent(raw []byte) string {
-	exp := "E+999999990"
-	for bytes.Contains(raw, []byte(exp)) {
-		exp += "0"
-	}
-	return exp
-}
-
 // TestNonFiniteMarkExponent checks that the marks for bare NaN and Infinity
-// tokens have an exponent the document does not hold: E+99999999 and one
-// zero more than follow it anywhere.
+// tokens have an exponent the document does not hold, that they overflow
+// float64, and that they stay short.
 func TestNonFiniteMarkExponent(t *testing.T) {
 	check := func(doc string) {
 		t.Helper()
 		_, marks, _ := pythonNonFinite([]byte(doc))
-		want := slowMarkExponent([]byte(doc))
 		for i, mark := range marks {
-			if mark != strconv.Itoa(i+1)+want {
-				t.Fatalf("%q: mark %q, want %q", doc, mark, strconv.Itoa(i+1)+want)
+			digits, ok := strings.CutPrefix(mark, strconv.Itoa(i+1)+"E+99999999")
+			if !ok || len(digits) != len(strconv.Itoa(strings.Count(doc, "E+99999999"))) {
+				t.Fatalf("%q: mark %q", doc, mark)
 			}
-			if strings.Contains(doc, mark) {
-				t.Fatalf("%q holds its mark %q", doc, mark)
+			if strings.Contains(doc, mark[1:]) {
+				t.Fatalf("%q holds the exponent of its mark %q", doc, mark)
+			}
+			if _, err := strconv.ParseFloat(mark, 64); err == nil {
+				t.Fatalf("mark %q does not overflow float64", mark)
 			}
 		}
 	}
@@ -51,8 +43,18 @@ func TestNonFiniteMarkExponent(t *testing.T) {
 	} {
 		check(doc)
 	}
+	// Worst case: the n occurrences are followed by the n lowest numbers,
+	// which leaves only the highest candidate.
+	for _, n := range []int{1, 9, 10, 99, 100, 1000} {
+		width := len(strconv.Itoa(n))
+		var doc strings.Builder
+		for i := range n {
+			fmt.Fprintf(&doc, "E+99999999%0*d", width, i)
+		}
+		check(doc.String())
+	}
 	rng := rand.New(rand.NewPCG(3, 4))
-	parts := []string{"E+99999999", "0", "00", "0000", "9", "E+", "NaN", ",", " "}
+	parts := []string{"E+99999999", "0", "00", "0000", "1", "2", "9", "E+", "NaN", ",", " "}
 	for range 20000 {
 		var doc strings.Builder
 		for range rng.IntN(12) {
@@ -62,8 +64,8 @@ func TestNonFiniteMarkExponent(t *testing.T) {
 	}
 }
 
-// TestNonFiniteLongRun reads a document whose only free exponent is past a
-// long run of zeros.
+// TestNonFiniteLongRun reads a document with a long run of zeros after the
+// exponent the marks begin with.
 func TestNonFiniteLongRun(t *testing.T) {
 	const zeros = 100_000
 	v, err := parseOrdered([]byte(`{"a":NaN,"b":"E+99999999` + strings.Repeat("0", zeros) + `"}`))
@@ -79,19 +81,55 @@ func TestNonFiniteLongRun(t *testing.T) {
 	}
 }
 
-// BenchmarkNonFiniteMarks reads documents with a bare NaN and a run of
-// zeros after E+99999999. The time is in proportion to the document's
-// size.
+// manyNonFinite is a document of about size bytes, half of it a run of
+// zeros after E+99999999 and half bare NaN tokens. It holds size/8+1 tokens.
+func manyNonFinite(size int) []byte {
+	return []byte(`{"b":"E+99999999` + strings.Repeat("0", size/2) + `","a":[NaN` + strings.Repeat(",NaN", size/8) + `]}`)
+}
+
+// TestNonFiniteManyMarks bounds the memory used to read a document with a
+// long run of zeros and many NaN tokens: marks as long as the run took
+// 763 MiB for these 64 kB.
+func TestNonFiniteManyMarks(t *testing.T) {
+	const size = 64_000
+	doc := manyNonFinite(size)
+	var v any
+	var err error
+	got := allocated(func() { v, err = parseOrdered(doc) })
+	must(t, err)
+	if got > 16<<20 {
+		t.Errorf("reading %d bytes allocated %d bytes", len(doc), got)
+	}
+	obj, _ := v.(jsonObject)
+	a, _ := obj.get("a")
+	list, _ := a.([]any)
+	if len(list) != size/8+1 {
+		t.Fatalf("a has %d elements, want %d", len(list), size/8+1)
+	}
+	for i, e := range list {
+		if f, ok := e.(float64); !ok || !math.IsNaN(f) {
+			t.Fatalf("a[%d] = %#v, want NaN", i, e)
+		}
+	}
+}
+
+// BenchmarkNonFiniteMarks reads documents with a run of zeros after
+// E+99999999, and one bare NaN or as many as fill the other half. The time
+// is in proportion to the document's size.
 func BenchmarkNonFiniteMarks(b *testing.B) {
-	for _, n := range []int{16_000, 128_000, 1_024_000} {
-		doc := []byte(`{"a":NaN,"b":"E+99999999` + strings.Repeat("0", n) + `"}`)
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
+	bench := func(name string, doc []byte) {
+		b.Run(name, func(b *testing.B) {
 			b.SetBytes(int64(len(doc)))
+			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := parseOrdered(doc); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
+	}
+	for _, n := range []int{16_000, 128_000, 1_024_000} {
+		bench("one/"+strconv.Itoa(n), []byte(`{"a":NaN,"b":"E+99999999`+strings.Repeat("0", n)+`"}`))
+		bench("many/"+strconv.Itoa(n), manyNonFinite(n))
 	}
 }
