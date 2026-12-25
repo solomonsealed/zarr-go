@@ -1082,12 +1082,21 @@ func putFloat(b []byte, dt DataType, f float64) {
 // MarshalJSON encodes {"shape": [...], "dtype": "...", "data": [...]}
 // with data flattened in C order. NaN and infinite floats, which JSON
 // cannot represent, are encoded as null; complex numbers as [re, im];
-// raw/fixed bytes as base64 strings; datetimes as integer counts; structs
-// as objects of their fields, converted alike.
+// raw, fixed and variable-length bytes as base64 strings; datetimes as
+// integer counts; structs as objects of their fields, converted alike.
 func (n *NDArray) MarshalJSON() ([]byte, error) {
 	vals, err := n.Values()
 	if err != nil {
 		return nil, err
+	}
+	if s, ok := vals.([]string); ok && n.DataType.Kind == KindBytes {
+		// Values gives bytes as strings, and a JSON string holds only
+		// UTF-8: any other byte would be written as U+FFFD.
+		enc := make([]string, len(s))
+		for i, e := range s {
+			enc[i] = base64.StdEncoding.EncodeToString([]byte(e))
+		}
+		vals = enc
 	}
 	data, err := jsonValues(vals)
 	if err != nil {
