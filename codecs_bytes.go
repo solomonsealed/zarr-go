@@ -27,6 +27,10 @@ type bytesFuncs struct {
 	name string
 	dec  func([]byte) ([]byte, error)
 	enc  func([]byte) ([]byte, error)
+	// decMax, if set, is dec for a chunk that may decode to at most max
+	// bytes: it stops reading past that, so that a small chunk cannot make
+	// it allocate much more than its array holds.
+	decMax func(in []byte, max int) ([]byte, error)
 	// overhead, if >= 0, is the fixed number of bytes encoding adds.
 	overhead int
 	// fresh is true if dec always returns a new buffer, never its input
@@ -68,7 +72,7 @@ func init() {
 		if c.Level < 0 || c.Level > 9 {
 			return nil, fmt.Errorf("gzip level %d out of range", c.Level)
 		}
-		return bytesFuncs{name: name, fresh: true, dec: gunzip, enc: func(in []byte) ([]byte, error) { return gzipBytes(in, c.Level) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: unbounded(gunzip), decMax: gunzip, enc: func(in []byte) ([]byte, error) { return gzipBytes(in, c.Level) }}, nil
 	})
 	registerBytes([]string{"numcodecs.zlib"}, func(cfg json.RawMessage, _ ChunkSpec, name string) (BytesCodec, error) {
 		c := struct {
@@ -77,7 +81,7 @@ func init() {
 		if err := parseConfig(cfg, &c); err != nil {
 			return nil, err
 		}
-		return bytesFuncs{name: name, fresh: true, dec: unzlib, enc: func(in []byte) ([]byte, error) { return zlibBytes(in, c.Level) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: unbounded(unzlib), decMax: unzlib, enc: func(in []byte) ([]byte, error) { return zlibBytes(in, c.Level) }}, nil
 	})
 	registerBytes([]string{"zstd", "numcodecs.zstd"}, func(cfg json.RawMessage, _ ChunkSpec, name string) (BytesCodec, error) {
 		var c struct {
@@ -113,7 +117,7 @@ func init() {
 		if c.Level < 1 || c.Level > 9 {
 			return nil, fmt.Errorf("bz2 level %d out of range", c.Level)
 		}
-		return bytesFuncs{name: name, fresh: true, dec: unbzip2, enc: func(in []byte) ([]byte, error) { return bz2Compress(in, c.Level) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: unbounded(unbzip2), decMax: unbzip2, enc: func(in []byte) ([]byte, error) { return bz2Compress(in, c.Level) }}, nil
 	})
 	registerBytes([]string{"numcodecs.lzma"}, func(cfg json.RawMessage, _ ChunkSpec, name string) (BytesCodec, error) {
 		c := struct {
@@ -355,26 +359,52 @@ func jenkinsLookup3(k []byte, initval uint32) uint32 {
 	return c
 }
 
-func gunzip(in []byte) ([]byte, error) {
+// unbounded returns dec with no limit on what it decodes.
+func unbounded(dec func(in []byte, max int) ([]byte, error)) func([]byte) ([]byte, error) {
+	return func(in []byte) ([]byte, error) { return dec(in, -1) }
+}
+
+// readAtMost reads all of r, or fails once r has given more than max bytes.
+// A negative max is no limit.
+func readAtMost(r io.Reader, max int) ([]byte, error) {
+	if max < 0 {
+		return io.ReadAll(r)
+	}
+	out, err := io.ReadAll(io.LimitReader(r, int64(max)+1))
+	if err == nil && len(out) > max {
+		return nil, fmt.Errorf("chunk decompresses to more than the %d bytes its array can hold", max)
+	}
+	return out, err
+}
+
+func gunzip(in []byte, max int) ([]byte, error) {
 	r, err := gzip.NewReader(bytes.NewReader(in))
 	if err != nil {
 		return nil, fmt.Errorf("zarr: gzip: %w", err)
 	}
 	defer r.Close()
-	return io.ReadAll(r)
+	out, err := readAtMost(r, max)
+	if err != nil {
+		return nil, fmt.Errorf("zarr: gzip: %w", err)
+	}
+	return out, nil
 }
 
-func unzlib(in []byte) ([]byte, error) {
+func unzlib(in []byte, max int) ([]byte, error) {
 	r, err := zlib.NewReader(bytes.NewReader(in))
 	if err != nil {
 		return nil, fmt.Errorf("zarr: zlib: %w", err)
 	}
 	defer r.Close()
-	return io.ReadAll(r)
+	out, err := readAtMost(r, max)
+	if err != nil {
+		return nil, fmt.Errorf("zarr: zlib: %w", err)
+	}
+	return out, nil
 }
 
-func unbzip2(in []byte) ([]byte, error) {
-	out, err := io.ReadAll(bzip2.NewReader(bytes.NewReader(in)))
+func unbzip2(in []byte, max int) ([]byte, error) {
+	out, err := readAtMost(bzip2.NewReader(bytes.NewReader(in)), max)
 	if err != nil {
 		return nil, fmt.Errorf("zarr: bz2: %w", err)
 	}
