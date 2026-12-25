@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -195,45 +196,6 @@ func TestChunkSizeHeadersAreBounded(t *testing.T) {
 	}
 }
 
-// The numcodecs filters that compute on elements refuse data that is not one
-// real number per element. A delta filter on complex128 data used to panic
-// while the array was opened, and on complex64 it summed the bit patterns.
-func TestNumericFiltersRefuseOtherData(t *testing.T) {
-	v2 := func(dtype, filter string) string {
-		return `{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":` + dtype + `,"compressor":null,"fill_value":null,"order":"C","filters":[` + filter + `]}`
-	}
-	v3 := func(dtype, codec string) string {
-		return `{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"` + dtype + `","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4]}},` +
-			`"chunk_key_encoding":{"name":"default"},"fill_value":[0,0],"codecs":[` + codec + `,{"name":"bytes","configuration":{"endian":"little"}}]}`
-	}
-	for name, doc := range map[string]string{
-		"delta on complex128":            v2(`"<c16"`, `{"id":"delta","dtype":"<c16"}`),
-		"delta on complex64":             v2(`"<c8"`, `{"id":"delta","dtype":"<c8"}`),
-		"delta on fixed-length strings":  v2(`"<U4"`, `{"id":"delta","dtype":"<U4"}`),
-		"delta on fixed-length bytes":    v2(`"|S9"`, `{"id":"delta","dtype":"|S9"}`),
-		"delta on a struct":              v2(`[["a","<i8"],["b","<f8"]]`, `{"id":"delta","dtype":"|V16"}`),
-		"delta to complex128":            v2(`"<f8"`, `{"id":"delta","dtype":"<f8","astype":"<c16"}`),
-		"fixedscaleoffset on complex128": v2(`"<c16"`, `{"id":"fixedscaleoffset","offset":0,"scale":1,"dtype":"<c16","astype":"<i8"}`),
-		"astype on complex128":           v2(`"<c16"`, `{"id":"astype","encode_dtype":"<f8","decode_dtype":"<c16"}`),
-		"v3 delta on complex128":         v3("complex128", `{"name":"numcodecs.delta","configuration":{"dtype":"<c16"}}`),
-	} {
-		_, err := NewArray([]byte(doc), &mapChunks{}, nil)
-		if err == nil || !strings.Contains(err.Error(), "does not support") {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-	// The same filters on real numbers still open.
-	for name, doc := range map[string]string{
-		"delta on int32":      v2(`"<i4"`, `{"id":"delta","dtype":"<i4"}`),
-		"delta on datetime64": v2(`"<M8[s]"`, `{"id":"delta","dtype":"<M8[s]"}`),
-		"astype on float64":   v2(`"<f8"`, `{"id":"astype","encode_dtype":"<f4","decode_dtype":"<f8"}`),
-	} {
-		if _, err := NewArray([]byte(doc), &mapChunks{}, nil); err != nil {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-}
-
 func zstdFrame(t *testing.T, b []byte) []byte {
 	t.Helper()
 	z, err := zstdBytes(b, 19, true)
@@ -299,6 +261,111 @@ func TestCastValueAtIntegerLimits(t *testing.T) {
 		if _, err := FromValues([]uint64{1}, MustDataType(tc.dt), []float64{tc.v}); (err == nil) != tc.ok {
 			t.Errorf("FromValues(%s, %v): %v", tc.dt, tc.v, err)
 		}
+	}
+}
+
+// The numcodecs filters that compute on elements refuse data that is not one
+// real number per element. A delta filter on complex128 data used to panic
+// while the array was opened, and on complex64 it summed the bit patterns.
+func TestNumericFiltersRefuseOtherData(t *testing.T) {
+	v2 := func(dtype, filter string) string {
+		return `{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":` + dtype + `,"compressor":null,"fill_value":null,"order":"C","filters":[` + filter + `]}`
+	}
+	v3 := func(dtype, codec string) string {
+		return `{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"` + dtype + `","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4]}},` +
+			`"chunk_key_encoding":{"name":"default"},"fill_value":[0,0],"codecs":[` + codec + `,{"name":"bytes","configuration":{"endian":"little"}}]}`
+	}
+	for name, doc := range map[string]string{
+		"delta on complex128":            v2(`"<c16"`, `{"id":"delta","dtype":"<c16"}`),
+		"delta on complex64":             v2(`"<c8"`, `{"id":"delta","dtype":"<c8"}`),
+		"delta on fixed-length strings":  v2(`"<U4"`, `{"id":"delta","dtype":"<U4"}`),
+		"delta on fixed-length bytes":    v2(`"|S9"`, `{"id":"delta","dtype":"|S9"}`),
+		"delta on a struct":              v2(`[["a","<i8"],["b","<f8"]]`, `{"id":"delta","dtype":"|V16"}`),
+		"delta to complex128":            v2(`"<f8"`, `{"id":"delta","dtype":"<f8","astype":"<c16"}`),
+		"fixedscaleoffset on complex128": v2(`"<c16"`, `{"id":"fixedscaleoffset","offset":0,"scale":1,"dtype":"<c16","astype":"<i8"}`),
+		"astype on complex128":           v2(`"<c16"`, `{"id":"astype","encode_dtype":"<f8","decode_dtype":"<c16"}`),
+		"v3 delta on complex128":         v3("complex128", `{"name":"numcodecs.delta","configuration":{"dtype":"<c16"}}`),
+		// Integers in another byte order than the elements are held in.
+		"big-endian int64 on complex64":     v2(`"<c8"`, `{"id":"delta","dtype":">i8"}`),
+		"int64 on big-endian complex64":     v2(`">c8"`, `{"id":"delta","dtype":"<i8"}`),
+		"big-endian int64, both, complex64": v2(`">c8"`, `{"id":"delta","dtype":">i8"}`),
+		"big-endian int64 on bytes":         v2(`"|S8"`, `{"id":"delta","dtype":">i8"}`),
+		"int32 on big-endian strings":       v2(`">U1"`, `{"id":"delta","dtype":"<i4"}`),
+	} {
+		_, err := NewArray([]byte(doc), &mapChunks{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "does not support") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// The same filters on real numbers still open.
+	for name, doc := range map[string]string{
+		"delta on int32":      v2(`"<i4"`, `{"id":"delta","dtype":"<i4"}`),
+		"delta on datetime64": v2(`"<M8[s]"`, `{"id":"delta","dtype":"<M8[s]"}`),
+		"astype on float64":   v2(`"<f8"`, `{"id":"astype","encode_dtype":"<f4","decode_dtype":"<f8"}`),
+	} {
+		if _, err := NewArray([]byte(doc), &mapChunks{}, nil); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// numcodecs takes a chunk's bytes as the filter's dtype, so with an integer
+// dtype of the same size the filters work on data of any type. The chunks
+// are those numcodecs 0.17.1 writes.
+func TestIntegerFiltersOnOtherData(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct{ name, dtype, filters, data, chunk string }{
+		{"complex64, delta", `"<c8"`, `{"id":"delta","dtype":"<i8","astype":"<i8"}`,
+			"0000803f0000004000004040000080bf00000080000000c00000c07f00000080",
+			"0000803f000000400000c0000000807f0000c03f000080000000c0ffffffffbf"},
+		{"complex64, shuffle, delta", `"<c8"`, `{"id":"shuffle","elementsize":8},{"id":"delta","dtype":"<u8","astype":"<u8"}`,
+			"0000803f0000004000004040000080bf00000080000000c00000c07f00000080",
+			"0000000000000000804000c03f40807f80bfff3fc0bf7f800080000040bfc080"},
+		{"fixed-length bytes, delta", `"|S4"`, `{"id":"delta","dtype":"<i4","astype":"<i4"}`,
+			"6162000061626364fffe000000000000",
+			"61620000000063649e9c9d9b0101ffff"},
+		{"fixed-length bytes, astype", `"|S4"`, `{"id":"astype","encode_dtype":"<i8","decode_dtype":"<i4"}`,
+			"6162000061626364fffe000000000000",
+			"61620000000000006162636400000000fffe0000000000000000000000000000"},
+		{"string, delta", `"<U1"`, `{"id":"delta","dtype":"<u4","astype":"<u4"}`,
+			"61000000e9000000000000007a000000",
+			"610000008800000017ffffff7a000000"},
+		{"big-endian string, delta", `">U1"`, `{"id":"delta","dtype":">i4","astype":">i4"}`,
+			"61000000e9000000000000007a000000",
+			"0000006100000088ffffff170000007a"},
+		{"raw bytes, delta", `"|V8"`, `{"id":"delta","dtype":"<i8","astype":"<i8"}`,
+			"61626364656667680101010101010101ffffffffffffffff0000000000000000",
+			"6162636465666768a09e9d9c9b9a9998fefefefefefefefe0100000000000000"},
+		{"struct, delta", `[["a","<i4"],["b","<f4"]]`, `{"id":"delta","dtype":"<i8","astype":"<i8"}`,
+			"010000000000204003000000000080bf00000000000000000700000000001041",
+			"0100000000002040020000000000607ffdffffffffff7f400700000000001041"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := `{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":` + c.dtype + `,"compressor":null,"fill_value":null,"order":"C","filters":[` + c.filters + `]}`
+			a, err := NewArray([]byte(doc), &mapChunks{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, spec := a.chunkSpec([]uint64{0})
+			chunk, err := hex.DecodeString(c.chunk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := a.pipe.decode(ctx, chunk, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h := hex.EncodeToString(got.Data); h != c.data {
+				t.Errorf("read %s, want %s", h, c.data)
+			}
+			b, err := a.pipe.encode(ctx, got, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h := hex.EncodeToString(b); h != c.chunk {
+				t.Errorf("wrote %s, want %s", h, c.chunk)
+			}
+		})
 	}
 }
 
