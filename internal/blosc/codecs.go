@@ -248,8 +248,11 @@ func plausibleSplit(format int, split []byte, n int) bool {
 		// A long match adds at most 255 bytes per input byte.
 		return m <= 256*c+64
 	case formatSnappy:
+		// The split states its own decoded length, which proves nothing
+		// about what it holds. A copy adds at most 64 bytes per 3 input
+		// bytes.
 		dl, err := snappy.DecodedLen(split)
-		return err == nil && dl == n
+		return err == nil && dl == n && m <= 32*c
 	case formatZlib:
 		// Deflate cannot exceed ~1032:1.
 		return m <= 1100*c+1024
