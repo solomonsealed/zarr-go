@@ -169,6 +169,12 @@ func TestDeltaFirstNumberPlaces(t *testing.T) {
 		})
 	}
 
+	// Behind shuffle, CreateArray tries delta on an empty chunk, which has no
+	// first number.
+	_, err := CreateArray(ctx, NewMemoryStore(), "a", ArraySpec{ZarrFormat: 2, Shape: []uint64{4}, ChunkShape: []uint64{4}, DataType: "<i2",
+		Filters: []CodecSpec{Codec("shuffle", map[string]any{"elementsize": 2}), Codec("delta", config)}}, nil)
+	must(t, err)
+
 	// A shard is written as a whole or not at all.
 	store := NewMemoryStore()
 	a, err := CreateArray(ctx, store, "a", ArraySpec{Shape: []uint64{8}, ChunkShape: []uint64{4}, ShardShape: []uint64{8}, DataType: "int16",

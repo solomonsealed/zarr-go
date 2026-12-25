@@ -356,15 +356,17 @@ Icechunk repositories.
   refuses such arrays.
 - With a signed integer `astype`, `delta` refuses a chunk whose first number
   does not fit it, such as 300 with `"|i1"`, or NaN, and the write fails, as in
-  numcodecs. The other numbers are added to the first, so the chunk would be
-  lost; zarr-go up to v0.3.1 stored it without an error. The first number can
-  be the fill value, if the write leaves out the start of a chunk that is not
-  stored yet. The numcodecs filters refuse no other number that does not fit.
-  As in numcodecs, later differences, numbers for an unsigned `astype` and
-  those that `astype` or `fixedscaleoffset` turn into integers are cut off
-  without an error. Unlike numcodecs, zarr-go writes unsigned numbers that wrap
-  around and back: 40000 as `"<u2"` with `"<i2"` is stored as -25536, which
-  both read as 40000.
+  numcodecs. The other numbers are added to the first, so they would usually be
+  wrong, too; zarr-go up to v0.3.1 stored such a chunk without an error. The
+  first number can be the fill value, if the write leaves out the start of a
+  chunk that is not stored yet. The numcodecs filters refuse no other number
+  that does not fit. As in numcodecs, later differences, numbers for an
+  unsigned `astype` and those that `astype` or `fixedscaleoffset` turn into
+  integers are cut off without an error. Unlike numcodecs, zarr-go writes
+  unsigned numbers that wrap around and back: 40000 as `"<u2"` with `"<i2"` is
+  stored as -25536, which both read as 40000. numcodecs adds up `"<u8"` numbers
+  with a signed `astype` in float64, though, and can misread chunks with
+  numbers above 2^53, even those it wrote.
 - If the `dtype` or `astype` of `delta` is a float, the stored differences are
   added up in the type NumPy promotes the two to, as in numcodecs. zarr-go up
   to v0.3.1 took `astype` and misread arrays such as `"<f8"` ones with

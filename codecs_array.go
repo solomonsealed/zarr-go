@@ -381,9 +381,9 @@ func sumType(a, b DataType) DataType {
 
 // checkFirst refuses a chunk for delta if to, the astype, is a signed integer
 // type that does not hold the first number. The others are added to that one,
-// so a wrong one spoils the chunk. numcodecs refuses it too: for signed integers
-// NumPy checks the assignment enc[0] = arr[0], but not the array of differences
-// that follows. Of the other types it checks neither.
+// so they would usually be wrong, too. numcodecs also refuses it: for signed
+// integers NumPy checks the assignment enc[0] = arr[0], but not the array of
+// differences that follows. Of the other types it checks neither.
 //
 // numcodecs also refuses unsigned numbers that wrap around and back. As an
 // int16, 40000 is -25536, which reads as the uint16 40000, here and in

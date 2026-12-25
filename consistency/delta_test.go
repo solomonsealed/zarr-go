@@ -13,8 +13,8 @@ import (
 
 // TestDeltaFirstNumber compares which first numbers of a chunk delta refuses
 // (#125), for every pair of number types, on castValues. numcodecs refuses
-// those that do not fit a signed integer astype. Go has to refuse the same ones
-// and no others, except unsigned numbers that wrap around and back.
+// those that do not fit a signed integer astype. Go has to refuse no others, and
+// the same ones except unsigned numbers that wrap around and back.
 func TestDeltaFirstNumber(t *testing.T) {
 	o := pythonOracle(t)
 	ctx := context.Background()
