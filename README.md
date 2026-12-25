@@ -315,13 +315,21 @@ Icechunk repositories.
   data through the first two. In Zarr v3, zarr-python 3.4.1 writes the same
   chunks, but reads float data back as the values of its bit patterns.
 - A Zarr v2 filter (`delta`, `fixedscaleoffset`, `quantize`, `astype`) whose
-  `dtype` has the other byte order than the data computes on the elements
-  with their bytes reversed, as numcodecs does. `delta` on integers loses
-  nothing that way; other filters can lose data, as they do in numcodecs.
-  zarr-go up to v0.3.1 ignored that byte order, so arrays it wrote with such
-  a filter read as other values now, as in zarr-python. To keep one, copy it
-  with that version to an array whose filter has the data's byte order.
-  Zarr v3 data has no byte order, so there the one of a `dtype` is ignored.
+  `dtype` has the other byte order than the data that reaches it (behind
+  another filter, that filter's output) computes on the elements with their
+  bytes reversed, as numcodecs does. That can lose data, as it does in
+  numcodecs. `delta` on integers loses nothing without an `astype`. With a
+  narrower one the reversed differences rarely fit, and the data is lost:
+  numcodecs refuses some of those arrays, zarr-go writes them all without an
+  error. Zarr v3 data has no byte order, so there the one of a `dtype` is
+  ignored.
+- zarr-go up to v0.3.1 ignored the byte order of such a `dtype`. It also gave
+  an `astype` or `encode_dtype` without a byte order mark (`"i4"`) the one of
+  the data; now it is little-endian, as in numcodecs. zarr-go and numcodecs
+  store the mark, so only documents of other programs can lack it. Arrays
+  that zarr-go wrote with such a filter read as other values now, as in
+  zarr-python. To keep one, copy it with v0.3.1 to a new array whose filters
+  have the byte order of the data that reaches them.
 - Zarr v3 metadata is written back as it was stored, with the changes made
   to it and the normalizations zarr-python 3.4.2 applies to the fill value,
   `μs` time units, rectilinear grids and the `template` chunk key encoding; zarr-python re-renders all of it,

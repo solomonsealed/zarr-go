@@ -29,6 +29,13 @@ func TestFilterDTypeByteOrder(t *testing.T) {
 		// Without astype the output has the dtype's byte order. Without a
 		// mark that is the machine's: little-endian, as zarr-go takes it.
 		{"delta-without-astype", "", ">i4", `{"id":"delta","dtype":"i4"}`, ints, "000000ff00000101000002e800010e88", nil},
+		// So is an output type without a mark, also if the dtype has the
+		// data's byte order.
+		{"delta-to-unmarked", "", ">i4", `{"id":"delta","dtype":">i4","astype":"i4"}`, ints, "ff00000001000000e8020000880d0100", nil},
+		{"astype-to-unmarked", "", ">i4", `{"id":"astype","encode_dtype":"int64","decode_dtype":">i4"}`, ints, "ff000000000000000001000000000000e8030000000000007011010000000000", nil},
+		// Reversed, 256, 1, 2 and 3 are 1, 256, 512 and 768. Their
+		// differences do not fit an int8, so numcodecs loses them.
+		{"delta-to-narrower", "", ">i2", `{"id":"delta","dtype":"<i2","astype":"|i1"}`, []int16{256, 1, 2, 3}, "01ff0000", []int16{256, 0, 0, 0}},
 		{"delta-uint-on-float", "", "<f4", `{"id":"delta","dtype":">u4","astype":"<u4"}`, []float32{1.5, -2, 0.1, 280.55}, "3fc000008140ffff7dcbcccd06c07998", nil},
 		{"delta-int-on-datetime", "", ">M8[s]", `{"id":"delta","dtype":"<i8","astype":"<i8"}`, []int64{0, 1000, -5, 86400}, "000000000000000000000000000003e8fffffffffffffc130100000000015184", nil},
 		{"fixedscaleoffset", "", ">i2", `{"id":"fixedscaleoffset","scale":1,"offset":5,"dtype":"<i2","astype":">i4"}`, []int16{1, 2, -300, 7}, "000000fb000001fbffffd4f9000006fb", nil},
