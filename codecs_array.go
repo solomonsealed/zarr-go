@@ -156,18 +156,64 @@ func castArray(a *NDArray, from, to DataType) *NDArray {
 // data type (astype).
 type numcodecsFilter struct {
 	dtype, astype  DataType
+	dtypeBig       bool
 	astypeBig      bool
 	astypeBigKnown bool
 	encode, decode func(a *NDArray, in, out DataType) *NDArray
 	requireFloat   bool
 }
 
+// realNumbers reports whether elements of dt are single real numbers, which
+// readNumeric and writeNumeric handle: not complex numbers, strings, raw
+// bytes or structs.
+func realNumbers(dt DataType) bool {
+	switch dt.Kind {
+	case KindBool, KindInt, KindUint, KindFloat, KindDatetime, KindTimedelta:
+		return true
+	}
+	return false
+}
+
+// integerView reports whether the elements of in, of any fixed-size type,
+// are numbers to the filter: numcodecs takes a chunk's bytes as the filter's
+// dtype, and any bytes are integers of their size. Elements are held here
+// with each number in them swapped to little-endian, so the integers are the
+// ones numcodecs computes on only if the byte orders agree and swapping an
+// element's numbers, if it has to be done, reverses the whole element.
+func (f *numcodecsFilter) integerView(in ChunkSpec) bool {
+	switch f.dtype.Kind {
+	case KindInt, KindUint, KindDatetime, KindTimedelta:
+	default:
+		return false
+	}
+	size := in.DataType.Size
+	if f.dtype.Size != size || f.dtype.Bits != 0 {
+		return false
+	}
+	units := in.DataType.swapUnits()
+	switch {
+	case size == 1:
+		return true
+	case len(units) == 1 && units[0][1] == size:
+		return f.dtypeBig == in.bigEndian
+	}
+	return !f.dtypeBig && (len(units) == 0 || !in.bigEndian)
+}
+
 func (f *numcodecsFilter) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	if f.requireFloat && in.DataType.Kind != KindFloat {
 		return in, fmt.Errorf("needs floating-point data, not %s", in.DataType.Name)
 	}
-	if in.DataType.Variable() {
-		return in, fmt.Errorf("does not support %s data", in.DataType.Name)
+	// The filters read each element as one real number. Of anything else
+	// they would read the first eight bytes, or panic on a wider element.
+	from := in.DataType
+	if f.integerView(in) {
+		from = f.dtype
+	}
+	for _, dt := range []DataType{from, f.astype} {
+		if !realNumbers(dt) {
+			return in, fmt.Errorf("does not support %s data", dt.Name)
+		}
 	}
 	out := in
 	out.DataType = f.astype
@@ -223,10 +269,11 @@ func (f *numcodecsFilter) Decode(_ context.Context, a *NDArray, in ChunkSpec) (*
 func parseFilter(in ChunkSpec, dtypeStr, astypeStr string) (*numcodecsFilter, error) {
 	f := &numcodecsFilter{dtype: in.DataType, astype: in.DataType, astypeBig: in.bigEndian}
 	if dtypeStr != "" {
-		dt, _, err := parseNumpyDType(dtypeStr)
+		dt, big, err := parseNumpyDType(dtypeStr)
 		if err != nil {
 			return nil, err
 		}
+		f.dtypeBig = big
 		if in.DataType.Kind != 0 && dt.Size != in.DataType.Size {
 			return nil, fmt.Errorf("dtype %s does not match the %s data", dtypeStr, in.DataType.Name)
 		}
