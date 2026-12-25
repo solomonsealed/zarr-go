@@ -388,6 +388,74 @@ func TestLZMA2ChunkProps(t *testing.T) {
 	}
 }
 
+// TestBlockDeclaresHugeSize: a block header may declare up to 2^63-1
+// uncompressed bytes. liblzma takes the size and fails when the block ends
+// short of it; the results below are those of Python's lzma.decompress.
+// The largest size made the read limit in readAll wrap, and the
+// slice-bounds panic came back as an internal error (#96).
+func TestBlockDeclaresHugeSize(t *testing.T) {
+	in := []byte("hello hello hello")
+	valid, err := Compress(in, FormatXZ, -1, -1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, usize := range []uint64{1<<63 - 1, 1 << 62} {
+		block := emptyBlockXZ(0, usize)
+		header := block[:len(block)-4] // without the LZMA2 end marker and the padding
+		for _, c := range []struct {
+			name string
+			in   []byte
+			want error // nil: the first stream decodes and the rest is ignored
+		}{
+			{"block", block, ErrCorrupt},
+			{"header only", header, ErrTruncated},
+			{"block after a stream", append(append([]byte{}, valid...), block...), nil},
+			{"header only after a stream", append(append([]byte{}, valid...), header...), ErrTruncated},
+		} {
+			out, err := Decompress(c.in, FormatXZ, nil)
+			mustNotPanicErr(t, err)
+			if !errors.Is(err, c.want) || err == nil && !bytes.Equal(out, in) {
+				t.Errorf("size %d, %s: decoded %d bytes, err %v; want %v", usize, c.name, len(out), err, c.want)
+			}
+		}
+	}
+	// A compressed size the input cannot hold is an error, not a panic.
+	for _, csize := range []uint64{1<<63 - 1, 1 << 62} {
+		_, err := Decompress(emptyBlockXZ(csize, 0), FormatXZ, nil)
+		mustNotPanicErr(t, err)
+		if err == nil {
+			t.Errorf("compressed size %d accepted", csize)
+		}
+	}
+}
+
+// emptyBlockXZ returns the start of an .xz stream (no check) whose block
+// holds no data and whose header declares the given sizes; zero leaves a
+// size out of the header.
+func emptyBlockXZ(csize, usize uint64) []byte {
+	out := append([]byte{}, streamMagic...)
+	out = append(out, 0, CheckNone)
+	out = binary.LittleEndian.AppendUint32(out, crc32.ChecksumIEEE(out[6:8]))
+	h := []byte{0, 0}
+	if csize != 0 {
+		h[1] |= 0x40
+		h = appendVLI(h, csize)
+	}
+	if usize != 0 {
+		h[1] |= 0x80
+		h = appendVLI(h, usize)
+	}
+	h = append(h, 0x21, 1, 0) // LZMA2 with a 4 KiB dictionary
+	for (len(h)+4)%4 != 0 {
+		h = append(h, 0)
+	}
+	h[0] = byte((len(h)+4)/4 - 1)
+	h = binary.LittleEndian.AppendUint32(h, crc32.ChecksumIEEE(h))
+	out = append(out, h...)
+	// The LZMA2 end marker and the block padding.
+	return append(out, 0, 0, 0, 0)
+}
+
 // TestFarMatchRetry: without a known size, decoding first tries a
 // dictionary of max(64 KiB, 16*len(input)) and must transparently retry with
 // the full one when a match reaches further back. Also checks the .xz index
@@ -651,6 +719,9 @@ func FuzzDecompress(f *testing.F) {
 		}
 	}
 	f.Add([]byte{}, uint8(2))
+	// A block header that declares the largest uncompressed size (#96).
+	f.Add(emptyBlockXZ(0, 1<<63-1), uint8(FormatAuto))
+	f.Add(emptyBlockXZ(0, 1<<63-1), uint8(FormatXZ))
 	f.Fuzz(func(t *testing.T, data []byte, sel uint8) {
 		format := int(sel % 4)
 		var filters []Filter
