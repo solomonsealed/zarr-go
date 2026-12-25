@@ -56,6 +56,11 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 		if !ok {
 			return bad()
 		}
+		// No integer type holds 2^64 or more, and Int builds every digit
+		// of the number: a quarter of a gigabyte for 1e646456990.
+		if n.MantExp(nil) > 64 {
+			return bad()
+		}
 		i, acc := n.Int(nil)
 		if acc != big.Exact {
 			return bad()

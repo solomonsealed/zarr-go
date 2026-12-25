@@ -77,6 +77,10 @@ func TestFillValueSpec(t *testing.T) {
 		{"uint8", `-1`, "", ``, ``},
 		{"uint64", `18446744073709551615`, "ffffffffffffffff", `18446744073709551615`, ``},
 		{"int64", `-9223372036854775808`, "0000000000000080", `-9223372036854775808`, ``},
+		{"uint64", `18446744073709551616`, "", ``, ``},
+		{"int64", `9223372036854775808`, "", ``, ``},
+		{"int64", `-9223372036854775809`, "", ``, ``},
+		{"uint64", `1.8446744073709551615e19`, "ffffffffffffffff", `18446744073709551615`, ``},
 		{"int16", `1.0`, "0100", `1`, ``},
 		{"int16", `1e2`, "6400", `100`, ``},
 		{"int16", `1.5`, "", ``, ``},
@@ -122,6 +126,36 @@ func TestFillValueSpec(t *testing.T) {
 			b, err := marshalPython(fillJSON(d, f, format), -1)
 			if err != nil || string(b) != want {
 				t.Errorf("%s %s: v%d writes %s (%v), want %s", tc.dt, tc.in, format, b, err, want)
+			}
+		}
+	}
+}
+
+// TestFillValueFarOutOfRange checks that an integer fill value that no type
+// holds is refused before it is converted: the conversion builds every
+// digit of the number, 40 MiB of them for 1e100000000.
+func TestFillValueFarOutOfRange(t *testing.T) {
+	pair := Struct(StructField{Name: "a", Type: MustDataType("int16")}, StructField{Name: "b", Type: MustDataType("float32")})
+	for _, tc := range []struct {
+		dt DataType
+		in string
+	}{
+		{MustDataType("int8"), `1e100000000`},
+		{MustDataType("int64"), `-1e100000000`},
+		{MustDataType("uint64"), `1e646456990`},
+		{MustDataType("uint64"), `1e20`},
+		{Datetime64("s", 1), `1e100000000`},
+		{Timedelta64("ms", 10), `-1e100000000`},
+		{pair, `{"a": 1e100000000, "b": 0}`},
+	} {
+		for _, parse := range []func(json.RawMessage, DataType) (fillValue, error){parseFillValue, parseV2Fill} {
+			var err error
+			n := allocated(func() { _, err = parse(json.RawMessage(tc.in), tc.dt) })
+			if err == nil {
+				t.Errorf("%s %s: accepted", tc.dt.Name, tc.in)
+			}
+			if n > 1<<20 {
+				t.Errorf("%s %s: refusing it allocated %d KiB", tc.dt.Name, tc.in, n>>10)
 			}
 		}
 	}
