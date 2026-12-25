@@ -78,6 +78,9 @@ type ChunkSpec struct {
 	// fillFrom is the value FillValue was converted from, in its own data
 	// type, behind numcodecs filters (see keepFill); nil elsewhere.
 	fillFrom *NDArray
+	// filterFill has numcodecs filters transform the fill value instead (see
+	// resolveFill).
+	filterFill bool
 
 	bigEndian bool // Zarr v2: the dtype's stored byte order
 	v2        bool // building a Zarr v2 pipeline
@@ -87,9 +90,14 @@ func (s ChunkSpec) fill() fillValue { return fillOf(s.FillValue) }
 
 // isFill reports whether every element of a, a chunk s describes, equals the
 // fill value. One that was converted has to equal the original by value, as
-// for zarr-python: no integer equals a fill value of 0.5 or NaN.
+// for zarr-python: no integer equals a fill value of 0.5 or NaN. Nor does a
+// number equal a time: zarr-python cannot turn NaT, or most other times, into
+// the integers of a missing inner chunk.
 func (s ChunkSpec) isFill(a *NDArray) bool {
 	if s.fillFrom != nil {
+		if k := s.fillFrom.DataType.Kind; k != s.DataType.Kind && (k == KindDatetime || k == KindTimedelta) {
+			return false
+		}
 		from, to := readNumeric(s.fillFrom.DataType, s.fillFrom.Data), readNumeric(s.DataType, s.FillValue.Data)
 		if !numericEqual(from, to) && !(math.IsNaN(from.float()) && math.IsNaN(to.float())) {
 			return false
@@ -309,6 +317,26 @@ func buildPipeline(specs []CodecSpec, in ChunkSpec, v2 bool) (*pipeline, error) 
 		p.names = append(p.names, "bytes")
 	}
 	return p, nil
+}
+
+// resolveFill calls build with in, which describes an array's chunks, and
+// returns its result and the spec it succeeded with.
+//
+// Behind a numcodecs filter, scale_offset and cast_value can refuse the
+// array's fill value though they take the filtered data: 1000 is no uint8,
+// but 0 is, which fixedscaleoffset with that offset makes of it. zarr-python
+// refuses such an array. zarr-go up to v0.3.1 passed the fill value through
+// the filters too, and for these arrays it still does: they stay readable.
+func resolveFill[T any](in ChunkSpec, build func(ChunkSpec) (T, error)) (T, ChunkSpec, error) {
+	out, err := build(in)
+	if err != nil {
+		filtered := in
+		filtered.filterFill = true
+		if out, err := build(filtered); err == nil {
+			return out, filtered, nil
+		}
+	}
+	return out, in, err
 }
 
 // filterOnBytes runs a Zarr v2 array filter that follows a bytes filter

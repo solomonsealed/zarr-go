@@ -298,7 +298,8 @@ func (s ArraySpec) build() (*Metadata, error) {
 		}
 	}
 	elem := ChunkSpec{Shape: chunks, DataType: dt, FillValue: fill.ndarray(dt)}
-	if codecs, err = evolveCodecs(codecs, elem); err != nil {
+	codecs, _, err = resolveFill(elem, func(in ChunkSpec) ([]CodecSpec, error) { return evolveCodecs(codecs, in) })
+	if err != nil {
 		return nil, err
 	}
 	var grid chunkGrid = regularGrid(chunks)
@@ -431,7 +432,7 @@ func specFormat(format int) (int, error) {
 // before anything is stored. Stored metadata is not checked this way:
 // arrays that cannot be written can still be read.
 func checkWritable(m *Metadata) error {
-	p, err := chunkPipeline(m, m.chunkSpec())
+	p, _, err := chunkPipeline(m)
 	if err == nil {
 		err = p.checkEncoders()
 	}

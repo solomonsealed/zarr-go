@@ -329,7 +329,9 @@ Icechunk repositories.
   `fixedscaleoffset` with an offset), arrays it wrote with inner chunks left
   out read as other values now, as they always did in zarr-python. Rewriting
   them first, with that version and `WriteEmptyChunks`, stores every inner
-  chunk.
+  chunk. The old rule still holds where a `scale_offset` or `cast_value`
+  behind the filter cannot encode the array's fill value: zarr-python
+  refuses such arrays.
 - Arrays whose chunk key template gives several chunks the same key
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.

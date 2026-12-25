@@ -143,12 +143,18 @@ The comparison works around these; Go handles each case correctly.
   a float32 array, where TensorStore reads it zero-extended. Go refuses hex
   of the wrong width.
 
-Two rules are shared rather than worked around, so that both store the same
-chunks. Any NaN counts as a NaN fill value, so a chunk of NaNs with other
-bits is not stored and reads back as the fill. And in shards behind a
-`numcodecs.*` filter, a missing inner chunk holds the array's fill value
-converted to the filter's output type, not the filtered fill value, which
-the specifications of `scale_offset` and `cast_value` prescribe for those.
+Two rules are shared rather than worked around. Any NaN counts as a NaN fill
+value, so a chunk of NaNs with other bits is not stored and reads back as
+the fill; Go does the same so that both store the same chunks. And in shards
+behind a `numcodecs.*` filter, a missing inner chunk holds the array's fill
+value converted to the filter's output type, not the filtered fill value,
+which the specifications of `scale_offset` and `cast_value` prescribe for
+those. The inner chunks left out there can differ, but each reads the
+other's shards. Behind `bitround` (unless it keeps every bit), zarr-python
+also stores those that hold a fill value other than 0, because it compares
+their bit patterns with it. And where a filter turns `timedelta64` into
+integers, Go stores those that hold the fill value: for most units,
+zarr-python cannot read a shard without them.
 
 zarr-python 3.4.1 fixed one issue listed for 3.4.0: reading a single
 element of a `variable_length_bytes` array no longer drops trailing NUL

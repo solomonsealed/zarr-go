@@ -171,6 +171,11 @@ func (f *numcodecsFilter) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	}
 	out := in
 	out.DataType = f.astype
+	// The fill value through the filter.
+	if in.FillValue != nil {
+		out.FillValue = f.encode(in.FillValue, in.DataType, f.astype)
+		out.FillValue.Shape = []uint64{}
+	}
 	return keepFill(in, out), nil
 }
 
@@ -179,8 +184,9 @@ func (f *numcodecsFilter) Resolve(in ChunkSpec) (ChunkSpec, error) {
 // not applied to it: zarr-python leaves the fill value alone, so a missing
 // inner chunk of a shard behind these filters holds the array's fill value.
 // (scale_offset and cast_value do transform it, as they are specified to.)
+// With filterFill, out keeps its own fill value, the filtered one.
 func keepFill(in, out ChunkSpec) ChunkSpec {
-	if in.FillValue != nil {
+	if in.FillValue != nil && !in.filterFill {
 		out.fillFrom = cmp.Or(in.fillFrom, in.FillValue)
 		out.FillValue = castArray(out.fillFrom, out.fillFrom.DataType, out.DataType)
 	}
@@ -501,9 +507,10 @@ func (packBits) Resolve(in ChunkSpec) (ChunkSpec, error) {
 	if in.DataType.Kind != KindBool {
 		return in, fmt.Errorf("packbits needs bool data, not %s", in.DataType.Name)
 	}
-	n := numElements(in.Shape)
-	u8 := MustDataType("uint8")
-	return keepFill(in, ChunkSpec{Shape: []uint64{1 + (n+7)/8}, DataType: u8, FillValue: fillValue{fixed: []byte{0}}.ndarray(u8)}), nil
+	out := in
+	out.Shape, out.DataType = []uint64{1 + (numElements(in.Shape)+7)/8}, MustDataType("uint8")
+	out.FillValue = fillValue{fixed: []byte{0}}.ndarray(out.DataType)
+	return keepFill(in, out), nil
 }
 
 func (packBits) Encode(_ context.Context, a *NDArray, in ChunkSpec) (*NDArray, error) {
