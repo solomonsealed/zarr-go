@@ -337,6 +337,9 @@ func (f *filterOnBytes) spec(n int) ChunkSpec {
 	return ChunkSpec{Shape: []uint64{uint64(n)}, DataType: f.in, bigEndian: f.inBig, v2: true}
 }
 
+// EncodedSize implements EncodedSizer.
+func (f *filterOnBytes) EncodedSize(n int) int { return n / f.in.Size * f.out.Size }
+
 func (f *filterOnBytes) Encode(b []byte) ([]byte, error) {
 	if len(b)%f.in.Size != 0 {
 		return nil, fmt.Errorf("zarr: %d bytes are not whole %s elements", len(b), f.in.Name)
@@ -503,10 +506,12 @@ func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte
 // reads as last, or -1 where the chunk's shape does not fix that.
 //
 // The first codec decodes to exactly what the array-to-bytes codec wrote. A
-// codec after a checksum or shuffle decodes to that plus a fixed overhead,
-// and one after a compressor to that compressor's output, which no encoder
-// makes much larger than its input: twice the size and 64 KiB allows for
-// base64 and for any container's framing.
+// codec after one that gives its EncodedSize (a checksum, shuffle or array
+// filter) decodes to that size, and one after a compressor of this package
+// to that compressor's output, which no encoder makes much larger than its
+// input: twice the size and 64 KiB allows for base64 and for any
+// container's framing. How much a registered codec writes is not known, so
+// the codecs after it have no limit.
 func (p *pipeline) decodeLimits(limits []int, last ChunkSpec) []int {
 	n := -1
 	if sz, ok := p.ab.(interface {
@@ -518,11 +523,13 @@ func (p *pipeline) decodeLimits(limits []int, last ChunkSpec) []int {
 	}
 	for _, c := range p.bb {
 		limits = append(limits, n)
-		switch s, ok := c.(EncodedSizer); {
+		s, sized := c.(EncodedSizer)
+		_, compressor := c.(bytesFuncs)
+		switch {
 		case n < 0:
-		case ok:
+		case sized:
 			n = s.EncodedSize(n)
-		case n > (math.MaxInt-64<<10)/2:
+		case !compressor, n > (math.MaxInt-64<<10)/2:
 			n = -1
 		default:
 			n = 2*n + 64<<10

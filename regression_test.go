@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"reflect"
 	"runtime"
 	"slices"
@@ -249,6 +250,58 @@ func TestDecompressionStopsAtTheChunkSize(t *testing.T) {
 			got, err := a.pipe.decode(ctx, chunk, spec)
 			if err != nil || !bytes.Equal(got.Data, want.Data) {
 				t.Errorf("a %d-byte chunk of 16 bytes: %v", len(chunk), err)
+			}
+		})
+	}
+}
+
+// tripled is a registered codec that writes three bytes for each byte.
+type tripled struct{}
+
+func (tripled) Encode(b []byte) ([]byte, error) { return bytes.Repeat(b, 3), nil }
+func (tripled) Decode(b []byte) ([]byte, error) { return b[:len(b)/3], nil }
+
+// The limit of a decompressor allows for what the codecs before it write:
+// a Zarr v2 array filter after a bytes filter can write eight bytes for
+// each byte of the chunk, and a registered codec any number.
+func TestDecompressionAfterCodecsThatGrow(t *testing.T) {
+	RegisterCodec("test.tripled", func(json.RawMessage, ChunkSpec) (any, error) { return tripled{}, nil })
+	ctx := context.Background()
+	const n = 100000
+	v2 := func(dtype, filters, compressor string) string {
+		return fmt.Sprintf(`{"zarr_format":2,"shape":[%d],"chunks":[%[1]d],"dtype":%q,"compressor":{"id":%q},"fill_value":null,"order":"C","filters":[%s]}`,
+			n, dtype, compressor, filters)
+	}
+	custom, err := ArraySpec{Shape: []uint64{n}, DataType: "int8", Compressors: []CodecSpec{Codec("test.tripled", nil), Gzip(5)}}.Metadata()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, doc := range map[string]string{
+		"shuffle, astype i1 to i4, gzip": v2("|i1", `{"id":"shuffle","elementsize":1},{"id":"astype","encode_dtype":"<i4","decode_dtype":"|i1"}`, "gzip"),
+		"shuffle, delta i1 to i8, zlib":  v2("|i1", `{"id":"shuffle","elementsize":1},{"id":"delta","dtype":"|i1","astype":"<i8"}`, "zlib"),
+		"shuffle, astype i2 to i8, bz2":  v2("<i2", `{"id":"shuffle","elementsize":2},{"id":"astype","encode_dtype":"<i8","decode_dtype":"<i2"}`, "bz2"),
+		"zlib, delta u1 to i8, gzip":     v2("|i1", `{"id":"zlib","level":1},{"id":"delta","dtype":"|u1","astype":"<i8"}`, "gzip"),
+		"registered codec, gzip":         string(custom),
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, err := NewArray([]byte(doc), &mapChunks{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, spec := a.chunkSpec([]uint64{0})
+			want := &NDArray{Shape: spec.Shape, DataType: spec.DataType, Data: make([]byte, n*spec.DataType.Size)}
+			// Noise, which zlib does not make smaller.
+			rand.NewChaCha8([32]byte{}).Read(want.Data)
+			chunk, err := a.pipe.encode(ctx, want, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := a.pipe.decode(ctx, chunk, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Data, want.Data) {
+				t.Error("the chunk decodes to other data")
 			}
 		})
 	}
