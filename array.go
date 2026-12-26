@@ -11,6 +11,11 @@ import (
 
 // Options tunes array access.
 type Options struct {
+	// MaxVlenChunkBytes limits reads of vlen-utf8 and vlen-bytes chunks
+	// after decompression, including the count and per-item lengths.
+	// For sharded arrays the limit applies to each inner chunk. Zero or
+	// negative adds no limit. This does not limit the whole read or shard.
+	MaxVlenChunkBytes int
 	// Concurrency bounds the store calls each read or write has in
 	// progress at once, those reading parts of shards included. Zero means
 	// 16. Decoding is not counted: a read decodes up to Concurrency chunks
@@ -78,8 +83,8 @@ func NewArrayFromMetadata(meta *Metadata, src ChunkSource, opts *Options) (*Arra
 	if a.pipe, a.elem, err = chunkPipeline(meta); err != nil {
 		return nil, err
 	}
-	if sc := a.pipe.shard(); sc != nil {
-		sc.setWriteEmpty(a.writeEmpty)
+	if opts != nil {
+		a.pipe.setOptions(opts)
 	}
 	if s, ok := src.(writableStoreChunks); ok {
 		a.noWrites = s.enc.uniqueKeys(len(meta.Shape))
@@ -128,13 +133,14 @@ func chunkPipeline(meta *Metadata) (*pipeline, ChunkSpec, error) {
 	return build(specs, true)
 }
 
-// setWriteEmpty passes Options.WriteEmptyChunks to the sharding codec and
-// to those nested in it, wherever other codecs stand around them, so that
-// with the option inner chunks holding only the fill value are kept.
-func (s *shardingCodec) setWriteEmpty(v bool) {
-	s.writeEmpty = v
-	if n := s.innerPipe.shard(); n != nil {
-		n.setWriteEmpty(v)
+// setOptions reaches the innermost serializer even if other codecs
+// surround the sharding codecs.
+func (p *pipeline) setOptions(opts *Options) {
+	if sc := p.shard(); sc != nil {
+		sc.writeEmpty = opts.WriteEmptyChunks
+		sc.innerPipe.setOptions(opts)
+	} else if _, ok := p.ab.(vlenCodec); ok {
+		p.ab = vlenCodec{maxBytes: opts.MaxVlenChunkBytes}
 	}
 }
 

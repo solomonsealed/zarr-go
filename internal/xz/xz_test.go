@@ -783,3 +783,36 @@ func BenchmarkCompressXZ(b *testing.B) {
 		}
 	}
 }
+
+// Even though a corrupt stream after a complete one can be ignored,
+// exceeding the caller's limit in a later stream is always an error.
+func TestDecompressLimit(t *testing.T) {
+	data := bytes.Repeat([]byte("test"), 1024)
+	for _, c := range []struct {
+		name    string
+		format  int
+		filters []Filter
+	}{
+		{"xz", FormatXZ, nil},
+		{"alone", FormatAlone, nil},
+		{"raw1", FormatRaw, []Filter{lz1(nil)}},
+		{"raw2", FormatRaw, []Filter{lz2(nil)}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stream, err := Compress(data, c.format, -1, -1, c.filters)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := bytes.Repeat(stream, 2)
+			for _, limit := range []int{0, len(data), 2*len(data) - 1} {
+				if _, err := DecompressLimit(in, c.format, c.filters, limit); !errors.Is(err, ErrOutputLimit) {
+					t.Errorf("limit %d: got %v, want ErrOutputLimit", limit, err)
+				}
+			}
+			got, err := DecompressLimit(in, c.format, c.filters, 2*len(data))
+			if err != nil || !bytes.Equal(got, bytes.Repeat(data, 2)) {
+				t.Errorf("at limit: %d bytes, %v", len(got), err)
+			}
+		})
+	}
+}

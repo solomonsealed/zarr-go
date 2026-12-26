@@ -12,6 +12,7 @@ import (
 	"hash/adler32"
 	"hash/crc32"
 	"io"
+	"math"
 	"runtime"
 	"sync"
 
@@ -91,7 +92,7 @@ func init() {
 		if err := parseConfig(cfg, &c); err != nil {
 			return nil, err
 		}
-		return bytesFuncs{name: name, fresh: true, dec: unzstd, enc: func(in []byte) ([]byte, error) { return zstdBytes(in, c.Level, c.Checksum) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: unzstd, decMax: unzstdAtMost, enc: func(in []byte) ([]byte, error) { return zstdBytes(in, c.Level, c.Checksum) }}, nil
 	})
 	registerBytes([]string{"blosc", "numcodecs.blosc"}, func(cfg json.RawMessage, in ChunkSpec, name string) (BytesCodec, error) {
 		// numcodecs takes the type size from the buffer it is given:
@@ -105,7 +106,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		return bytesFuncs{name: name, fresh: true, dec: bloscDecompress, enc: func(b []byte) ([]byte, error) { return bloscCompress(b, o) }}, nil
+		return bytesFuncs{name: name, fresh: true, dec: unbounded(bloscDecompress), decMax: bloscDecompress, enc: func(b []byte) ([]byte, error) { return bloscCompress(b, o) }}, nil
 	})
 	registerBytes([]string{"numcodecs.bz2"}, func(cfg json.RawMessage, _ ChunkSpec, name string) (BytesCodec, error) {
 		c := struct {
@@ -137,8 +138,8 @@ func init() {
 		if c.Preset != nil {
 			preset = *c.Preset
 		}
-		return bytesFuncs{name: name, fresh: true,
-			dec: func(in []byte) ([]byte, error) { return lzmaDecompress(in, c.Format, filters) },
+		decode := func(in []byte, max int) ([]byte, error) { return lzmaDecompress(in, c.Format, filters, max) }
+		return bytesFuncs{name: name, fresh: true, dec: unbounded(decode), decMax: decode,
 			enc: func(in []byte) ([]byte, error) { return lzmaCompress(in, c.Format, c.Check, preset, filters) },
 		}, nil
 	})
@@ -149,7 +150,7 @@ func init() {
 		if err := parseConfig(cfg, &c); err != nil {
 			return nil, err
 		}
-		return bytesFuncs{name: name, fresh: true, dec: unlz4Numcodecs, enc: func(in []byte) ([]byte, error) {
+		return bytesFuncs{name: name, fresh: true, dec: unlz4Numcodecs, decMax: unlz4AtMost, enc: func(in []byte) ([]byte, error) {
 			out := binary.LittleEndian.AppendUint32(nil, uint32(len(in)))
 			return append(out, lz4CompressFast(in, c.Acceleration)...), nil
 		}}, nil
@@ -367,7 +368,7 @@ func unbounded(dec func(in []byte, max int) ([]byte, error)) func([]byte) ([]byt
 // readAtMost reads all of r, or fails once r has given more than max bytes.
 // A negative max is no limit.
 func readAtMost(r io.Reader, max int) ([]byte, error) {
-	if max < 0 {
+	if max < 0 || int64(max) == math.MaxInt64 {
 		return io.ReadAll(r)
 	}
 	out, err := io.ReadAll(io.LimitReader(r, int64(max)+1))
@@ -466,10 +467,20 @@ func zlibBytes(in []byte, level int) ([]byte, error) {
 	})
 }
 
+const (
+	zstdMaxDecoded = uint64(1 << 34)
+	zstdBlockSize  = 128 << 10
+)
+
+func zstdReader(limited bool) func() (*zstd.Decoder, error) {
+	return sync.OnceValues(func() (*zstd.Decoder, error) {
+		return zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(zstdMaxDecoded), zstd.WithDecodeAllCapLimit(limited))
+	})
+}
+
 var (
-	zstdOnce sync.Once
-	zstdDec  *zstd.Decoder
-	zstdErr  error
+	zstdUnlimited = zstdReader(false)
+	zstdLimited   = zstdReader(true)
 )
 
 // lowEncoderMem makes zstd encoders keep smaller buffers in WebAssembly,
@@ -480,69 +491,112 @@ var (
 const lowEncoderMem = runtime.GOARCH == "wasm"
 
 func unzstd(in []byte) ([]byte, error) {
-	zstdOnce.Do(func() {
-		zstdDec, zstdErr = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(1<<34))
-	})
-	if zstdErr != nil {
-		return nil, zstdErr
-	}
-	if err := checkZstdSizes(in); err != nil {
-		return nil, err
-	}
-	out, err := zstdDec.DecodeAll(in, nil)
-	if err != nil {
-		return nil, fmt.Errorf("zarr: zstd: %w", err)
-	}
-	return out, nil
+	return unzstdAtMost(in, -1)
 }
 
-// checkZstdSizes refuses zstd frames that declare more content than
-// their bytes can hold (the decoder allocates the declared size up
-// front): a block decodes to at most 128 KiB and takes at least 3 bytes.
-// Anything else wrong with the frames is left for the decoder to report.
-func checkZstdSizes(in []byte) error {
-	limit := uint64(len(in)/3+1) << 17
+func unzstdAtMost(in []byte, maxBytes int) ([]byte, error) {
+	n, err := zstdCapacity(in, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	reader := zstdUnlimited
+	if n >= 0 {
+		reader = zstdLimited
+	}
+	dec, err := reader()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		out, err := dec.DecodeAll(in, make([]byte, 0, max(n, 0)))
+		if err == nil {
+			return out, nil
+		}
+		// A frame header can reject a short destination up front. A
+		// compressed block can also hit the cap partway through decoding,
+		// returning a block error with the preceding blocks in out.
+		if n < 0 || n >= maxBytes || (err != zstd.ErrDecoderSizeExceeded && n-len(out) > zstdBlockSize) {
+			return nil, fmt.Errorf("zarr: zstd: %w", err)
+		}
+		n += min(n, maxBytes-n)
+	}
+}
+
+// zstdCapacity checks the declared sizes against the chunk limit and
+// the blocks in each frame. DecodeAll enforces declared sizes and its
+// own memory ceiling. Where those suffice, return -1 to let it grow
+// the buffer normally. Otherwise limit the destination capacity, with
+// an initial allocation of at most 1 MiB for unknown-size streams.
+func zstdCapacity(in []byte, maxBytes int) (int, error) {
+	limit := zstdMaxDecoded
+	if maxBytes >= 0 {
+		limit = min(limit, uint64(maxBytes))
+	}
 	var total uint64
+	unknown := false
 	for len(in) > 0 {
 		var h zstd.Header
 		rest, err := h.DecodeAndStrip(in)
 		if err != nil {
-			return nil
+			return 0, fmt.Errorf("zarr: zstd: %w", err)
 		}
 		if h.Skippable {
 			if uint64(h.SkippableSize) > uint64(len(rest)) {
-				return nil
+				return 0, fmt.Errorf("zarr: zstd: truncated skippable frame")
 			}
 			in = rest[h.SkippableSize:]
 			continue
 		}
 		if h.FrameContentSize > limit-total {
-			return fmt.Errorf("zarr: zstd: frame content size %d exceeds what %d bytes can hold", h.FrameContentSize, len(in))
+			return 0, fmt.Errorf("zarr: zstd: decoded size exceeds %d bytes", limit)
 		}
 		total += h.FrameContentSize
+		unknown = unknown || !h.HasFCS
+		maxBlock := uint64(zstdBlockSize)
+		if !h.SingleSegment {
+			maxBlock = min(maxBlock, h.WindowSize)
+		}
+		var bound uint64
 		for last := false; !last; {
 			if len(rest) < 3 {
-				return nil
+				return 0, fmt.Errorf("zarr: zstd: truncated block header")
 			}
 			bh := uint32(rest[0]) | uint32(rest[1])<<8 | uint32(rest[2])<<16
 			size := int(bh >> 3)
-			if bh>>1&3 == 1 { // RLE: one byte, repeated
+			if uint64(size) > maxBlock {
+				return 0, fmt.Errorf("zarr: zstd: block size %d exceeds %d", size, maxBlock)
+			}
+			switch bh >> 1 & 3 {
+			case 0: // raw
+				bound += uint64(size)
+			case 1: // RLE
+				bound += uint64(size)
 				size = 1
+			case 2: // compressed
+				bound += maxBlock
+			default:
+				return 0, fmt.Errorf("zarr: zstd: reserved block type")
 			}
 			if len(rest) < 3+size {
-				return nil
+				return 0, fmt.Errorf("zarr: zstd: truncated block")
 			}
 			rest, last = rest[3+size:], bh&1 != 0
 		}
+		if h.FrameContentSize > bound {
+			return 0, fmt.Errorf("zarr: zstd: frame content size %d exceeds what its blocks can hold", h.FrameContentSize)
+		}
 		if h.HasCheckSum {
 			if len(rest) < 4 {
-				return nil
+				return 0, fmt.Errorf("zarr: zstd: truncated checksum")
 			}
 			rest = rest[4:]
 		}
 		in = rest
 	}
-	return nil
+	if unknown && limit < zstdMaxDecoded {
+		return min(maxBytes, 1<<20), nil
+	}
+	return -1, nil
 }
 
 // zstdEncoders holds an encoder for each encoder level and checksum
@@ -584,13 +638,20 @@ func zstdBytes(in []byte, level int, checksum bool) ([]byte, error) {
 // unlz4Numcodecs decodes numcodecs' LZ4 framing: a little-endian uint32
 // uncompressed size followed by one LZ4 block.
 func unlz4Numcodecs(in []byte) ([]byte, error) {
+	return unlz4AtMost(in, -1)
+}
+
+func unlz4AtMost(in []byte, max int) ([]byte, error) {
 	if len(in) < 4 {
 		return nil, fmt.Errorf("zarr: lz4 buffer too short")
 	}
 	n := binary.LittleEndian.Uint32(in)
 	// An LZ4 block decodes to at most 255 bytes per input byte (plus a
 	// few literals).
-	if n > 1<<31 || uint64(n) > 255*uint64(len(in))+16 {
+	if max >= 0 && uint64(n) > uint64(max) {
+		return nil, fmt.Errorf("zarr: lz4: decoded size %d exceeds %d bytes", n, max)
+	}
+	if n > 1<<31 || uint64(n) > math.MaxInt || uint64(n) > 255*uint64(len(in))+16 {
 		return nil, fmt.Errorf("zarr: lz4 header claims %d bytes", n)
 	}
 	out := make([]byte, n)

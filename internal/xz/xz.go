@@ -91,6 +91,8 @@ var (
 	ErrUnsupported = errors.New("xz: invalid or unsupported options")
 	// ErrMemLimit: the input requires a dictionary larger than MaxDictSize.
 	ErrMemLimit = errors.New("xz: dictionary size exceeds memory limit")
+	// ErrOutputLimit indicates that the total output would exceed the caller's bound.
+	ErrOutputLimit = errors.New("xz: uncompressed data exceeds output limit")
 )
 
 func errorf(base error, format string, args ...any) error {
@@ -134,6 +136,12 @@ type Filter struct {
 // input can expand to, so small inputs never allocate large dictionaries.
 // A declared uncompressed size that the data does not match is an error.
 func Decompress(data []byte, format int, filters []Filter) ([]byte, error) {
+	return DecompressLimit(data, format, filters, -1)
+}
+
+// DecompressLimit is Decompress with a maximum total output across all
+// concatenated streams and blocks. A negative maximum means no limit.
+func DecompressLimit(data []byte, format int, filters []Filter, maxBytes int) ([]byte, error) {
 	var chain []chainFilter
 	switch format {
 	case FormatAuto, FormatXZ, FormatAlone:
@@ -151,7 +159,7 @@ func Decompress(data []byte, format int, filters []Filter) ([]byte, error) {
 	default:
 		return nil, errorf(ErrUnsupported, "invalid container format: %d", format)
 	}
-	return decompressLoop(data, format, chain)
+	return decompressLoop(data, format, chain, maxBytes)
 }
 
 // Compress encodes data like Python's lzma.compress(data, format=format,
@@ -246,8 +254,8 @@ func Compress(data []byte, format int, check int, preset int64, filters []Filter
 
 // decompressLoop mirrors Python's lzma.decompress: decode streams one after
 // another; after the first, a stream that fails with anything but truncation
-// (or a memory-limit error) ends decoding and the rest is ignored.
-func decompressLoop(data []byte, format int, chain []chainFilter) ([]byte, error) {
+// (or a dictionary or output limit error) ends decoding and the rest is ignored.
+func decompressLoop(data []byte, format int, chain []chainFilter, maxBytes int) ([]byte, error) {
 	var (
 		out   []byte
 		hints map[int][]indexRecord
@@ -263,18 +271,18 @@ func decompressLoop(data []byte, format int, chain []chainFilter) ([]byte, error
 		start := len(out)
 		switch {
 		case format == FormatRaw:
-			out, n, err = decodeRaw(out, rest, chain)
+			out, n, err = decodeRaw(out, rest, chain, maxBytes)
 		case format == FormatXZ, format == FormatAuto && len(rest) > 0 && rest[0] == 0xFD:
 			isXZ = true
 			if hints == nil {
 				hints = xzIndexHints(data)
 			}
-			out, n, err = decodeXZStream(out, rest, hints[pos])
+			out, n, err = decodeXZStream(out, rest, hints[pos], maxBytes)
 		default: // FormatAlone, or FormatAuto with a non-.xz first byte
-			out, n, err = decodeAlone(out, rest, format == FormatAuto)
+			out, n, err = decodeAlone(out, rest, format == FormatAuto, maxBytes)
 		}
 		if err != nil {
-			if first || errors.Is(err, ErrTruncated) || errors.Is(err, ErrMemLimit) {
+			if first || errors.Is(err, ErrTruncated) || errors.Is(err, ErrMemLimit) || errors.Is(err, ErrOutputLimit) {
 				return nil, err
 			}
 			return out[:start], nil
@@ -306,7 +314,7 @@ func decompressLoop(data []byte, format int, chain []chainFilter) ([]byte, error
 }
 
 // decodeRaw decodes one raw stream with the given chain, appending to out.
-func decodeRaw(out, in []byte, chain []chainFilter) ([]byte, int, error) {
+func decodeRaw(out, in []byte, chain []chainFilter, maxBytes int) ([]byte, int, error) {
 	start := len(out)
 	last := chain[len(chain)-1]
 	var (
@@ -314,9 +322,9 @@ func decodeRaw(out, in []byte, chain []chainFilter) ([]byte, int, error) {
 		err error
 	)
 	if last.id == FilterLZMA1 {
-		out, n, err = decodeLZMA1(out, in, last.lzma, -1)
+		out, n, err = decodeLZMA1(out, in, last.lzma, -1, maxBytes)
 	} else {
-		out, n, err = decodeLZMA2(out, in, last.lzma.dictSize, unknownSizes)
+		out, n, err = decodeLZMA2(out, in, last.lzma.dictSize, unknownSizes, maxBytes)
 	}
 	if err != nil {
 		return out, 0, err

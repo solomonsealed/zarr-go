@@ -149,7 +149,7 @@ type indexRecord struct {
 // footer; stream padding is left to the caller). hint, if not nil, is the
 // stream's index as read ahead by xzIndexHints; it is only used to size
 // buffers (the real index is still validated against the decoded blocks).
-func decodeXZStream(out, in []byte, hint []indexRecord) ([]byte, int, error) {
+func decodeXZStream(out, in []byte, hint []indexRecord, maxBytes int) ([]byte, int, error) {
 	if len(in) < streamHeaderSize {
 		return out, 0, ErrTruncated
 	}
@@ -182,7 +182,7 @@ func decodeXZStream(out, in []byte, hint []indexRecord) ([]byte, int, error) {
 		if i := len(records); i < len(hint) && hint[i].uncompressed < 1<<62 {
 			blockHint = int64(hint[i].uncompressed)
 		}
-		out, rec, n, err = decodeBlock(out, in[pos:], check, blockHint)
+		out, rec, n, err = decodeBlock(out, in[pos:], check, blockHint, maxBytes)
 		if err != nil {
 			return out, 0, err
 		}
@@ -215,7 +215,7 @@ func decodeXZStream(out, in []byte, hint []indexRecord) ([]byte, int, error) {
 
 // decodeBlock decodes the block at the start of in (whose first byte is the
 // non-zero block header size byte).
-func decodeBlock(out, in []byte, check byte, sizeHint int64) ([]byte, indexRecord, int, error) {
+func decodeBlock(out, in []byte, check byte, sizeHint int64, maxBytes int) ([]byte, indexRecord, int, error) {
 	var rec indexRecord
 	hsize := (int(in[0]) + 1) * 4
 	if len(in) < hsize {
@@ -292,7 +292,7 @@ func decodeBlock(out, in []byte, check byte, sizeHint int64) ([]byte, indexRecor
 		data = data[:csize]
 	}
 	outStart := len(out)
-	out, consumed, err := decodeLZMA2(out, data, chain[len(chain)-1].lzma.dictSize, sizes{known: usize, hint: sizeHint})
+	out, consumed, err := decodeLZMA2(out, data, chain[len(chain)-1].lzma.dictSize, sizes{known: usize, hint: sizeHint}, maxBytes)
 	if err != nil {
 		if csize >= 0 && errors.Is(err, ErrTruncated) {
 			err = errorf(ErrCorrupt, "LZMA2 data ends before the declared compressed size")
