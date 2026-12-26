@@ -62,7 +62,7 @@ type Group struct {
 	// ConsolidateMetadata gathers, as zarr-python does with
 	// use_consolidated_for_children=False.
 	rebuild bool
-	opts    *Options
+	opts    Options // captured at open for lazily opened members
 }
 
 type consolidatedEntry struct {
@@ -207,9 +207,9 @@ func arrayFromDocs(store Store, p string, n *nodeDocs, opts *Options) (*Array, e
 	var m *Metadata
 	var err error
 	if n.format == 2 {
-		m, err = ParseMetadataV2(n.doc, n.attrs)
+		m, err = ParseMetadataV2WithOptions(n.doc, n.attrs, opts)
 	} else {
-		m, err = parseV3Metadata(n.doc)
+		m, err = parseV3Metadata(n.doc, opts)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("zarr: array %q: %w", p, err)
@@ -223,7 +223,10 @@ func arrayFromDocs(store Store, p string, n *nodeDocs, opts *Options) (*Array, e
 }
 
 func groupFromDocs(ctx context.Context, store Store, p string, n *nodeDocs, opts *Options, consolidated bool) (*Group, error) {
-	g := &Group{store: store, path: p, format: n.format, opts: opts}
+	g := &Group{store: store, path: p, format: n.format}
+	if opts != nil {
+		g.opts = *opts
+	}
 	var err error
 	if n.format == 3 {
 		o, err := parseOrdered(n.doc)
@@ -352,7 +355,7 @@ func (g *Group) Member(ctx context.Context, name string) (Node, error) {
 func (g *Group) openMember(ctx context.Context, rel, full string, n *nodeDocs) (Node, error) {
 	// A member group's own consolidated metadata is not read when this
 	// group's replaces it or is being rebuilt.
-	node, err := openNode(ctx, g.store, full, n, g.opts, g.consolidated == nil && !g.rebuild)
+	node, err := openNode(ctx, g.store, full, n, &g.opts, g.consolidated == nil && !g.rebuild)
 	sub, ok := node.(*Group)
 	if !ok || err != nil {
 		return node, err
@@ -651,7 +654,11 @@ func CreateArray(ctx context.Context, store WritableStore, p string, spec ArrayS
 	if err != nil {
 		return nil, err
 	}
-	m, err := spec.build()
+	var o *Options
+	if opts != nil {
+		o = &opts.Options
+	}
+	m, err := spec.buildWithOptions(o)
 	if err != nil {
 		return nil, err
 	}
@@ -660,10 +667,6 @@ func CreateArray(ctx context.Context, store WritableStore, p string, spec ArrayS
 	}
 	if err := writeMetadata(ctx, store, p, m); err != nil {
 		return nil, err
-	}
-	var o *Options
-	if opts != nil {
-		o = &opts.Options
 	}
 	return OpenArray(ctx, store, p, o)
 }

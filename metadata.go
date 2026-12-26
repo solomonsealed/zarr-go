@@ -77,6 +77,12 @@ func (m *Metadata) RepairPending() bool { return m.stored != nil }
 // ParseMetadata parses an array's zarr.json, or a Zarr v2 .zarray (whose
 // attributes then live in .zattrs; see ParseMetadataV2).
 func ParseMetadata(doc []byte) (*Metadata, error) {
+	return ParseMetadataWithOptions(doc, nil)
+}
+
+// ParseMetadataWithOptions is ParseMetadata with the element size limit
+// from opts. A nil opts imposes no additional limit.
+func ParseMetadataWithOptions(doc []byte, opts *Options) (*Metadata, error) {
 	var probe struct {
 		ZarrFormat int `json:"zarr_format"`
 	}
@@ -84,9 +90,9 @@ func ParseMetadata(doc []byte) (*Metadata, error) {
 		return nil, fmt.Errorf("zarr: invalid metadata: %w", err)
 	}
 	if probe.ZarrFormat == 2 {
-		return ParseMetadataV2(doc, nil)
+		return ParseMetadataV2WithOptions(doc, nil, opts)
 	}
-	return parseV3Metadata(doc)
+	return parseV3Metadata(doc, opts)
 }
 
 type rawV3 struct {
@@ -129,7 +135,20 @@ func orderedDocument(doc []byte, format int) (ordered jsonObject, repaired []byt
 	return fixed, repaired, stored, nil
 }
 
-func parseV3Metadata(doc []byte) (*Metadata, error) {
+func (opts *Options) checkElementSize(d DataType) error {
+	if opts == nil || opts.MaxElementBytes == 0 {
+		return nil
+	}
+	if opts.MaxElementBytes < 0 {
+		return fmt.Errorf("zarr: MaxElementBytes must be non-negative")
+	}
+	if d.Size > opts.MaxElementBytes {
+		return fmt.Errorf("zarr: element size %d bytes exceeds MaxElementBytes %d", d.Size, opts.MaxElementBytes)
+	}
+	return nil
+}
+
+func parseV3Metadata(doc []byte, opts *Options) (*Metadata, error) {
 	var raw rawV3
 	if err := unmarshalPython(doc, &raw); err != nil {
 		return nil, fmt.Errorf("zarr: invalid zarr.json: %w", err)
@@ -191,6 +210,9 @@ func parseV3Metadata(doc []byte) (*Metadata, error) {
 		return nil, fmt.Errorf("zarr: %d dimension_names for %d dimensions", len(m.DimensionNames), len(m.Shape))
 	}
 	if m.DataType, err = parseDataType(raw.DataType); err != nil {
+		return nil, err
+	}
+	if err := opts.checkElementSize(m.DataType); err != nil {
 		return nil, err
 	}
 	if dt, ok := m.doc.get("data_type"); ok {
@@ -290,6 +312,12 @@ func parseChunkKeyEncoding(raw json.RawMessage, ndim int) (ChunkKeyEncoding, err
 // ParseMetadataV2 parses a Zarr v2 array: its .zarray document and its
 // .zattrs document (nil if absent).
 func ParseMetadataV2(zarray, zattrs []byte) (*Metadata, error) {
+	return ParseMetadataV2WithOptions(zarray, zattrs, nil)
+}
+
+// ParseMetadataV2WithOptions is ParseMetadataV2 with the element size
+// limit from opts. A nil opts imposes no additional limit.
+func ParseMetadataV2WithOptions(zarray, zattrs []byte, opts *Options) (*Metadata, error) {
 	var raw struct {
 		ZarrFormat         int               `json:"zarr_format"`
 		Shape              []uint64          `json:"shape"`
@@ -388,6 +416,9 @@ func ParseMetadataV2(zarray, zattrs []byte) (*Metadata, error) {
 		}
 	}
 	if m.DataType, m.BigEndian, err = parseV2DataType(raw.DType, objectCodec); err != nil {
+		return nil, err
+	}
+	if err := opts.checkElementSize(m.DataType); err != nil {
 		return nil, err
 	}
 	if m.fill, err = parseV2Fill(raw.FillValue, m.DataType); err != nil {

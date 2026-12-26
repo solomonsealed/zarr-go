@@ -508,7 +508,7 @@ func parseV2DataType(raw json.RawMessage, objectCodec string) (d DataType, bigEn
 			if err != nil {
 				return d, false, err
 			}
-			if ft.Size > 1 && len(ft.swapUnits()) > 0 {
+			if needsEndian(ft) {
 				anyBig = anyBig || big
 				anyLittle = anyLittle || !big
 			}

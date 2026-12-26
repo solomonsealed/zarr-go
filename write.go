@@ -223,10 +223,11 @@ func (a *Array) storeRepair(ctx context.Context) error {
 	}
 	var cur *Metadata
 	var err error
+	opts := &Options{MaxElementBytes: a.maxElementBytes}
 	if a.meta.ZarrFormat == 2 {
-		cur, err = ParseMetadataV2(doc, stored[".zattrs"])
+		cur, err = ParseMetadataV2WithOptions(doc, stored[".zattrs"], opts)
 	} else {
-		cur, err = parseV3Metadata(doc)
+		cur, err = parseV3Metadata(doc, opts)
 	}
 	if err != nil {
 		return fmt.Errorf("zarr: array %q: %w", a.path, err)
