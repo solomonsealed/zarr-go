@@ -118,6 +118,15 @@ uses and produce identical bytes. zstd, gzip, zlib and lzma interoperate with
 the C libraries but compress differently. Add codecs of any kind with
 `RegisterCodec`.
 
+**Decoded chunks.** Built-in decompressors use the size implied by a
+fixed-width chunk and its codecs. To bound reads of `vlen-utf8` and
+`vlen-bytes`, set `Options.MaxVlenChunkBytes` to a positive byte count.
+Include four bytes for the item count and four bytes per item for lengths.
+The default leaves these chunks unlimited. For sharded arrays the limit
+applies to each inner chunk. It does not bound a whole shard, a selection,
+codec work buffers or intermediate data after a custom codec with unknown
+encoded size.
+
 **Sharding.** Reads fetch the shard index with one ranged request, then only
 the inner chunks a selection needs, coalescing nearby ones into one request
 as zarr-python does. Writes decode and re-encode only the inner chunks they

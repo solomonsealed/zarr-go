@@ -113,9 +113,12 @@ func (b *bytesCodec) encodedSize(spec ChunkSpec) (int, bool) {
 // vlen-utf8 / vlen-bytes: a uint32 item count followed by (uint32 length,
 // bytes) per item, all little-endian.
 
-type vlenCodec struct{}
+type vlenCodec struct{ maxBytes int }
 
-func (vlenCodec) Decode(_ context.Context, in []byte, spec ChunkSpec) (*NDArray, error) {
+func (v vlenCodec) Decode(_ context.Context, in []byte, spec ChunkSpec) (*NDArray, error) {
+	if v.maxBytes > 0 && len(in) > v.maxBytes {
+		return nil, fmt.Errorf("zarr: %d-byte vlen chunk exceeds MaxVlenChunkBytes %d", len(in), v.maxBytes)
+	}
 	if len(in) < 4 {
 		return nil, fmt.Errorf("zarr: vlen chunk too short")
 	}

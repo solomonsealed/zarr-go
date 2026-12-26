@@ -557,7 +557,8 @@ func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte
 
 // decodeLimits appends to limits, for each bytes-to-bytes codec, the most
 // bytes its Decode may return for a chunk that the array-to-bytes codec
-// reads as last, or -1 where the chunk's shape does not fix that.
+// reads as last. A vlen serializer can supply a caller's limit in place
+// of the fixed size. A negative value means no limit is known.
 //
 // The first codec decodes to exactly what the array-to-bytes codec wrote. A
 // codec after one that gives its EncodedSize (a checksum, shuffle or array
@@ -574,6 +575,8 @@ func (p *pipeline) decodeLimits(limits []int, last ChunkSpec) []int {
 		if size, ok := sz.encodedSize(last); ok {
 			n = size
 		}
+	} else if v, ok := p.ab.(vlenCodec); ok && v.maxBytes > 0 {
+		n = v.maxBytes
 	}
 	for _, c := range p.bb {
 		limits = append(limits, n)

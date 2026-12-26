@@ -75,7 +75,12 @@ func parseBloscConfig(cfg json.RawMessage, elemSize int) (blosc.Options, error) 
 
 func bloscCompress(in []byte, o blosc.Options) ([]byte, error) { return blosc.Compress(in, o) }
 
-func bloscDecompress(in []byte) ([]byte, error) {
+func bloscDecompress(in []byte, max int) ([]byte, error) {
+	if max >= 0 {
+		if n, _, _, err := blosc.Sizes(in); err == nil && n > max {
+			return nil, fmt.Errorf("zarr: blosc: decoded size %d exceeds %d bytes", n, max)
+		}
+	}
 	out, err := blosc.Decompress(in)
 	if err != nil {
 		return nil, fmt.Errorf("zarr: blosc: %w", err)
@@ -116,8 +121,8 @@ func parseLZMAFilters(raw json.RawMessage) ([]lzmaFilter, error) {
 	return out, nil
 }
 
-func lzmaDecompress(in []byte, format int, filters []lzmaFilter) ([]byte, error) {
-	out, err := xz.Decompress(in, format, filters)
+func lzmaDecompress(in []byte, format int, filters []lzmaFilter, max int) ([]byte, error) {
+	out, err := xz.DecompressLimit(in, format, filters, max)
 	if err != nil {
 		return nil, fmt.Errorf("zarr: lzma: %w", err)
 	}
