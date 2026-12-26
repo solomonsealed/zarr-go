@@ -112,13 +112,20 @@ func TestMaxElementBytesGroupMember(t *testing.T) {
 	if _, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{1}, DataType: "int64"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ConsolidateMetadata(ctx, s, ""); err != nil {
-		t.Fatal(err)
+	for _, consolidated := range []bool{false, true} {
+		if consolidated {
+			if _, err := ConsolidateMetadata(ctx, s, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		opts := &Options{MaxElementBytes: 4}
+		g, err := OpenGroup(ctx, s, "", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Reusing opts for another open must not relax the group's bound.
+		opts.MaxElementBytes = 0
+		_, err = g.Member(ctx, "a")
+		wantElementLimit(t, err)
 	}
-	g, err := OpenGroup(ctx, s, "", &Options{MaxElementBytes: 4})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = g.Member(ctx, "a")
-	wantElementLimit(t, err)
 }
