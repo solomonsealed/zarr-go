@@ -20,6 +20,10 @@ type Options struct {
 	// WriteEmptyChunks stores chunks that hold only the fill value instead
 	// of deleting them (zarr-python's write_empty_chunks).
 	WriteEmptyChunks bool
+	// MaxElementBytes refuses a fixed-size data type wider than this many
+	// bytes before allocating its fill value. Zero allows any supported
+	// type. This does not limit variable-length values or whole chunks.
+	MaxElementBytes int
 }
 
 // Array is a Zarr array (format 2 or 3). It is safe for concurrent use,
@@ -28,12 +32,13 @@ type Options struct {
 // part of a shard that is being rewritten (index first, then inner chunks)
 // may fail or return inconsistent data.
 type Array struct {
-	meta        *Metadata
-	src         ChunkSource
-	pipe        *pipeline
-	elem        ChunkSpec // data type and fill value of chunks
-	concurrency int
-	writeEmpty  bool
+	meta            *Metadata
+	src             ChunkSource
+	pipe            *pipeline
+	elem            ChunkSpec // data type and fill value of chunks
+	concurrency     int
+	writeEmpty      bool
+	maxElementBytes int
 	// noWrites, if set, is why the chunks cannot be written: their keys,
 	// in the store, are not all distinct.
 	noWrites error
@@ -49,7 +54,7 @@ type Array struct {
 // for storage systems that address chunks by coordinates, like Icechunk;
 // OpenArray reads arrays from a Store.
 func NewArray(doc []byte, src ChunkSource, opts *Options) (*Array, error) {
-	meta, err := ParseMetadata(doc)
+	meta, err := ParseMetadataWithOptions(doc, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -63,6 +68,10 @@ func NewArrayFromMetadata(meta *Metadata, src ChunkSource, opts *Options) (*Arra
 		if opts.Concurrency > 0 {
 			a.concurrency = opts.Concurrency
 		}
+		if err := opts.checkElementSize(meta.DataType); err != nil {
+			return nil, err
+		}
+		a.maxElementBytes = opts.MaxElementBytes
 		a.writeEmpty = opts.WriteEmptyChunks
 	}
 	var err error

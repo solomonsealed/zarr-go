@@ -170,6 +170,13 @@ padding (`"{0:02}{1:02}"`) is only a minimum width. zarr-python creates
 such arrays; Go opens them read-only, with writes, appends and resizes
 failing with `ErrReadOnly`.
 
+**Limiting element size.** Set `Options.MaxElementBytes` when opening or
+creating arrays to refuse fixed-size elements wider than that many bytes
+before allocating their fill values. This counts the full width of a
+structured element. For standalone documents, use `ParseMetadataWithOptions`
+or `ParseMetadataV2WithOptions`. Zero (the default) adds no limit.
+Variable-length values and total chunk sizes need separate bounds.
+
 **Metadata other programs wrote.** Invalid metadata that zarr-python 3.4.1
 reads leniently is read the same way: chunk sizes stored as 0 or `false` (by
 zarr-python 2.18–3.3 for arrays with a zero-length axis) as 1, or the inner

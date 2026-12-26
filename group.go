@@ -207,9 +207,9 @@ func arrayFromDocs(store Store, p string, n *nodeDocs, opts *Options) (*Array, e
 	var m *Metadata
 	var err error
 	if n.format == 2 {
-		m, err = ParseMetadataV2(n.doc, n.attrs)
+		m, err = ParseMetadataV2WithOptions(n.doc, n.attrs, opts)
 	} else {
-		m, err = parseV3Metadata(n.doc)
+		m, err = parseV3Metadata(n.doc, opts)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("zarr: array %q: %w", p, err)
@@ -651,7 +651,11 @@ func CreateArray(ctx context.Context, store WritableStore, p string, spec ArrayS
 	if err != nil {
 		return nil, err
 	}
-	m, err := spec.build()
+	var o *Options
+	if opts != nil {
+		o = &opts.Options
+	}
+	m, err := spec.buildWithOptions(o)
 	if err != nil {
 		return nil, err
 	}
@@ -660,10 +664,6 @@ func CreateArray(ctx context.Context, store WritableStore, p string, spec ArrayS
 	}
 	if err := writeMetadata(ctx, store, p, m); err != nil {
 		return nil, err
-	}
-	var o *Options
-	if opts != nil {
-		o = &opts.Options
 	}
 	return OpenArray(ctx, store, p, o)
 }

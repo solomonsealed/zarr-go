@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -850,7 +849,8 @@ func metadataSeeds() [][]byte {
 // (reading allocates whole chunks).
 func useArray(ctx context.Context, a *Array) {
 	a.FillValue().Values()
-	if numElements(a.meta.largestChunk()) > 1<<12 || numElements(a.ChunkGridShape()) == 0 {
+	n := numElements(a.meta.largestChunk())
+	if n > 1<<12 || n*uint64(a.DataType().Size) > 1<<20 || numElements(a.ChunkGridShape()) == 0 {
 		return
 	}
 	zeros := make([]uint64, a.NDim())
@@ -878,11 +878,6 @@ func useArray(ctx context.Context, a *Array) {
 	}
 }
 
-// bigElement matches element sizes from a megabyte to NumPy's limit of 2
-// GiB: they are legal, and parsing allocates a fill value that size.
-// (Larger ones are refused without allocating.)
-var bigElement = regexp.MustCompile(`length_bytes"\s*:\s*\d{7,10}\b|"[<>|=]?[SUVr]\d{7,10}\b`)
-
 func FuzzParseMetadata(f *testing.F) {
 	for _, d := range metadataSeeds() {
 		f.Add(d)
@@ -892,17 +887,26 @@ func FuzzParseMetadata(f *testing.F) {
 	for _, dtype := range []string{`"<c16"`, `"<U4"`, `[["a","<i8"],["b","<f8"]]`} {
 		f.Add([]byte(`{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":` + dtype + `,"compressor":null,"fill_value":null,"order":"C","filters":[{"id":"delta"}]}`))
 	}
+	// Exercise the parser's limit even for documents whose elements
+	// would be too wide for a subsequent read.
+	f.Add(rawTypeDoc(8<<20, "null"))
+	opts := &Options{MaxElementBytes: 64 << 10}
 	f.Fuzz(func(t *testing.T, doc []byte) {
-		if bigElement.Match(doc) {
-			return
+		var m *Metadata
+		parsed := allocated(func() { m, _ = ParseMetadataWithOptions(doc, opts) })
+		if parsed > 512<<10+256*uint64(len(doc)) {
+			t.Fatalf("parsing %d bytes allocated %d bytes", len(doc), parsed)
+		}
+		if m != nil && m.DataType.Size > opts.MaxElementBytes {
+			t.Fatalf("accepted a %d-byte element", m.DataType.Size)
 		}
 		ctx := context.Background()
 		n := allocated(func() {
-			if m, err := ParseMetadata(doc); err == nil {
+			if m != nil {
 				m.Document()
 				m.AttributesDocument()
 				m.GridShape()
-				if a, err := NewArrayFromMetadata(m, &fuzzChunks{}, nil); err == nil {
+				if a, err := NewArrayFromMetadata(m, &fuzzChunks{}, opts); err == nil {
 					useArray(ctx, a)
 				}
 			}
@@ -915,7 +919,7 @@ func FuzzParseMetadata(f *testing.F) {
 					st.Set(ctx, ".zattrs", doc)
 					st.Set(ctx, ".zmetadata", doc)
 				}
-				node, err := Open(ctx, st, "", nil)
+				node, err := Open(ctx, st, "", opts)
 				if err != nil {
 					continue
 				}

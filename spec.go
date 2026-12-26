@@ -219,8 +219,19 @@ func defaultSerializer(dt DataType) CodecSpec {
 	return Bytes("")
 }
 
-// needsEndian reports whether byte order applies to dt.
-func needsEndian(dt DataType) bool { return len(dt.swapUnits()) > 0 }
+// needsEndian reports whether byte order applies to dt. This is also
+// used while parsing v2 field types, before the element size check. Avoid
+// building a swap table with one entry for every UTF-32 code point.
+func needsEndian(dt DataType) bool {
+	switch dt.Kind {
+	case KindFixedString:
+		return dt.Size >= 4
+	case KindStruct:
+		return slices.ContainsFunc(dt.Fields, func(f StructField) bool { return needsEndian(f.Type) })
+	default:
+		return len(dt.swapUnits()) > 0
+	}
+}
 
 // Metadata renders zarr.json (Zarr v3) or .zarray (Zarr v2), validated by
 // parsing it back.
@@ -244,12 +255,19 @@ func (s ArraySpec) Documents() (map[string][]byte, error) {
 
 // build renders the metadata and parses it back.
 func (s ArraySpec) build() (*Metadata, error) {
+	return s.buildWithOptions(nil)
+}
+
+func (s ArraySpec) buildWithOptions(opts *Options) (*Metadata, error) {
 	format, err := specFormat(s.ZarrFormat)
 	if err != nil {
 		return nil, err
 	}
 	dt, big, err := s.resolveType(format)
 	if err != nil {
+		return nil, err
+	}
+	if err := opts.checkElementSize(dt); err != nil {
 		return nil, err
 	}
 	shape := s.Shape
@@ -280,7 +298,7 @@ func (s ArraySpec) build() (*Metadata, error) {
 	}
 	attrs := attrsJSON(s.Attributes)
 	if format == 2 {
-		return s.buildV2(dt, big, shape, chunks, fill, attrs)
+		return s.buildV2(dt, big, shape, chunks, fill, attrs, opts)
 	}
 
 	codecs := s.Codecs
@@ -368,7 +386,7 @@ func (s ArraySpec) build() (*Metadata, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, err := parseV3Metadata(out)
+	m, err := parseV3Metadata(out, opts)
 	if err != nil {
 		return nil, fmt.Errorf("zarr: invalid array spec: %w", err)
 	}
@@ -442,7 +460,7 @@ func checkWritable(m *Metadata) error {
 	return nil
 }
 
-func (s ArraySpec) buildV2(dt DataType, big bool, shape, chunks []uint64, fill fillValue, attrs any) (*Metadata, error) {
+func (s ArraySpec) buildV2(dt DataType, big bool, shape, chunks []uint64, fill fillValue, attrs any, opts *Options) (*Metadata, error) {
 	var fillJ any = fillJSON(dt, fill, 2)
 	if raw, ok := s.FillValue.(json.RawMessage); ok && string(raw) == "null" {
 		fillJ = nil // an explicit null: readers use the type's default
@@ -512,7 +530,7 @@ func (s ArraySpec) buildV2(dt DataType, big bool, shape, chunks []uint64, fill f
 	if err != nil {
 		return nil, err
 	}
-	m, err := ParseMetadataV2(zarray, zattrs)
+	m, err := ParseMetadataV2WithOptions(zarray, zattrs, opts)
 	if err != nil {
 		return nil, fmt.Errorf("zarr: invalid array spec: %w", err)
 	}
