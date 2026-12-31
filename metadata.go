@@ -421,7 +421,7 @@ func ParseMetadataV2WithOptions(zarray, zattrs []byte, opts *Options) (*Metadata
 	if err := opts.checkElementSize(m.DataType); err != nil {
 		return nil, err
 	}
-	if m.fill, err = parseV2Fill(raw.FillValue, m.DataType); err != nil {
+	if m.fill, err = parseV2Fill(raw.FillValue, m.DataType, m.BigEndian); err != nil {
 		return nil, err
 	}
 	if doc, err := m.v2Document(len(raw.FillValue) == 0 || string(raw.FillValue) == "null"); err == nil {
@@ -450,7 +450,7 @@ func (m *Metadata) v2Document(nullFill bool) (jsonObject, error) {
 	}
 	var fill any
 	if !nullFill {
-		fill = fillJSON(m.DataType, m.fill, 2)
+		fill = v2FillJSON(m.DataType, m.fill, m.BigEndian)
 	}
 	var filters any
 	if len(m.Filters) > 0 {
@@ -491,7 +491,7 @@ func isObjectCodec(id string) bool {
 
 // parseV2Fill decodes a v2 fill value; null means the type's default (NaT
 // for datetimes), as zarr-python reads it.
-func parseV2Fill(raw json.RawMessage, d DataType) (fillValue, error) {
+func parseV2Fill(raw json.RawMessage, d DataType, bigEndian bool) (fillValue, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		if d.Kind == KindDatetime || d.Kind == KindTimedelta {
 			return parseFillValue(json.RawMessage(`"NaT"`), d)
@@ -509,7 +509,7 @@ func parseV2Fill(raw json.RawMessage, d DataType) (fillValue, error) {
 			return fillValue{}, fmt.Errorf("zarr: hex fill_value %q is not valid in Zarr v2", s)
 		}
 	}
-	return parseFillValue(raw, d)
+	return parseFill(raw, d, bigEndian)
 }
 
 // Attributes extracts the attributes of a zarr.json document (array or

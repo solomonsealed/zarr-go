@@ -2,6 +2,7 @@ package zarr
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -148,7 +149,7 @@ func TestFillValueFarOutOfRange(t *testing.T) {
 		{Timedelta64("ms", 10), `-1e100000000`},
 		{pair, `{"a": 1e100000000, "b": 0}`},
 	} {
-		for _, parse := range []func(json.RawMessage, DataType) (fillValue, error){parseFillValue, parseV2Fill} {
+		for _, parse := range []func(json.RawMessage, DataType) (fillValue, error){parseFillValue, parseV2FillLE} {
 			var err error
 			n := allocated(func() { _, err = parse(json.RawMessage(tc.in), tc.dt) })
 			if err == nil {
@@ -159,6 +160,11 @@ func TestFillValueFarOutOfRange(t *testing.T) {
 			}
 		}
 	}
+}
+
+// parseV2FillLE is parseV2Fill for a little-endian dtype.
+func parseV2FillLE(raw json.RawMessage, d DataType) (fillValue, error) {
+	return parseV2Fill(raw, d, false)
 }
 
 // TestV2FillNoHex checks that Zarr v2 fills take no hex bit patterns
@@ -175,7 +181,7 @@ func TestV2FillNoHex(t *testing.T) {
 		{"complex64", `[0.0, "0x3f800000"]`, false},
 		{"int32", `"0x00000001"`, false},
 	} {
-		if _, err := parseV2Fill(json.RawMessage(tc.in), MustDataType(tc.dt)); (err == nil) != tc.ok {
+		if _, err := parseV2FillLE(json.RawMessage(tc.in), MustDataType(tc.dt)); (err == nil) != tc.ok {
 			t.Errorf("%s %s: %v", tc.dt, tc.in, err)
 		}
 	}
@@ -253,7 +259,7 @@ func TestStructNaNFillKept(t *testing.T) {
 	} {
 		parse := parseFillValue
 		if tc.format == 2 {
-			parse = parseV2Fill
+			parse = parseV2FillLE
 		}
 		f, err := parse(json.RawMessage(tc.in), d)
 		if err != nil || hex.EncodeToString(f.fixed) != bits {
@@ -290,6 +296,71 @@ func TestStructNaNFillKept(t *testing.T) {
 		if want := strings.Repeat(bits, 3); hex.EncodeToString(got.Data) != want {
 			t.Errorf("%s: missing chunks read % x", path, got.Data)
 		}
+	}
+}
+
+// TestBigEndianStructFill checks that the base64 fill value of a Zarr v2
+// struct is read and written in the byte order of its dtype, like an element
+// in a chunk (#131). zarr-python 2.18.7 and 3.4.1 wrote the texts and read
+// these elements from them. 3.4.1 also reads JSON objects, whose numbers have
+// no byte order, and writes them back as text. Go used to take the bytes as
+// little-endian.
+func TestBigEndianStructFill(t *testing.T) {
+	ctx := context.Background()
+	const nested = `[["a", ">i2"], ["n", [["x", ">f8"], ["y", ">u2"]]], ["z", ">i8"]]`
+	for _, tc := range []struct{ name, dtype, fill, text, elem string }{
+		{"numbers", `[["a", ">i4"], ["b", ">f4"]]`, `"AAAAAUAgAAA="`, `AAAAAUAgAAA=`, `map[a:1 b:2.5]`},
+		{"little-endian", `[["a", "<i4"], ["b", "<f4"]]`, `"AQAAAAAAIEA="`, `AQAAAAAAIEA=`, `map[a:1 b:2.5]`},
+		{"nested", nested, `"AAFABAAAAAAAAAAD//////////w="`, `AAFABAAAAAAAAAAD//////////w=`, `map[a:1 n:map[x:2.5 y:3] z:-4]`},
+		{"object", nested, `{"a": 1, "n": {"x": 2.5, "y": 3}, "z": -4}`, `AAFABAAAAAAAAAAD//////////w=`, `map[a:1 n:map[x:2.5 y:3] z:-4]`},
+		{"text in an object", nested, `{"a": 1, "n": "QAQAAAAAAAAAAw==", "z": -4}`, `AAFABAAAAAAAAAAD//////////w=`, `map[a:1 n:map[x:2.5 y:3] z:-4]`},
+		{"times", `[["t", ">M8[s]"], ["d", ">m8[ms]"], ["i", ">i2"]]`, `"AAAAAF4NXaUAAAAAAAAABQAH"`, `AAAAAF4NXaUAAAAAAAAABQAH`, `map[d:5 i:7 t:1577934245]`},
+		{"NaT", `[["t", ">M8[D]"], ["i", ">i4"]]`, `"gAAAAAAAAAAAAAAH"`, `gAAAAAAAAAAAAAAH`, `map[i:7 t:-9223372036854775808]`},
+		{"strings", `[["s", "|S3"], ["u", ">U2"], ["i", ">i4"]]`, `"YWIAAAAAeAAAAHkAAAAJ"`, `YWIAAAAAeAAAAHkAAAAJ`, `map[i:9 s:[97 98] u:xy]`},
+		{"others", `[["c", ">c8"], ["h", ">f2"], ["b", "|b1"], ["v", "|V3"]]`, `"P4AAAEAAAAA4AAEBAgM="`, `P4AAAEAAAAA4AAEBAgM=`, `map[b:true c:(1+2i) h:0.5 v:[1 2 3]]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewMemoryStore()
+			must(t, st.Set(ctx, "a/.zarray", []byte(`{"shape": [3], "chunks": [2], "dtype": `+tc.dtype+`, "fill_value": `+tc.fill+
+				`, "order": "C", "filters": null, "dimension_separator": ".", "compressor": null, "zarr_format": 2}`)))
+			a, err := OpenArray(ctx, st, "a", nil)
+			must(t, err)
+			read := func(a *Array, n int) *NDArray {
+				t.Helper()
+				v, err := a.ReadAll(ctx)
+				must(t, err)
+				vals, err := v.Values()
+				must(t, err)
+				if want := "[" + strings.TrimSpace(strings.Repeat(tc.elem+" ", n)) + "]"; fmt.Sprint(vals) != want {
+					t.Errorf("missing chunks read %v, want %s", vals, want)
+				}
+				return v
+			}
+			fill := read(a, 3)
+
+			// A write to a part of a missing chunk stores the fill value in
+			// the rest. The whole chunk of fill values is not stored.
+			size := a.DataType().Size
+			must(t, a.Write(ctx, []uint64{0}, &NDArray{Shape: []uint64{1}, DataType: a.DataType(), Data: make([]byte, size)}))
+			chunk, _, _ := st.Get(ctx, "a/0", ByteRange{})
+			if want := strings.Repeat("00", size); len(chunk) != 2*size || hex.EncodeToString(chunk[:size]) != want || base64.StdEncoding.EncodeToString(chunk[size:]) != tc.text {
+				t.Errorf("stored %x, want zeros and then the bytes of %s", chunk, tc.text)
+			}
+			must(t, a.Set(ctx, fill))
+			if keys, _ := st.List(ctx, "a/"); len(keys) != 1 {
+				t.Errorf("chunks of fill values are stored: %v", keys)
+			}
+
+			// Resize writes the document anew.
+			must(t, a.Resize(ctx, []uint64{4}))
+			doc, _, _ := st.Get(ctx, "a/.zarray", ByteRange{})
+			if !strings.Contains(string(doc), `"fill_value": "`+tc.text+`"`) {
+				t.Errorf("the fill value is not written back as %s: %s", tc.text, doc)
+			}
+			a, err = OpenArray(ctx, st, "a", nil)
+			must(t, err)
+			read(a, 4)
+		})
 	}
 }
 

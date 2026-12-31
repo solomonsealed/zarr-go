@@ -31,7 +31,8 @@ var fillTypes = []DataType{
 // FuzzFillValue parses fill values: one that parses is written back as a
 // fill value that parses to the same bits (Zarr v3), or to the same value
 // with a float or complex NaN made the canonical one (Zarr v2, which
-// writes those as "NaN"; a struct is base64 there and keeps its bits).
+// writes those as "NaN"; a struct is base64 there, in the byte order of the
+// dtype, and keeps its bits).
 func FuzzFillValue(f *testing.F) {
 	for i := range fillTypes {
 		for _, s := range []string{`0`, `-1`, `1.5`, `"NaN"`, `"-Infinity"`, `"0x7fc00001"`, `"0xffff"`, `"NaT"`,
@@ -45,25 +46,25 @@ func FuzzFillValue(f *testing.F) {
 		if err != nil {
 			return
 		}
-		for _, format := range []int{3, 2} {
-			doc, err := marshalPython(fillJSON(d, fv, format), -1)
+		for _, format := range []string{"3", "2", "2 (big-endian)"} {
+			v2, big := format != "3", format == "2 (big-endian)"
+			value, want := fillJSON(d, fv, 3), fv
+			if v2 {
+				value, want = v2FillJSON(d, fv, big), canonicalNaNs(d, fv)
+			}
+			doc, err := marshalPython(value, -1)
 			if err != nil {
-				t.Fatalf("%s %s: writing v%d: %v", d.Name, raw, format, err)
+				t.Fatalf("%s %s: writing v%s: %v", d.Name, raw, format, err)
 			}
-			parse := parseFillValue
-			if format == 2 {
-				parse = parseV2Fill
+			back, err := parseFillValue(doc, d)
+			if v2 {
+				back, err = parseV2Fill(doc, d, big)
 			}
-			back, err := parse(doc, d)
 			if err != nil {
-				t.Fatalf("%s %s: written for v%d as %s, which does not parse: %v", d.Name, raw, format, doc, err)
-			}
-			want := fv
-			if format == 2 {
-				want = canonicalNaNs(d, fv)
+				t.Fatalf("%s %s: written for v%s as %s, which does not parse: %v", d.Name, raw, format, doc, err)
 			}
 			if !bytes.Equal(back.fixed, want.fixed) || back.str != want.str {
-				t.Fatalf("%s %s: written for v%d as %s, which parses as % x %q, not % x %q", d.Name, raw, format, doc, back.fixed, back.str, want.fixed, want.str)
+				t.Fatalf("%s %s: written for v%s as %s, which parses as % x %q, not % x %q", d.Name, raw, format, doc, back.fixed, back.str, want.fixed, want.str)
 			}
 		}
 	})
