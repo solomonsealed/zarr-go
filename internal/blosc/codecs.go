@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"compress/zlib"
 	"fmt"
-	"runtime"
 	"sync"
 
 	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/solomonsealed/zarr-go/internal/inflate"
+	"github.com/solomonsealed/zarr-go/internal/zstdenc"
 )
 
 // ---------------------------------------------------------------------------
@@ -138,41 +138,17 @@ func zlibDecompress(src, dst []byte) error {
 // ---------------------------------------------------------------------------
 // Zstd (ZSTD_compress / ZSTD_decompress).
 
-// lowEncoderMem makes zstd encoders keep smaller buffers in WebAssembly,
-// where memory is scarce: 8 MB less per encoder, for the same output and
-// no measurable cost in time, since blocks are far smaller than zstd's
-// window.
-const lowEncoderMem = runtime.GOARCH == "wasm"
-
-var zstdEncoders [23]struct {
-	once sync.Once
-	enc  *zstd.Encoder
-	err  error
-}
-
-func zstdEncoder(level int) (*zstd.Encoder, error) {
-	level = min(max(level, 1), len(zstdEncoders)-1)
-	e := &zstdEncoders[level]
-	e.once.Do(func() {
-		e.enc, e.err = zstd.NewWriter(nil,
-			zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)),
-			zstd.WithEncoderCRC(false), // ZSTD_compress writes no checksum
-			// Like C zstd, entropy-code the literals of blocks without
-			// matches (klauspost skips this below SpeedBetterCompression,
-			// which makes e.g. shuffled text incompressible).
-			zstd.WithAllLitEntropyCompression(true),
-			zstd.WithLowerEncoderMem(lowEncoderMem),
-			zstd.WithEncoderConcurrency(1))
-	})
-	return e.enc, e.err
-}
-
 func zstdCompress(in, dst []byte, level int) (int, error) {
-	enc, err := zstdEncoder(level)
+	out, err := zstdenc.Append(dst[:0:len(dst)], in, zstdenc.Options{
+		Level: zstd.EncoderLevelFromZstd(level),
+		// Like C zstd, entropy-code the literals of blocks without matches
+		// (klauspost skips this below SpeedBetterCompression, which makes
+		// e.g. shuffled text incompressible).
+		AllLiterals: true,
+	})
 	if err != nil {
 		return 0, fmt.Errorf("blosc: zstd: %w", err)
 	}
-	out := enc.EncodeAll(in, dst[:0:len(dst)])
 	if len(out) > len(dst) {
 		return 0, nil // dstSize_tooSmall
 	}

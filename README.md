@@ -118,6 +118,11 @@ uses and produce identical bytes. zstd, gzip, zlib and lzma interoperate with
 the C libraries but compress differently. Add codecs of any kind with
 `RegisterCodec`.
 
+A write compresses as many chunks at once as `Options.Concurrency` and
+`GOMAXPROCS` allow. For chunks of 1 MiB, each zstd encoder in use takes 3 to
+7 MiB, and 37 MiB from level 10 on (from `clevel` 6 on in blosc). Encoders that
+are not used are left to the garbage collector.
+
 **Decoded chunks.** Built-in decompressors use the size implied by a
 fixed-width chunk and its codecs. For a compressor behind
 `sharding_indexed` that is twice the size of the index and the uncompressed

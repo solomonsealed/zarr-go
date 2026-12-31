@@ -2,10 +2,13 @@ package zarr
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -41,9 +44,10 @@ func elevationChunk(n int, dtype string) []byte {
 	return out
 }
 
-// WebAssembly builds encode zstd with WithLowerEncoderMem. The option must
-// not change the output, so that chunks are the same bytes on every
-// platform: the consistency tests run natively only.
+// Chunks up to zstd's window, and all of them in WebAssembly, are encoded with
+// WithLowerEncoderMem. The option must not change the output, so that chunks
+// are the same bytes on every platform: the consistency tests run natively
+// only.
 func TestZstdLowEncoderMem(t *testing.T) {
 	inputs := [][]byte{{}, []byte("abc"), elevationChunk(64, "int32"), elevationChunk(300, "float32")}
 	if !testing.Short() {
@@ -67,6 +71,67 @@ func TestZstdLowEncoderMem(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// writeZstdChunks writes 32 chunks of 128 KiB at zstd's best and slowest level,
+// with the zstd codec and with blosc's.
+func writeZstdChunks(ctx context.Context) error {
+	const n = 1024
+	data := &NDArray{Shape: []uint64{n, n}, DataType: MustDataType("float32"), Data: elevationChunk(n, "float32")}
+	for _, codec := range []CodecSpec{Zstd(19), Blosc("zstd", 9, "shuffle")} {
+		spec := ArraySpec{Shape: data.Shape, ChunkShape: []uint64{32, n}, DataType: "float32", Compressors: []CodecSpec{codec}}
+		a, err := CreateArray(ctx, NewMemoryStore(), "", spec, nil)
+		if err != nil {
+			return err
+		}
+		if err := a.Set(ctx, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A write compresses several chunks at once. They waited for each other when
+// there was one encoder for each level (#146).
+func TestZstdEncodesChunksInParallel(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("one thread")
+	}
+	done := make(chan error)
+	go func() { done <- writeZstdChunks(t.Context()) }()
+	stacks := make([]byte, 1<<20)
+	most := 0
+	for {
+		select {
+		case err := <-done:
+			if err != nil || most < 2 {
+				t.Errorf("at most %d goroutines were in the encoder at once, %v", most, err)
+			}
+			return
+		case <-time.After(time.Millisecond):
+			most = max(most, bytes.Count(stacks[:runtime.Stack(stacks, true)], []byte("zstd.(*Encoder).encodeAll(")))
+		}
+	}
+}
+
+// The encoders, which take 36 MiB each at this level, do not stay in memory
+// when nothing is written any more.
+func TestZstdEncodersAreFreed(t *testing.T) {
+	heap := func() uint64 {
+		for range 3 {
+			runtime.GC()
+		}
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	before := heap()
+	if err := writeZstdChunks(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if after := heap(); after > before+8<<20 {
+		t.Errorf("%d MiB stay in memory after a write", (after-before)>>20)
 	}
 }
 
