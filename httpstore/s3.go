@@ -57,7 +57,7 @@ type S3 struct {
 	now    func() time.Time
 }
 
-// NewS3 returns a store for cfg; a nil client means http.DefaultClient.
+// NewS3 returns a store for cfg; a nil client means the same as for New.
 func NewS3(cfg S3Config, client *http.Client) *S3 {
 	if client == nil {
 		client = http.DefaultClient
@@ -216,7 +216,7 @@ func (s *S3) do(ctx context.Context, r *s3Request) (int, http.Header, []byte, er
 	if r.body != nil {
 		req.ContentLength = int64(len(r.body))
 	}
-	resp, err := s.client.Do(req)
+	resp, err := do(s.client, req)
 	if err != nil {
 		return 0, nil, nil, err
 	}
