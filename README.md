@@ -407,6 +407,9 @@ Icechunk repositories.
   first number below zero and the padding of an edge chunk do the same. To
   keep such an array, copy it with v0.3.1 to one without the filter before a
   later version writes to it.
+- `quantize` with 5 or more digits on float16 data keeps numbers near zero
+  and makes the others infinite. In numcodecs the scale itself is infinite, so
+  every number becomes NaN.
 - Arrays whose chunk key template gives several chunks the same key
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.
