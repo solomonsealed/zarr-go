@@ -437,11 +437,6 @@ func TestZipStoreReplace(t *testing.T) {
 		t.Errorf("after Close: %s", got)
 	}
 	left("a.zip")
-	if fi, err := os.Stat(zpath); err != nil {
-		t.Error(err)
-	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644 {
-		t.Errorf("archive mode %v", fi.Mode())
-	}
 
 	// Writing the archive fails: the old one stays, and the temporary
 	// file is removed.

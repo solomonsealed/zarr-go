@@ -2,6 +2,7 @@ package zarr
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,9 @@ import (
 // named ".zarr-go-tmp-" and a random suffix, so no part of a key may start
 // with ".zarr-go-tmp-"; List and ListDir leave out the files an
 // interrupted write leaves behind, and nothing else. A key below a file
-// (such as "README.txt/zarr.json") is missing, as in zarr-python.
+// (such as "README.txt/zarr.json") is missing, as in zarr-python. The umask
+// decides who can read and write new files and directories, as for those
+// zarr-python creates.
 type LocalStore struct {
 	root     string
 	readOnly bool
@@ -120,7 +123,7 @@ func (s *LocalStore) SetIfNotExists(_ context.Context, key string, value []byte)
 	if err == nil || errors.Is(err, fs.ErrExist) {
 		return nil
 	}
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if errors.Is(err, fs.ErrExist) {
 		return nil
 	}
@@ -140,13 +143,21 @@ func (s *LocalStore) SetIfNotExists(_ context.Context, key string, value []byte)
 // linkFile is os.Link, which tests replace.
 var linkFile = os.Link
 
+// createTemp creates a temporary file in dir with the mode that the umask
+// leaves of 0666. os.CreateTemp creates files that only their owner can
+// read, whatever the umask is.
+func createTemp(dir string) (*os.File, error) {
+	// With 130 random bits the name is a new one.
+	return os.OpenFile(filepath.Join(dir, tempPrefix+rand.Text()), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+}
+
 // writeTemp writes value to a new temporary file beside name (creating
-// its directory), readable by all, and returns the file's name.
+// its directory) and returns the file's name.
 func writeTemp(name string, value []byte) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(name), 0o777); err != nil {
 		return "", err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(name), tempPrefix+"*")
+	tmp, err := createTemp(filepath.Dir(name))
 	if err != nil {
 		return "", err
 	}
@@ -156,10 +167,6 @@ func writeTemp(name string, value []byte) (string, error) {
 		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		return "", err
-	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
 		os.Remove(tmp.Name())
 		return "", err
 	}

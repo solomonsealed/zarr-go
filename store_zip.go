@@ -83,14 +83,24 @@ func NewZipStoreReader(r io.ReaderAt, size int64) (*ZipStore, error) {
 // closed. The archive is written to a temporary file beside path (named
 // like LocalStore's, ".zarr-go-tmp-" and a random suffix), which replaces
 // path only once it is complete: until then a file at path is unchanged.
-// A store never closed leaves the temporary file behind.
+// A store never closed leaves the temporary file behind. The umask decides
+// who can read and write a new archive. One that replaces a file has the
+// mode of that file, as in zarr-python, which writes into it.
 func CreateZipStore(path string) (*ZipStore, error) {
-	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+	old, _ := os.Stat(path)
+	if old != nil && old.IsDir() {
 		return nil, &fs.PathError{Op: "create", Path: path, Err: syscall.EISDIR}
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), tempPrefix+"*")
+	f, err := createTemp(filepath.Dir(path))
 	if err != nil {
 		return nil, err
+	}
+	if old != nil {
+		if err := f.Chmod(old.Mode().Perm()); err != nil {
+			f.Close()
+			os.Remove(f.Name())
+			return nil, err
+		}
 	}
 	return &ZipStore{mem: NewMemoryStore(), out: f, tmp: f.Name(), path: path}, nil
 }
@@ -238,9 +248,6 @@ func (s *ZipStore) release() error {
 	}
 	if s.tmp == "" {
 		return err
-	}
-	if err == nil {
-		err = os.Chmod(s.tmp, 0o644)
 	}
 	if err == nil {
 		err = os.Rename(s.tmp, s.path)
