@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"unicode/utf8"
 )
@@ -111,7 +112,8 @@ func (b *bytesCodec) encodedSize(spec ChunkSpec) (int, bool) {
 
 // ---------------------------------------------------------------------------
 // vlen-utf8 / vlen-bytes: a uint32 item count followed by (uint32 length,
-// bytes) per item, all little-endian.
+// bytes) per item, all little-endian. A count or length that does not fit is
+// refused. numcodecs 0.17.1 cuts it off, so the chunk reads as other items.
 
 type vlenCodec struct{ maxBytes int }
 
@@ -147,8 +149,14 @@ func (v vlenCodec) Decode(_ context.Context, in []byte, spec ChunkSpec) (*NDArra
 }
 
 func (vlenCodec) Encode(_ context.Context, a *NDArray, spec ChunkSpec) ([]byte, error) {
+	if n := len(a.Strings); uint64(n) > math.MaxUint32 {
+		return nil, fmt.Errorf("zarr: vlen chunk of %d items exceeds the limit of %d", n, uint32(math.MaxUint32))
+	}
 	size := 4
 	for _, s := range a.Strings {
+		if uint64(len(s)) > math.MaxUint32 {
+			return nil, fmt.Errorf("zarr: vlen item of %d bytes exceeds the limit of %d", len(s), uint32(math.MaxUint32))
+		}
 		size += 4 + len(s)
 	}
 	out := make([]byte, 0, size)

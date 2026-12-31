@@ -414,6 +414,10 @@ Icechunk repositories.
   broadcasting a smaller value, is held in memory as a whole. One larger
   than 2^47 bytes (2^31 on WebAssembly), half of what the Go runtime can
   allocate, is refused with an error.
+- A write fails if a codec cannot hold the size of what it gets. As in
+  numcodecs, `numcodecs.lz4` takes chunks of up to 2,113,929,216 bytes and
+  blosc up to 2,147,483,631. A string or bytes element has to be smaller than
+  4 GiB; numcodecs cuts longer ones off without an error.
 - Concurrent writes to the same chunk are not coordinated, as in zarr-python.
 - An `Array` keeps the metadata it was opened with, as zarr-python's does,
   and writes chunks by it after another writer has changed the stored

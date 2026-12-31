@@ -151,8 +151,11 @@ func init() {
 			return nil, err
 		}
 		return bytesFuncs{name: name, fresh: true, dec: unlz4Numcodecs, decMax: unlz4AtMost, enc: func(in []byte) ([]byte, error) {
-			out := binary.LittleEndian.AppendUint32(nil, uint32(len(in)))
-			return append(out, lz4CompressFast(in, c.Acceleration)...), nil
+			block, err := lz4CompressFast(in, c.Acceleration)
+			if err != nil {
+				return nil, err
+			}
+			return append(binary.LittleEndian.AppendUint32(nil, uint32(len(in))), block...), nil
 		}}, nil
 	})
 	registerBytes([]string{"numcodecs.base64"}, func(json.RawMessage, ChunkSpec, string) (BytesCodec, error) {
