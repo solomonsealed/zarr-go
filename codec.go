@@ -3,6 +3,7 @@ package zarr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -461,7 +462,10 @@ func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDAr
 		return nil, err
 	}
 	var buf [4]int
-	limits := p.decodeLimits(buf[:0], specs[len(p.aa)])
+	limits, err := p.decodeLimits(buf[:0], specs[len(p.aa)], len(data))
+	if err != nil {
+		return nil, err
+	}
 	// data may be shared (a stored value, a cache entry, part of a
 	// shard); a decompressor's output is not, and need not be copied.
 	owned := false
@@ -557,43 +561,80 @@ func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte
 
 // decodeLimits appends to limits, for each bytes-to-bytes codec, the most
 // bytes its Decode may return for a chunk that the array-to-bytes codec
-// reads as last. A vlen serializer can supply a caller's limit in place
-// of the fixed size. A negative value means no limit is known.
+// reads as last and that takes the given number of stored bytes. A negative
+// value means no limit is known.
 //
 // The first codec decodes to exactly what the array-to-bytes codec wrote. A
 // codec after one that gives its EncodedSize (a checksum, shuffle or array
 // filter) decodes to that size, and one after a compressor of this package
 // to that compressor's output, which no encoder makes much larger than its
 // input: twice the size and 64 KiB allows for base64 and for any
-// container's framing. How much a registered codec writes is not known, so
-// the codecs after it have no limit.
-func (p *pipeline) decodeLimits(limits []int, last ChunkSpec) []int {
-	n := -1
-	if sz, ok := p.ab.(interface {
-		encodedSize(ChunkSpec) (int, bool)
-	}); ok {
-		if size, ok := sz.encodedSize(last); ok {
-			n = size
-		}
-	} else if v, ok := p.ab.(vlenCodec); ok && v.maxBytes > 0 {
-		n = v.maxBytes
+// container's framing. Further compressors get 64 KiB each but do not
+// double the size again, or a long list of them would lift the limit. How
+// much a registered codec writes is not known, so the codecs after it have
+// no limit.
+//
+// A shard has no exact size: it can hold unused space, such as the old bytes
+// of inner chunks that zarrs 0.21 replaced by appending new ones. It may be
+// twice as large as its index and inner chunks or, if that is more, take
+// 64 KiB and ten times what is stored: still in proportion to what was
+// fetched.
+func (p *pipeline) decodeLimits(limits []int, last ChunkSpec, stored int) ([]int, error) {
+	n, err := p.maxSerialized(last)
+	if err != nil {
+		return nil, err
+	}
+	doubled := false
+	if n >= 0 && p.shard() != nil {
+		n, doubled = max(2*n, 64<<10+10*stored), true
 	}
 	for _, c := range p.bb {
 		limits = append(limits, n)
-		s, sized := c.(EncodedSizer)
-		_, compressor := c.(bytesFuncs)
-		switch {
-		case n < 0:
-		case sized:
-			n = s.EncodedSize(n)
-		case !compressor, n > (math.MaxInt-64<<10)/2:
-			n = -1
-		default:
-			n = 2*n + 64<<10
+		if _, ok := c.(bytesFuncs); ok && !doubled {
+			n, doubled = 2*n, true
 		}
+		n = maxEncoded(c, n, 64<<10)
 	}
-	return limits
+	return limits, nil
 }
+
+// maxSerialized returns the most bytes the array-to-bytes codec writes for a
+// chunk described by in, or a negative value if that is not known. For vlen
+// data that is the caller's limit, if there is one.
+func (p *pipeline) maxSerialized(in ChunkSpec) (int, error) {
+	switch ab := p.ab.(type) {
+	case *bytesCodec:
+		n, _ := ab.encodedSize(in)
+		return n, nil
+	case vlenCodec:
+		if ab.maxBytes > 0 {
+			return ab.maxBytes, nil
+		}
+	case *shardingCodec:
+		return ab.fullSize(in)
+	}
+	return -1, nil
+}
+
+// maxEncoded returns the most bytes c encodes n bytes to if a compressor
+// adds at most slack, or a negative value if that is not known or n is
+// negative.
+func maxEncoded(c BytesCodec, n, slack int) int {
+	if n < 0 {
+		return -1
+	}
+	if s, ok := c.(EncodedSizer); ok {
+		return s.EncodedSize(n)
+	}
+	if _, ok := c.(bytesFuncs); ok {
+		return n + slack
+	}
+	return -1
+}
+
+// ErrChunkTooLarge means that a chunk decompresses to more bytes than its
+// array can hold, or that a vlen chunk exceeds Options.MaxVlenChunkBytes.
+var ErrChunkTooLarge = errors.New("zarr: chunk too large")
 
 // decodeAtMost decodes in with c, which may return at most max bytes if max
 // is not negative. Codecs that cannot stop early decode all of in.

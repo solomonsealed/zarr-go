@@ -2,7 +2,11 @@ package zarr
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -28,8 +32,8 @@ func TestBoundedDecompressors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := decodeAtMost(c, in, len(data)-1); err == nil {
-				t.Error("accepted one byte too many")
+			if _, err := decodeAtMost(c, in, len(data)-1); !errors.Is(err, ErrChunkTooLarge) {
+				t.Errorf("one byte too many: %v, want ErrChunkTooLarge", err)
 			}
 			out, err := decodeAtMost(c, in, len(data))
 			if err != nil || !bytes.Equal(out, data) {
@@ -46,8 +50,8 @@ func TestZstdLimitAcrossFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := bytes.Repeat(frame, 2)
-	if _, err := unzstdAtMost(in, 2*len(data)-1); err == nil {
-		t.Error("allowed a second frame past the limit")
+	if _, err := unzstdAtMost(in, 2*len(data)-1); !errors.Is(err, ErrChunkTooLarge) {
+		t.Errorf("a second frame past the limit: %v, want ErrChunkTooLarge", err)
 	}
 	out, err := unzstdAtMost(in, 2*len(data))
 	if err != nil || !bytes.Equal(out, bytes.Repeat(data, 2)) {
@@ -81,12 +85,20 @@ func TestZstdLimitWithoutContentSize(t *testing.T) {
 	if n, err := zstdCapacity(in.Bytes(), math.MaxInt32); err != nil || n > 1<<20 {
 		t.Fatalf("initial reservation %d bytes, %v", n, err)
 	}
-	if _, err := unzstdAtMost(in.Bytes(), len(data)-1); err == nil {
-		t.Error("accepted too much output")
-	}
 	got, err := unzstdAtMost(in.Bytes(), len(data))
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("at limit: %d bytes, %v", len(got), err)
+	}
+	// Whether the limit falls in the last block or an earlier one, the
+	// error tells such a chunk from a corrupt one.
+	for _, max := range []int{len(data) - 1, len(data) - 200000, 1} {
+		if _, err := unzstdAtMost(in.Bytes(), max); !errors.Is(err, ErrChunkTooLarge) {
+			t.Errorf("at most %d of %d bytes: %v, want ErrChunkTooLarge", max, len(data), err)
+		}
+	}
+	cut := in.Bytes()[:in.Len()-20]
+	if _, err := unzstdAtMost(cut, len(data)); err == nil || errors.Is(err, ErrChunkTooLarge) {
+		t.Errorf("truncated chunk: %v", err)
 	}
 }
 
@@ -143,14 +155,169 @@ func TestMaxVlenChunkBytes(t *testing.T) {
 				}
 				got, err := r.Get(ctx)
 				if limit == c.limit-1 {
-					if err == nil {
-						t.Error("accepted oversized vlen chunk")
+					if !errors.Is(err, ErrChunkTooLarge) {
+						t.Errorf("oversized vlen chunk: %v, want ErrChunkTooLarge", err)
 					}
-					if _, err := r.ReadChunk(ctx, []uint64{0}); err == nil {
-						t.Error("ReadChunk accepted oversized vlen chunk")
+					if _, err := r.ReadChunk(ctx, []uint64{0}); !errors.Is(err, ErrChunkTooLarge) {
+						t.Errorf("ReadChunk of an oversized vlen chunk: %v, want ErrChunkTooLarge", err)
 					}
 				} else if err != nil || !slices.Equal(got.Strings, values) {
 					t.Fatalf("limit %d: got %v, %v", limit, got, err)
+				}
+			}
+		})
+	}
+}
+
+var compressors = []CodecSpec{Gzip(5), Codec("numcodecs.zlib", nil), Codec("numcodecs.bz2", nil), Zstd(3), Codec("numcodecs.lz4", nil),
+	Blosc("zstd", 5, "shuffle"), Codec("numcodecs.lzma", nil)}
+
+// storedShard lays out a shard with its index at the end, and first unused
+// bytes that no entry of the index names.
+func storedShard(unused []byte, chunks ...[]byte) []byte {
+	out := slices.Clone(unused)
+	var index []byte
+	for _, c := range chunks {
+		index = binary.LittleEndian.AppendUint64(index, uint64(len(out)))
+		index = binary.LittleEndian.AppendUint64(index, uint64(len(c)))
+		out = append(out, c...)
+	}
+	return binary.LittleEndian.AppendUint32(append(out, index...), crc32.Checksum(index, castagnoli))
+}
+
+// A decompressor behind the sharding codec stops at what a shard can take,
+// however the array is read or written (#129). Neither a long list of
+// compressors nor shards within shards lift the limit.
+func TestDecompressionBehindShard(t *testing.T) {
+	const expanded = 16 << 20
+	ctx := t.Context()
+	shard := func(codecs ...CodecSpec) CodecSpec { return Sharding([]uint64{16}, codecs, nil, "") }
+	repeat := func(c CodecSpec) []CodecSpec { return slices.Repeat([]CodecSpec{c}, 20) }
+	nested := shard(Bytes(""), Gzip(5))
+	for range 20 {
+		nested = shard(nested, Gzip(5))
+	}
+	regular := regularGridJSON("[16]")
+	for _, c := range compressors {
+		// 16 MiB of zeros, for arrays whose chunks have at most 34 bytes.
+		codec, err := NewCodec(c, ChunkSpec{Shape: []uint64{1}, DataType: MustDataType("uint8")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bomb, err := codec.(BytesEncoder).Encode(make([]byte, expanded))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range []struct {
+			name, grid string
+			codecs     []CodecSpec
+			chunk      []byte
+		}{
+			{"behind a shard", regular, []CodecSpec{shard(Bytes("")), c}, bomb},
+			{"behind compressed inner chunks", regular, []CodecSpec{shard(slices.Concat([]CodecSpec{Bytes("")}, repeat(Gzip(5)))...), c}, bomb},
+			{"behind a shard in a shard", regular, []CodecSpec{shard(shard(Bytes("")), c)}, storedShard(nil, bomb)},
+			{"behind many shards", regular, []CodecSpec{nested, c}, bomb},
+			{"behind many compressors", regular, slices.Concat([]CodecSpec{Bytes("")}, repeat(Gzip(5)), []CodecSpec{c}), bomb},
+			// The last shard is no multiple of the inner chunks, which
+			// opening such a grid does not notice.
+			{"behind an uneven shard", `{"name": "rectilinear", "configuration": {"kind": "inline", "chunk_shapes": [[16, 17]]}}`, []CodecSpec{shard(Bytes("")), c}, bomb},
+		} {
+			t.Run(c.Name+" "+l.name, func(t *testing.T) {
+				codecs, err := marshalPython(codecsJSON(l.codecs), -1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, err := NewArray([]byte(v3ArrayDoc("[33]", l.grid, string(codecs))), &fuzzChunks{data: l.chunk}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				one, _ := FromSlice([]uint64{}, []int16{1})
+				for name, use := range map[string]func() error{
+					"ReadChunk": func() error { _, err := a.ReadChunk(ctx, []uint64{1}); return err },
+					"Get":       func() error { _, err := a.Get(ctx, Index(16)); return err },
+					"Set":       func() error { return a.Set(ctx, one, Index(16)) },
+				} {
+					n := allocated(func() { err = use() })
+					if err == nil || l.grid == regular && !errors.Is(err, ErrChunkTooLarge) {
+						t.Errorf("%s of a %d-byte chunk that decompresses to 16 MiB: %v, want ErrChunkTooLarge", name, len(l.chunk), err)
+					}
+					if n > expanded/2 {
+						t.Errorf("%s of a %d-byte chunk allocated %d KiB before failing with: %v", name, len(l.chunk), n>>10, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The limit leaves room for all that a shard can hold: inner chunks no codec
+// makes smaller, with more framing than data, and unused space. That matters
+// most where the compressor behind it packs all this tightly, so that the
+// stored size says little.
+func TestShardBehindCompressorReads(t *testing.T) {
+	ctx := t.Context()
+	noise, ones := make([]byte, 256<<10), bytes.Repeat([]byte{1}, 256<<10)
+	rand.NewChaCha8([32]byte{}).Read(noise)
+	// Of all built-in compressors this one adds most to a small chunk.
+	xz := CodecJSON("numcodecs.lzma", `{"format": 1, "check": 10, "filters": [{"id": 3, "dist": 4}, {"id": 4}, {"id": 7}, {"id": 33, "preset": 1}]}`)
+	single := Sharding([]uint64{1}, []CodecSpec{Bytes(""), xz}, nil, "end")
+	for _, c := range []CodecSpec{Gzip(5), Zstd(3), Codec("numcodecs.lz4", nil)} {
+		for _, l := range []struct {
+			name   string
+			n      uint64
+			codecs []CodecSpec
+		}{
+			{"one shard", 1024, []CodecSpec{Sharding([]uint64{256}, []CodecSpec{Bytes("")}, nil, "start"), c}},
+			{"one-element chunks", 1024, []CodecSpec{single, c}},
+			{"shard in a shard", 1024, []CodecSpec{Sharding([]uint64{64}, []CodecSpec{single, c}, nil, "end"), c}},
+			{"several compressors", 1024, []CodecSpec{single, c, xz, Crc32c(), c}},
+			{"base64 inside", 128 << 10, []CodecSpec{Sharding([]uint64{32 << 10}, []CodecSpec{Bytes(""), Codec("numcodecs.base64", nil)}, nil, "end"), c}},
+		} {
+			t.Run(c.Name+" "+l.name, func(t *testing.T) {
+				a, err := CreateArray(ctx, NewMemoryStore(), "", ArraySpec{Shape: []uint64{l.n}, ChunkShape: []uint64{l.n}, DataType: "uint8", Codecs: l.codecs}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, want := range [][]byte{noise[:l.n], ones[:l.n]} {
+					data, _ := FromSlice([]uint64{l.n}, want)
+					if err := a.Set(ctx, data); err != nil {
+						t.Fatal(err)
+					}
+					if got, err := a.ReadAll(ctx); err != nil || !bytes.Equal(got.Data, want) {
+						t.Fatalf("ReadAll of %d...: %v", want[:4], err)
+					}
+				}
+			})
+		}
+		t.Run(c.Name+" unused space", func(t *testing.T) {
+			codec, err := NewCodec(c, ChunkSpec{Shape: []uint64{1}, DataType: MustDataType("uint8")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, l := range []struct {
+				n      uint64
+				unused []byte
+			}{
+				{16, ones[:60<<10]},
+				{128 << 10, ones[:128<<10]},
+				{4 << 10, noise},
+				{32 << 10, bytes.Repeat(noise[:32<<10], 7)}, // old copies of the same data
+			} {
+				doc, err := ArraySpec{Shape: []uint64{l.n}, ChunkShape: []uint64{l.n}, DataType: "uint8",
+					Codecs: []CodecSpec{Sharding([]uint64{l.n / 2}, []CodecSpec{Bytes("")}, nil, "end"), c}}.Metadata()
+				if err != nil {
+					t.Fatal(err)
+				}
+				chunk, err := codec.(BytesEncoder).Encode(storedShard(l.unused, noise[:l.n/2], noise[l.n/2:l.n]))
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, err := NewArray(doc, &fuzzChunks{data: chunk}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := a.ReadAll(ctx); err != nil || !bytes.Equal(got.Data, noise[:l.n]) {
+					t.Fatalf("a shard of %d bytes and %d unused ones: %v", l.n, len(l.unused), err)
 				}
 			}
 		})

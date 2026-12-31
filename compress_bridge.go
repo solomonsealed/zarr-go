@@ -3,6 +3,7 @@ package zarr
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/solomonsealed/zarr-go/internal/blosc"
@@ -78,7 +79,7 @@ func bloscCompress(in []byte, o blosc.Options) ([]byte, error) { return blosc.Co
 func bloscDecompress(in []byte, max int) ([]byte, error) {
 	if max >= 0 {
 		if n, _, _, err := blosc.Sizes(in); err == nil && n > max {
-			return nil, fmt.Errorf("zarr: blosc: decoded size %d exceeds %d bytes", n, max)
+			return nil, fmt.Errorf("zarr: blosc: %w: decoded size %d exceeds %d bytes", ErrChunkTooLarge, n, max)
 		}
 	}
 	out, err := blosc.Decompress(in)
@@ -123,6 +124,9 @@ func parseLZMAFilters(raw json.RawMessage) ([]lzmaFilter, error) {
 
 func lzmaDecompress(in []byte, format int, filters []lzmaFilter, max int) ([]byte, error) {
 	out, err := xz.DecompressLimit(in, format, filters, max)
+	if errors.Is(err, xz.ErrOutputLimit) {
+		return nil, fmt.Errorf("zarr: lzma: %w: it decompresses to more than %d bytes", ErrChunkTooLarge, max)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("zarr: lzma: %w", err)
 	}

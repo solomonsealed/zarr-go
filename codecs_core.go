@@ -117,7 +117,7 @@ type vlenCodec struct{ maxBytes int }
 
 func (v vlenCodec) Decode(_ context.Context, in []byte, spec ChunkSpec) (*NDArray, error) {
 	if v.maxBytes > 0 && len(in) > v.maxBytes {
-		return nil, fmt.Errorf("zarr: %d-byte vlen chunk exceeds MaxVlenChunkBytes %d", len(in), v.maxBytes)
+		return nil, fmt.Errorf("%w: %d-byte vlen chunk exceeds MaxVlenChunkBytes %d", ErrChunkTooLarge, len(in), v.maxBytes)
 	}
 	if len(in) < 4 {
 		return nil, fmt.Errorf("zarr: vlen chunk too short")

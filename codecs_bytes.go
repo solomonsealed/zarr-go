@@ -373,7 +373,7 @@ func readAtMost(r io.Reader, max int) ([]byte, error) {
 	}
 	out, err := io.ReadAll(io.LimitReader(r, int64(max)+1))
 	if err == nil && len(out) > max {
-		return nil, fmt.Errorf("chunk decompresses to more than the %d bytes its array can hold", max)
+		return nil, fmt.Errorf("%w: it decompresses to more than %d bytes", ErrChunkTooLarge, max)
 	}
 	return out, err
 }
@@ -509,16 +509,25 @@ func unzstdAtMost(in []byte, maxBytes int) ([]byte, error) {
 	}
 	for {
 		out, err := dec.DecodeAll(in, make([]byte, 0, max(n, 0)))
+		if n >= 0 && (len(out) > maxBytes || n >= maxBytes && err == zstd.ErrDecoderSizeExceeded) {
+			return nil, fmt.Errorf("zarr: zstd: %w: decoded size exceeds %d bytes", ErrChunkTooLarge, maxBytes)
+		}
 		if err == nil {
 			return out, nil
 		}
 		// A frame header can reject a short destination up front. A
 		// compressed block can also hit the cap partway through decoding,
 		// returning a block error with the preceding blocks in out.
-		if n < 0 || n >= maxBytes || (err != zstd.ErrDecoderSizeExceeded && n-len(out) > zstdBlockSize) {
+		if n < 0 || (err != zstd.ErrDecoderSizeExceeded && n-len(out) > zstdBlockSize) {
 			return nil, fmt.Errorf("zarr: zstd: %w", err)
 		}
-		n += min(n, maxBytes-n)
+		if n < maxBytes {
+			n += min(n, maxBytes-n)
+		} else {
+			// Room for one more block: whether that decodes tells a chunk
+			// that is too large from a corrupt one.
+			n = maxBytes + zstdBlockSize + 1
+		}
 	}
 }
 
@@ -548,7 +557,7 @@ func zstdCapacity(in []byte, maxBytes int) (int, error) {
 			continue
 		}
 		if h.FrameContentSize > limit-total {
-			return 0, fmt.Errorf("zarr: zstd: decoded size exceeds %d bytes", limit)
+			return 0, fmt.Errorf("zarr: zstd: %w: decoded size exceeds %d bytes", ErrChunkTooLarge, limit)
 		}
 		total += h.FrameContentSize
 		unknown = unknown || !h.HasFCS
@@ -649,7 +658,7 @@ func unlz4AtMost(in []byte, max int) ([]byte, error) {
 	// An LZ4 block decodes to at most 255 bytes per input byte (plus a
 	// few literals).
 	if max >= 0 && uint64(n) > uint64(max) {
-		return nil, fmt.Errorf("zarr: lz4: decoded size %d exceeds %d bytes", n, max)
+		return nil, fmt.Errorf("zarr: lz4: %w: decoded size %d exceeds %d bytes", ErrChunkTooLarge, n, max)
 	}
 	if n > 1<<31 || uint64(n) > math.MaxInt || uint64(n) > 255*uint64(len(in))+16 {
 		return nil, fmt.Errorf("zarr: lz4 header claims %d bytes", n)
