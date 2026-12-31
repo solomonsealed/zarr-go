@@ -740,7 +740,7 @@ func FromValues(shape []uint64, dt DataType, values any) (*NDArray, error) {
 				return nil, err
 			}
 			if dt.Kind == KindString && !utf8.ValidString(s) {
-				return nil, fmt.Errorf("zarr: string %q is not valid UTF-8", s)
+				return nil, fmt.Errorf("%w: string %q", ErrNotUTF8, s)
 			}
 			out.Strings[i] = s
 		}
@@ -842,6 +842,9 @@ func setElement(b []byte, dt DataType, v reflect.Value) error {
 		s, err := stringValue(v)
 		if err != nil {
 			return err
+		}
+		if !utf8.ValidString(s) {
+			return fmt.Errorf("%w: string %q", ErrNotUTF8, s)
 		}
 		clear(b)
 		i := 0

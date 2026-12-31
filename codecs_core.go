@@ -163,7 +163,7 @@ func (vlenCodec) Encode(_ context.Context, a *NDArray, spec ChunkSpec) ([]byte, 
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(a.Strings)))
 	for _, s := range a.Strings {
 		if spec.DataType.Kind == KindString && !utf8.ValidString(s) {
-			return nil, fmt.Errorf("zarr: string %q is not valid UTF-8", s)
+			return nil, fmt.Errorf("%w: string %q", ErrNotUTF8, s)
 		}
 		out = binary.LittleEndian.AppendUint32(out, uint32(len(s)))
 		out = append(out, s...)

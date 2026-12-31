@@ -434,6 +434,11 @@ Icechunk repositories.
 - A JSON string escape of a lone surrogate (`"\ud800"`, which Python
   keeps) is read as U+FFFD, so attributes holding one are written back
   changed.
+- Text to store has to be UTF-8: attributes, dimension names, string elements
+  and fill values, other text in metadata, and the paths of nodes in
+  consolidated metadata. Other text is refused with `ErrNotUTF8`. Documents of
+  other programs that hold such bytes, which zarr-python cannot read, open and
+  are written back with U+FFFD in place of each byte.
 - `ZipStore` keeps written values in memory until `Close`, which writes the
   archive to a temporary file beside its path and then renames it into
   place, so a file already at the path is unchanged until then. After
