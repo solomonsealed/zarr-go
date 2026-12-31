@@ -130,6 +130,8 @@ func TestMaxVlenChunkBytes(t *testing.T) {
 		{"gzip", ArraySpec{DataType: "string", Compressors: []CodecSpec{Gzip(1)}}, 18},
 		{"v2", ArraySpec{ZarrFormat: 2, DataType: "string", Compressors: []CodecSpec{Codec("zlib", nil)}}, 18},
 		{"sharded", ArraySpec{DataType: "variable_length_bytes", ChunkShape: []uint64{1}, ShardShape: shape}, 11},
+		{"behind a shard", ArraySpec{DataType: "string", ChunkShape: shape,
+			Codecs: []CodecSpec{Sharding([]uint64{1}, []CodecSpec{Codec("vlen-utf8", nil)}, nil, "end"), Gzip(1)}}, 11},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			c.spec.Shape = shape
@@ -166,6 +168,28 @@ func TestMaxVlenChunkBytes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The limit also tells a compressor behind a shard of such chunks where to
+// stop. Without it, the shard may decompress to any size.
+func TestMaxVlenChunkBytesBehindShard(t *testing.T) {
+	doc, err := ArraySpec{Shape: []uint64{2}, ChunkShape: []uint64{2}, DataType: "string",
+		Codecs: []CodecSpec{Sharding([]uint64{1}, []CodecSpec{Codec("vlen-utf8", nil)}, nil, "end"), Gzip(1)}}.Metadata()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk, err := gzipBytes(make([]byte, 16<<20), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewArray(doc, &fuzzChunks{data: chunk}, &Options{MaxVlenChunkBytes: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := allocated(func() { _, err = a.ReadAll(t.Context()) })
+	if !errors.Is(err, ErrChunkTooLarge) || n > 8<<20 {
+		t.Errorf("allocated %d KiB: %v, want ErrChunkTooLarge", n>>10, err)
 	}
 }
 
