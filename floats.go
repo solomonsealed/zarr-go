@@ -65,7 +65,7 @@ func (f *floatFormat) decode(b uint64) float64 {
 		if b == 0xff {
 			return math.NaN()
 		}
-		return math.Ldexp(1, int(b)-127)
+		return pow2(int(b) - 127)
 	}
 	neg := b&f.signBit() != 0
 	exp := (b >> f.mantBits) & f.expMax()
@@ -82,15 +82,18 @@ func (f *floatFormat) decode(b uint64) float64 {
 	case f.kind == nanFN && exp == f.expMax() && mant == f.mantMax():
 		return f.nan64(neg, mant)
 	case exp == 0:
-		v = math.Ldexp(float64(mant), 1-f.bias-f.mantBits)
+		v = float64(mant) * pow2(1-f.bias-f.mantBits)
 	default:
-		v = math.Ldexp(float64(mant|1<<f.mantBits), int(exp)-f.bias-f.mantBits)
+		v = float64(mant|1<<f.mantBits) * pow2(int(exp)-f.bias-f.mantBits)
 	}
 	if neg {
 		v = -v
 	}
 	return v
 }
+
+// pow2 returns 2^e, for the exponents of normal float64 numbers.
+func pow2(e int) float64 { return math.Float64frombits(uint64(e+1023) << 52) }
 
 // nan64 widens a NaN to float64 keeping its sign and payload, as NumPy's
 // conversions do.
