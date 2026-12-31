@@ -167,6 +167,7 @@ func (a *Array) writeTasks(ctx context.Context, tasks iter.Seq[chunkTask], data 
 		return err
 	}
 	var p *pool
+	coding := a.newLimiter() // for the inner chunks of all shards
 	for t := range tasks {
 		if p == nil {
 			if err := a.storeRepair(ctx); err != nil {
@@ -174,7 +175,7 @@ func (a *Array) writeTasks(ctx context.Context, tasks iter.Seq[chunkTask], data 
 			}
 			p = newPool(ctx, a.concurrency)
 		}
-		if !p.do(func() error { return a.writeChunk(p.ctx, w, t, data, dataStrides) }) {
+		if !p.do(func() error { return a.writeChunk(p.ctx, w, t, data, dataStrides, coding) }) {
 			break
 		}
 	}
@@ -337,7 +338,7 @@ func sameJSON(a, b []byte) bool {
 	return errX == nil && errY == nil && bytes.Equal(ax, by)
 }
 
-func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data *NDArray, dataStrides []uint64) error {
+func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data *NDArray, dataStrides []uint64, coding limiter) error {
 	cStart, spec := a.chunkSpec(t.coords)
 	if sc := a.pipe.sharding(); sc != nil {
 		// A write covering every inner chunk needs no read (edge shards
@@ -355,7 +356,7 @@ func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data
 				}
 			}
 		}
-		shard, err := sc.writePartial(ctx, existing, spec, t.proj, data, dataStrides)
+		shard, err := sc.writePartial(ctx, existing, spec, t.proj, data, dataStrides, coding)
 		if err != nil {
 			return fmt.Errorf("zarr: writing shard %v: %w", t.coords, err)
 		}
@@ -379,7 +380,7 @@ func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data
 		}
 		if !ok {
 			chunk = newFilled(spec.Shape, a.meta.DataType, a.meta.fill)
-		} else if chunk, err = a.pipe.decode(ctx, raw, spec); err != nil {
+		} else if chunk, err = a.pipe.decodeChunk(ctx, raw, spec, false, coding); err != nil {
 			return fmt.Errorf("zarr: decoding chunk %v: %w", t.coords, err)
 		}
 	}
@@ -389,7 +390,7 @@ func (a *Array) writeChunk(ctx context.Context, w ChunkWriter, t chunkTask, data
 		// (versioned stores like Icechunk record the deletion).
 		return w.DeleteChunk(ctx, t.coords)
 	}
-	enc, err := a.pipe.encode(ctx, chunk, spec)
+	enc, err := a.pipe.encodeChunk(ctx, chunk, spec, coding)
 	if err != nil {
 		return fmt.Errorf("zarr: encoding chunk %v: %w", t.coords, err)
 	}

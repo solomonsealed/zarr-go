@@ -1,8 +1,10 @@
 package zarr
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -325,6 +328,138 @@ func TestShardedReadConcurrency(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// slowCodec is a bytes-to-bytes codec that takes a millisecond for each
+// chunk. It fails, or panics, for chunks whose first byte is in bad or worse.
+type slowCodec struct{ bad, worse []byte }
+
+func (c slowCodec) Decode(in []byte) ([]byte, error) {
+	if len(in) == 0 {
+		return in, nil // CreateArray tries the codec
+	}
+	time.Sleep(time.Millisecond)
+	if slices.Contains(c.worse, in[0]) {
+		panic(fmt.Sprintf("chunk %d", in[0]))
+	}
+	if i := slices.Index(c.bad, in[0]); i >= 0 {
+		// The first ones fail last.
+		time.Sleep(time.Duration(len(c.bad)-i) * time.Millisecond)
+		return nil, fmt.Errorf("chunk %d is bad", in[0])
+	}
+	return in, nil
+}
+
+func (c slowCodec) Encode(in []byte) ([]byte, error) { return c.Decode(in) }
+
+// The inner chunks of a shard are coded at the same time, and one read or
+// write codes at most Options.Concurrency of them at once, however many shards
+// they are in. The clock of the synctest bubble moves only when every
+// goroutine waits, so the time taken tells how many were coded at once.
+func TestInnerChunksAtOnce(t *testing.T) {
+	RegisterBytesCodec("test.slow", func(json.RawMessage, int) (BytesCodec, error) { return slowCodec{}, nil })
+	const side, inner, chunks = 32, 4, 64
+	whole := []uint64{side, side}
+	leaf := []CodecSpec{BytesLE(), {Name: "test.slow"}}
+	for _, c := range []struct {
+		name string
+		spec ArraySpec
+	}{
+		{"one shard", ArraySpec{ShardShape: whole}},
+		{"4 shards", ArraySpec{ShardShape: []uint64{side / 2, side / 2}}},
+		{"nested shards", ArraySpec{ChunkShape: []uint64{side, side / 2}, Codecs: []CodecSpec{
+			Sharding([]uint64{side / 4, side / 4}, []CodecSpec{Sharding([]uint64{inner, inner}, leaf, nil, "end")}, nil, "end"),
+		}}},
+		{"among codecs", ArraySpec{ChunkShape: whole, Codecs: []CodecSpec{Transpose([]int{1, 0}), Sharding([]uint64{inner, inner}, leaf, nil, "end"), Crc32c()}}},
+	} {
+		c.spec.Shape, c.spec.DataType = whole, "uint8"
+		if c.spec.Codecs == nil {
+			c.spec.ChunkShape, c.spec.Compressors = []uint64{inner, inner}, leaf[1:]
+		}
+		for _, limit := range []int{1, 2, 8} {
+			t.Run(fmt.Sprintf("%s/%d", c.name, limit), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := t.Context()
+					a, err := CreateArray(ctx, NewMemoryStore(), "a", c.spec, &CreateOptions{Options: Options{Concurrency: limit}})
+					must(t, err)
+					vals := make([]uint8, side*side)
+					for i := range vals {
+						vals[i] = uint8(i%251 + 1)
+					}
+					check := func(what string, coded int, f func() error) {
+						t.Helper()
+						start := time.Now()
+						must(t, f())
+						// More than limit at once would take less time. Between
+						// shards, a place can stay empty for the time of a chunk.
+						took, least := time.Since(start), time.Duration(coded/limit)*time.Millisecond
+						if took < least || took > least*3/2 {
+							t.Errorf("%s: %d inner chunks took %v, want %v with Concurrency %d", what, coded, took, least, limit)
+						}
+					}
+					check("write", chunks, func() error { return WriteFrom(ctx, a, []uint64{0, 0}, whole, vals) })
+					got := make([]uint8, len(vals))
+					check("read", chunks, func() error { return ReadInto(ctx, a, []uint64{0, 0}, whole, got) })
+					if !bytes.Equal(got, vals) {
+						t.Error("read other values")
+					}
+					if c.name == "one shard" {
+						check("ReadChunk", chunks, func() error { _, err := a.ReadChunk(ctx, []uint64{0, 0}); return err })
+						// Every inner chunk is changed in part: decoded and encoded.
+						check("partial write", 2*chunks, func() error { return a.Set(ctx, valuesND(a.DataType(), []uint64{}, []int64{7}), SliceStep(0, End, 2)) })
+					}
+				})
+			})
+		}
+	}
+}
+
+// Of several inner chunks that fail, the error is always that of the first
+// one, as if they were coded one after another, and a codec's panic is an
+// error in whatever goroutine it happens.
+func TestInnerChunkErrors(t *testing.T) {
+	const n = 32
+	vals := make([]uint8, n)
+	for i := range vals {
+		vals[i] = uint8(i + 1)
+	}
+	register := func(c slowCodec) {
+		RegisterBytesCodec("test.slow", func(json.RawMessage, int) (BytesCodec, error) { return c, nil })
+	}
+	for _, c := range []struct {
+		codec slowCodec
+		want  string
+	}{
+		{slowCodec{bad: []byte{5, 6, 9, 30}}, "chunk 5 is bad"},
+		{slowCodec{worse: []byte{6, 7}}, "panic while processing a chunk: chunk 6"},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			s := NewMemoryStore()
+			register(slowCodec{})
+			a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{n}, ChunkShape: []uint64{1}, ShardShape: []uint64{n}, DataType: "uint8",
+				Compressors: []CodecSpec{{Name: "test.slow"}}}, nil)
+			must(t, err)
+			must(t, WriteFrom(ctx, a, []uint64{0}, []uint64{n}, vals))
+			before, _, _ := s.Get(ctx, "a/c/0", ByteRange{})
+			register(c.codec)
+			a, err = OpenArray(ctx, s, "a", &Options{Concurrency: 8})
+			must(t, err)
+			for name, f := range map[string]func() error{
+				"ReadAll":   func() error { _, err := a.ReadAll(ctx); return err },
+				"Read":      func() error { _, err := a.Read(ctx, []uint64{1}, []uint64{n - 1}); return err },
+				"ReadChunk": func() error { _, err := a.ReadChunk(ctx, []uint64{0}); return err },
+				"WriteFrom": func() error { return WriteFrom(ctx, a, []uint64{0}, []uint64{n}, vals) },
+			} {
+				if err := f(); err == nil || !strings.HasSuffix(err.Error(), c.want) {
+					t.Errorf("%s: got %v, want %q", name, err, c.want)
+				}
+			}
+			if after, _, _ := s.Get(ctx, "a/c/0", ByteRange{}); !bytes.Equal(after, before) {
+				t.Error("the failed write changed the shard")
+			}
+		})
 	}
 }
 
