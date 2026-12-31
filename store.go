@@ -306,7 +306,9 @@ func (m *MemoryStore) ListDir(ctx context.Context, prefix string) ([]string, err
 // ChunkSource supplies the encoded bytes of an array's chunks (for sharded
 // arrays: of its shards), addressed by chunk grid coordinates. Arrays call
 // it from several goroutines at once, so it must be safe for concurrent
-// use. Arrays never modify the bytes it returns.
+// use. Arrays never modify the bytes it returns, and copy what they read from
+// them, so it can hand out bytes that it holds, as a cache or a memory-mapped
+// file does.
 type ChunkSource interface {
 	// GetChunk returns the bytes in r of the chunk at coords. ok is false
 	// if the chunk was never written, in which case readers use the fill

@@ -78,22 +78,24 @@ func newBytesSerializer(in ChunkSpec, big bool) (ArrayToBytesCodec, error) {
 }
 
 func (b *bytesCodec) Decode(_ context.Context, in []byte, spec ChunkSpec) (*NDArray, error) {
-	return b.decode(in, spec, false)
+	return b.decode(in, spec, false, false)
 }
 
 // decode keeps in as the array's data if owned is true: in is a buffer no
 // one else holds, such as a decompressor's output. Otherwise in may be a
 // stored value (a cache entry, a checksum codec's sub-slice), never to be
-// handed out as mutable array data, and it is copied.
-func (b *bytesCodec) decode(in []byte, spec ChunkSpec, owned bool) (*NDArray, error) {
+// handed out as mutable array data, and it is copied, unless view is true
+// (the array is only read) and there are no bytes to swap.
+func (b *bytesCodec) decode(in []byte, spec ChunkSpec, owned, view bool) (*NDArray, error) {
 	want := numElements(spec.Shape) * uint64(spec.DataType.Size)
 	if uint64(len(in)) != want {
 		return nil, fmt.Errorf("zarr: decoded chunk has %d bytes, expected %d", len(in), want)
 	}
-	if !owned {
+	swap := b.big && len(spec.DataType.swapUnits()) > 0
+	if !owned && (swap || !view) {
 		in = slices.Clone(in)
 	}
-	if b.big {
+	if swap {
 		swapInPlace(spec.DataType, in)
 	}
 	return &NDArray{Shape: spec.Shape, DataType: spec.DataType, Data: in}, nil

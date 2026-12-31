@@ -1,6 +1,7 @@
 package zarr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -278,6 +279,67 @@ func TestDecodedChunkOwnership(t *testing.T) {
 		}
 		if size := uint64(len(c.Data)); tc.decompressed && n >= 2*size {
 			t.Errorf("%s: reading a %d-byte chunk allocated %d bytes", tc.name, size, n)
+		}
+	}
+}
+
+// Reading copies uncompressed bytes once, from what the store returned to the
+// result, and no result shares memory with the store.
+func TestReadsCopyStoredBytesOnce(t *testing.T) {
+	ctx := context.Background()
+	const n = 256
+	sharded := func(inner int, codecs string) string {
+		return fmt.Sprintf(`{"name":"sharding_indexed","configuration":{"chunk_shape":[%d,%[1]d],"codecs":[%s],
+			"index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"crc32c"}],"index_location":"end"}}`, inner, codecs)
+	}
+	const little, big = `{"name":"bytes","configuration":{"endian":"little"}}`, `{"name":"bytes","configuration":{"endian":"big"}}`
+	points := make([][]int64, 2)
+	for i := range int64(n * n) {
+		points[0], points[1] = append(points[0], i/n), append(points[1], i%n)
+	}
+	mask := &NDArray{Shape: []uint64{n, n}, DataType: MustDataType("bool"), Data: bytes.Repeat([]byte{1}, n*n)}
+	mask.Data[n*n-1] = 0 // a full mask reads the whole array
+	for _, tc := range []struct {
+		name, dtype, codecs string
+		changed             bool // the codecs change the bytes, so they need a buffer
+	}{
+		{"bytes", "float32", little, false},
+		{"crc32c", "float32", little + `,{"name":"crc32c"}`, false},
+		{"big endian uint8", "uint8", big, false}, // no byte order to swap
+		{"shard", "float32", sharded(64, little), false},
+		{"nested shards", "float32", sharded(128, sharded(64, little)), false},
+		{"shard, crc32c", "float32", sharded(64, little) + `,{"name":"crc32c"}`, true},
+		{"big endian", "float32", big, true},
+		{"big endian shard", "float32", sharded(64, big), true},
+		{"transpose", "float32", `{"name":"transpose","configuration":{"order":[1,0]}},` + little, true},
+	} {
+		a, src, want := oneChunk(t, n, tc.dtype, `[`+tc.codecs+`]`)
+		stored := src.m["[0 0]"]
+		before := slices.Clone(stored)
+		for name, read := range map[string]func() (*NDArray, error){
+			"ReadAll":        func() (*NDArray, error) { return a.ReadAll(ctx) },
+			"GetCoordinates": func() (*NDArray, error) { return a.GetCoordinates(ctx, points...) },
+			"GetMask":        func() (*NDArray, error) { return a.GetMask(ctx, mask) },
+			"ReadChunk":      func() (*NDArray, error) { return a.ReadChunk(ctx, []uint64{0, 0}) },
+		} {
+			var got *NDArray
+			var err error
+			used := allocated(func() { got, err = read() })
+			if err != nil {
+				t.Fatalf("%s, %s: %v", tc.name, name, err)
+			}
+			if !bytes.Equal(got.Data, want.Data[:len(got.Data)]) {
+				t.Fatalf("%s, %s: read other values", tc.name, name)
+			}
+			if size := uint64(len(got.Data)); name == "ReadAll" && !tc.changed && used > size*3/2 {
+				t.Errorf("%s: reading %d bytes allocated %d", tc.name, size, used)
+			}
+			for i := range got.Data {
+				got.Data[i] ^= 0xff
+			}
+			if !bytes.Equal(stored, before) {
+				t.Fatalf("%s, %s: changing the result changed the stored chunk", tc.name, name)
+			}
 		}
 	}
 }
