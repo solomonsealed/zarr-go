@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -471,8 +472,13 @@ func zlibBytes(in []byte, level int) ([]byte, error) {
 }
 
 const (
-	zstdMaxDecoded = uint64(1 << 34)
+	// zstdMaxDecoded is the most that a chunk decodes to: 16 GiB, or on
+	// 32-bit platforms what still fits an int with zstdSpare.
+	zstdMaxDecoded = uint64(min(1<<34, math.MaxInt-zstdSpare))
 	zstdBlockSize  = 128 << 10
+	// zstdSpare is the room behind the data that DecodeAll needs to decode
+	// the end as fast as the rest.
+	zstdSpare = 16
 )
 
 func zstdReader(limited bool) func() (*zstd.Decoder, error) {
@@ -498,21 +504,20 @@ func unzstd(in []byte) ([]byte, error) {
 }
 
 func unzstdAtMost(in []byte, maxBytes int) ([]byte, error) {
-	n, err := zstdCapacity(in, maxBytes)
+	n, limited, err := zstdCapacity(in, maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	reader := zstdUnlimited
-	if n >= 0 {
-		reader = zstdLimited
+	if !limited {
+		return unzstdFrames(in, n)
 	}
-	dec, err := reader()
+	dec, err := zstdLimited()
 	if err != nil {
 		return nil, err
 	}
 	for {
-		out, err := dec.DecodeAll(in, make([]byte, 0, max(n, 0)))
-		if n >= 0 && (len(out) > maxBytes || n >= maxBytes && err == zstd.ErrDecoderSizeExceeded) {
+		out, err := dec.DecodeAll(in, make([]byte, 0, n))
+		if len(out) > maxBytes || n >= maxBytes && err == zstd.ErrDecoderSizeExceeded {
 			return nil, fmt.Errorf("zarr: zstd: %w: decoded size exceeds %d bytes", ErrChunkTooLarge, maxBytes)
 		}
 		if err == nil {
@@ -521,7 +526,7 @@ func unzstdAtMost(in []byte, maxBytes int) ([]byte, error) {
 		// A frame header can reject a short destination up front. A
 		// compressed block can also hit the cap partway through decoding,
 		// returning a block error with the preceding blocks in out.
-		if n < 0 || (err != zstd.ErrDecoderSizeExceeded && n-len(out) > zstdBlockSize) {
+		if err != zstd.ErrDecoderSizeExceeded && n-len(out) > zstdBlockSize {
 			return nil, fmt.Errorf("zarr: zstd: %w", err)
 		}
 		if n < maxBytes {
@@ -534,12 +539,48 @@ func unzstdAtMost(in []byte, maxBytes int) ([]byte, error) {
 	}
 }
 
-// zstdCapacity checks the declared sizes against the chunk limit and
-// the blocks in each frame. DecodeAll enforces declared sizes and its
-// own memory ceiling. Where those suffice, return -1 to let it grow
-// the buffer normally. Otherwise limit the destination capacity, with
-// an initial allocation of at most 1 MiB for unknown-size streams.
-func zstdCapacity(in []byte, maxBytes int) (int, error) {
+// unzstdFrames decodes a chunk that zstdCapacity has checked and that needs
+// no limit on the capacity. size is the sum of the sizes its frames declare.
+//
+// It takes one frame at a time and makes room as append does. DecodeAll makes
+// room for one frame only and copies all output before it to do so, which
+// takes quadratic time for a chunk of many frames.
+func unzstdFrames(in []byte, size int) ([]byte, error) {
+	dec, err := zstdUnlimited()
+	if err != nil {
+		return nil, err
+	}
+	out := []byte{}
+	if size > 0 {
+		out = make([]byte, 0, size+zstdSpare)
+	}
+	for len(in) > 0 {
+		f, err := readZstdFrame(in, zstdMaxDecoded-uint64(len(out)))
+		if err != nil {
+			return nil, err
+		}
+		if f.size > 0 {
+			// There is room unless frames that declare no size took it.
+			out = slices.Grow(out, int(f.size)+zstdSpare)
+		}
+		if out, err = dec.DecodeAll(in[:len(in)-len(f.rest)], out); err != nil {
+			return nil, fmt.Errorf("zarr: zstd: %w", err)
+		}
+		if uint64(len(out)) > zstdMaxDecoded {
+			return nil, fmt.Errorf("zarr: zstd: %w", zstd.ErrDecoderSizeExceeded)
+		}
+		in = f.rest
+	}
+	return out, nil
+}
+
+// zstdCapacity checks the declared sizes against the chunk limit and the
+// blocks in each frame, and returns the capacity to decode with. If limited
+// is false, that is the sum of the declared sizes: DecodeAll enforces them
+// and its own memory ceiling. If it is true, some frame does not declare a
+// size and the capacity has to stop the decoder at the chunk limit; n is then
+// a first guess of at most 1 MiB.
+func zstdCapacity(in []byte, maxBytes int) (n int, limited bool, err error) {
 	limit := zstdMaxDecoded
 	if maxBytes >= 0 {
 		limit = min(limit, uint64(maxBytes))
@@ -547,68 +588,85 @@ func zstdCapacity(in []byte, maxBytes int) (int, error) {
 	var total uint64
 	unknown := false
 	for len(in) > 0 {
-		var h zstd.Header
-		rest, err := h.DecodeAndStrip(in)
+		f, err := readZstdFrame(in, limit-total)
 		if err != nil {
-			return 0, fmt.Errorf("zarr: zstd: %w", err)
+			return 0, false, err
 		}
-		if h.Skippable {
-			if uint64(h.SkippableSize) > uint64(len(rest)) {
-				return 0, fmt.Errorf("zarr: zstd: truncated skippable frame")
-			}
-			in = rest[h.SkippableSize:]
-			continue
-		}
-		if h.FrameContentSize > limit-total {
-			return 0, fmt.Errorf("zarr: zstd: %w: decoded size exceeds %d bytes", ErrChunkTooLarge, limit)
-		}
-		total += h.FrameContentSize
-		unknown = unknown || !h.HasFCS
-		maxBlock := uint64(zstdBlockSize)
-		if !h.SingleSegment {
-			maxBlock = min(maxBlock, h.WindowSize)
-		}
-		var bound uint64
-		for last := false; !last; {
-			if len(rest) < 3 {
-				return 0, fmt.Errorf("zarr: zstd: truncated block header")
-			}
-			bh := uint32(rest[0]) | uint32(rest[1])<<8 | uint32(rest[2])<<16
-			size := int(bh >> 3)
-			if uint64(size) > maxBlock {
-				return 0, fmt.Errorf("zarr: zstd: block size %d exceeds %d", size, maxBlock)
-			}
-			switch bh >> 1 & 3 {
-			case 0: // raw
-				bound += uint64(size)
-			case 1: // RLE
-				bound += uint64(size)
-				size = 1
-			case 2: // compressed
-				bound += maxBlock
-			default:
-				return 0, fmt.Errorf("zarr: zstd: reserved block type")
-			}
-			if len(rest) < 3+size {
-				return 0, fmt.Errorf("zarr: zstd: truncated block")
-			}
-			rest, last = rest[3+size:], bh&1 != 0
-		}
-		if h.FrameContentSize > bound {
-			return 0, fmt.Errorf("zarr: zstd: frame content size %d exceeds what its blocks can hold", h.FrameContentSize)
-		}
-		if h.HasCheckSum {
-			if len(rest) < 4 {
-				return 0, fmt.Errorf("zarr: zstd: truncated checksum")
-			}
-			rest = rest[4:]
-		}
-		in = rest
+		total += f.size
+		unknown = unknown || f.unknown
+		in = f.rest
 	}
 	if unknown && limit < zstdMaxDecoded {
-		return min(maxBytes, 1<<20), nil
+		return min(maxBytes, 1<<20), true, nil
 	}
-	return -1, nil
+	return int(total), false, nil
+}
+
+// zstdFrameInfo is what the headers of a frame say.
+type zstdFrameInfo struct {
+	size    uint64 // of the decoded data, 0 if the frame does not declare it
+	unknown bool   // the frame does not declare it
+	rest    []byte // the input after the frame
+}
+
+// readZstdFrame reads the headers of the frame, or skippable frame, that in
+// starts with. The size it declares must be within limit and what its blocks
+// can hold.
+func readZstdFrame(in []byte, limit uint64) (zstdFrameInfo, error) {
+	var h zstd.Header
+	rest, err := h.DecodeAndStrip(in)
+	if err != nil {
+		return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: %w", err)
+	}
+	if h.Skippable {
+		if uint64(h.SkippableSize) > uint64(len(rest)) {
+			return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: truncated skippable frame")
+		}
+		return zstdFrameInfo{rest: rest[h.SkippableSize:]}, nil
+	}
+	if h.FrameContentSize > limit {
+		return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: %w: a frame declares %d bytes, more than the %d left", ErrChunkTooLarge, h.FrameContentSize, limit)
+	}
+	maxBlock := uint64(zstdBlockSize)
+	if !h.SingleSegment {
+		maxBlock = min(maxBlock, h.WindowSize)
+	}
+	var bound uint64
+	for last := false; !last; {
+		if len(rest) < 3 {
+			return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: truncated block header")
+		}
+		bh := uint32(rest[0]) | uint32(rest[1])<<8 | uint32(rest[2])<<16
+		size := int(bh >> 3)
+		if uint64(size) > maxBlock {
+			return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: block size %d exceeds %d", size, maxBlock)
+		}
+		switch bh >> 1 & 3 {
+		case 0: // raw
+			bound += uint64(size)
+		case 1: // RLE
+			bound += uint64(size)
+			size = 1
+		case 2: // compressed
+			bound += maxBlock
+		default:
+			return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: reserved block type")
+		}
+		if len(rest) < 3+size {
+			return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: truncated block")
+		}
+		rest, last = rest[3+size:], bh&1 != 0
+	}
+	if h.FrameContentSize > bound {
+		return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: frame content size %d exceeds what its blocks can hold", h.FrameContentSize)
+	}
+	if h.HasCheckSum {
+		if len(rest) < 4 {
+			return zstdFrameInfo{}, fmt.Errorf("zarr: zstd: truncated checksum")
+		}
+		rest = rest[4:]
+	}
+	return zstdFrameInfo{size: h.FrameContentSize, unknown: !h.HasFCS, rest: rest}, nil
 }
 
 // zstdEncoders holds an encoder for each encoder level and checksum
