@@ -482,8 +482,9 @@ own error paths (file permissions, broken archives, HTTP and S3 failures)
 have tests of their own.
 
 Fuzz targets cover selections, chunk decoding, metadata and fill value
-parsing, Python-compatible JSON, zip archives, chunk key templates and the
-ported compressors. To fuzz one locally (one target per run):
+parsing, Python-compatible JSON, zip archives, chunk key templates, the
+ported compressors and the gzip and zlib decoder. To fuzz one locally (one
+target per run):
 
 ```sh
 go test -run '^$' -fuzz '^FuzzParseMetadata$' -fuzztime 5m .
