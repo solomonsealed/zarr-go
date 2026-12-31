@@ -54,9 +54,7 @@ func Codec(name string, config map[string]any) CodecSpec {
 	if config == nil {
 		config = map[string]any{}
 	}
-	c := CodecSpec{Name: name}
-	c.Configuration, _ = marshalPython(config, -1)
-	return c
+	return CodecSpec{Name: name, Configuration: marshalConfig(config)}
 }
 
 // CodecJSON builds a CodecSpec from a name and raw JSON configuration
