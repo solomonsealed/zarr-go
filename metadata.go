@@ -540,6 +540,9 @@ func decodeAttributes(raw json.RawMessage) (map[string]any, error) {
 	var attrs map[string]any
 	var marks nonFiniteMarks
 	if err := decode(raw, &attrs); err != nil {
+		if nested := checkNesting(raw); nested != nil {
+			return nil, fmt.Errorf("zarr: invalid attributes: %w", nested)
+		}
 		fixed, m, ok := pythonNonFinite(raw)
 		if !ok || decode(fixed, &attrs) != nil {
 			return nil, fmt.Errorf("zarr: invalid attributes: %w", err)
