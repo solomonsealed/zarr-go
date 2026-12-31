@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,7 +26,8 @@ type LocalStore struct {
 	readOnly bool
 }
 
-// NewLocalStore returns a store rooted at dir (created on first write).
+// NewLocalStore returns a store rooted at dir (created on first write; ""
+// is the current directory).
 func NewLocalStore(dir string) *LocalStore { return &LocalStore{root: dir} }
 
 // NewLocalStoreReadOnly returns a store rooted at dir that refuses writes.
@@ -36,7 +38,7 @@ func (s *LocalStore) Root() string { return s.root }
 
 func (s *LocalStore) file(key string) (string, error) {
 	if key == "" {
-		return s.root, nil
+		return filepath.Clean(s.root), nil
 	}
 	if strings.HasPrefix(key, "/") || strings.Contains(key, "\\") {
 		return "", fmt.Errorf("zarr: invalid key %q", key)
@@ -165,9 +167,10 @@ func writeTemp(name string, value []byte) (string, error) {
 }
 
 // Delete removes a key; deleting a directory removes everything below it,
-// as zarr-python's LocalStore does. A key below a file is missing, as Get
-// reads it, so deleting it is not an error (zarr-python 3.4.1's LocalStore
-// raises NotADirectoryError there).
+// as zarr-python's LocalStore does. Of a symbolic link it removes the link
+// and keeps what it points to (zarr-python 3.4.1 raises OSError for a link
+// to a directory). A key below a file is missing, as Get reads it, so
+// deleting it is not an error (zarr-python raises NotADirectoryError there).
 func (s *LocalStore) Delete(_ context.Context, key string) error {
 	if s.readOnly {
 		return ErrReadOnly
@@ -176,7 +179,7 @@ func (s *LocalStore) Delete(_ context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	fi, err := os.Stat(name)
+	fi, err := os.Lstat(name)
 	if missingPath(err) {
 		return nil
 	}
@@ -192,27 +195,56 @@ func (s *LocalStore) Delete(_ context.Context, key string) error {
 	return nil
 }
 
+// checkOverwrite refuses to overwrite the node at key if a symbolic link or
+// a file is there instead of a directory, as zarr-python does. Behind a link
+// are files outside the store, or those of another node. The store's own
+// directory may be a link, because what it points to is the store.
+func (s *LocalStore) checkOverwrite(key string) error {
+	name, err := s.file(key)
+	if err != nil || key == "" {
+		return err
+	}
+	if fi, err := os.Lstat(name); err == nil && !fi.IsDir() {
+		return fmt.Errorf("zarr: cannot overwrite %q: %s is a symbolic link or a file, not a directory", key, name)
+	}
+	return nil
+}
+
+// List returns the keys that start with prefix. It reads the directory that
+// prefix names and those below it, and no others. That directory may be a
+// symbolic link or be reached through one, as with Get. Links below it are
+// not followed, as in zarr-python, but listed like files, even those to a
+// directory: Overwrite then removes the link and keeps what it points to.
 func (s *LocalStore) List(_ context.Context, prefix string) ([]string, error) {
+	parent := path.Dir(prefix)
+	if parent == "." {
+		parent = ""
+	}
+	dir, err := s.file(parent)
+	if err != nil {
+		return nil, nil // no key starts with prefix
+	}
+	dir += string(filepath.Separator) // WalkDir then follows a link
 	var out []string
-	err := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if missingPath(err) {
+			return nil
+		}
+		if err != nil || p == dir {
 			return err
 		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		key := path.Join(parent, filepath.ToSlash(rel))
 		if d.IsDir() {
+			if !strings.HasPrefix(key, prefix) {
+				return fs.SkipDir
+			}
 			return nil
 		}
-		rel, err := filepath.Rel(s.root, p)
-		if err != nil {
-			return err
-		}
-		key := filepath.ToSlash(rel)
-		if isTempName(d.Name()) {
-			return nil
-		}
-		if strings.HasPrefix(key, prefix) {
+		if strings.HasPrefix(key, prefix) && !isTempName(d.Name()) {
 			out = append(out, key)
 		}
 		return nil
@@ -300,13 +332,29 @@ func (s *FSStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bool,
 	return b, true, err
 }
 
+// List returns the keys that start with prefix. As LocalStore's List, it
+// reads only the directory that prefix names and those below it, and
+// follows that directory if it is a symbolic link, but none below it.
 func (s *FSStore) List(_ context.Context, prefix string) ([]string, error) {
+	dir := path.Dir(prefix)
+	if !fs.ValidPath(dir) {
+		return nil, nil // no key starts with prefix
+	}
 	var out []string
-	err := fs.WalkDir(s.fsys, ".", func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(s.fsys, dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if p != "." && missingPath(err) {
+				return nil
+			}
 			return err
 		}
-		if !d.IsDir() && strings.HasPrefix(p, prefix) {
+		switch {
+		case p == dir:
+		case !strings.HasPrefix(p, prefix):
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+		case !d.IsDir():
 			out = append(out, p)
 		}
 		return nil

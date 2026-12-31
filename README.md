@@ -221,7 +221,10 @@ of its Zarr format (other entries, such as a `README.txt` beside them, are
 skipped); `Open` finds either. Creating a node with `Overwrite`
 deletes everything under its path first, as zarr-python does, but only after
 validating the new node and checking that the path is not inside an array of
-either Zarr format. A store with neither `List` nor its own `DeleteDir` (see
+either Zarr format. In a `LocalStore` it removes symbolic links below the path
+and keeps what they point to. A path that is itself a link is refused before
+anything is deleted, both as in zarr-python. The store's own directory may be
+a link. A store with neither `List` nor its own `DeleteDir` (see
 Stores) cannot show what is under the path, so creating over a node there
 fails with `ErrExists` even with `Overwrite`, before anything is deleted.
 Wrapping a store in a struct that embeds `WritableStore` hides its `List`;
