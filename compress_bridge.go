@@ -96,7 +96,13 @@ func lz4Decompress(src, dst []byte) error {
 	return nil
 }
 
-func lz4CompressFast(src []byte, acceleration int) []byte { return lz4.CompressFast(src, acceleration) }
+// lz4CompressFast refuses more than LZ4 compresses at once, as numcodecs does.
+func lz4CompressFast(src []byte, acceleration int) ([]byte, error) {
+	if len(src) > lz4.MaxInputSize {
+		return nil, fmt.Errorf("zarr: lz4: chunk of %d bytes exceeds the limit of %d", len(src), lz4.MaxInputSize)
+	}
+	return lz4.CompressFast(src, acceleration), nil
+}
 
 func bz2Compress(in []byte, level int) ([]byte, error) { return bzip2.Compress(in, level) }
 

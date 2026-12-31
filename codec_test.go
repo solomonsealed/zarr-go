@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -456,6 +458,46 @@ func TestArrayFilterAfterBytesRefused(t *testing.T) {
 			t.Errorf("%s: opened", name)
 		} else {
 			t.Logf("%s: %v", name, err)
+		}
+	}
+}
+
+// A codec that has 31 or 32 bits for a size refuses one that does not fit.
+// numcodecs.lz4 used to encode such a chunk as its header alone, and the vlen
+// codecs stored the lower 32 bits of an item's length. Nothing touches the
+// buffers, so they take address space and hardly any memory.
+func TestSizesCodecsCannotHold(t *testing.T) {
+	if math.MaxInt == math.MaxInt32 {
+		t.Skip("needs 64 bits")
+	}
+	t.Cleanup(runtime.GC) // or the next tests could leave 4 GB of garbage
+	size := uint64(1) << 32
+	buf := make([]byte, size)
+	for _, c := range []struct {
+		codec, dataType string
+		size            uint64
+		err             string
+	}{
+		{"numcodecs.lz4", "uint8", 0x7E000000 + 1, "zarr: lz4: chunk of 2113929217 bytes exceeds the limit of 2113929216"},
+		{"numcodecs.blosc", "uint8", 1<<31 - 16, "blosc: input of 2147483632 bytes exceeds 2147483631"},
+		{"vlen-bytes", "variable_length_bytes", size, "zarr: vlen item of 4294967296 bytes exceeds the limit of 4294967295"},
+		{"vlen-utf8", "string", size, "zarr: vlen item of 4294967296 bytes exceeds the limit of 4294967295"},
+	} {
+		spec := ChunkSpec{Shape: []uint64{c.size}, DataType: MustDataType(c.dataType)}
+		codec, err := NewCodec(Codec(c.codec, nil), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var enc []byte
+		if spec.DataType.Variable() {
+			items := []string{"a", unsafe.String(&buf[0], c.size)}
+			spec.Shape = []uint64{2}
+			enc, err = codec.(ArrayToBytesCodec).Encode(t.Context(), &NDArray{Shape: spec.Shape, DataType: spec.DataType, Strings: items}, spec)
+		} else {
+			enc, err = codec.(BytesToBytesCodec).Encode(buf[:c.size])
+		}
+		if err == nil || err.Error() != c.err {
+			t.Errorf("%s: %d bytes and error %v, want error %s", c.codec, len(enc), err, c.err)
 		}
 	}
 }
