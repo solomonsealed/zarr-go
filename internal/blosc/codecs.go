@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"compress/zlib"
 	"fmt"
-	"io"
 	"runtime"
 	"sync"
 
 	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/solomonsealed/zarr-go/internal/inflate"
 )
 
 // ---------------------------------------------------------------------------
@@ -123,41 +124,13 @@ func zlibCompress(in, dst []byte, level int) (int, error) {
 	return copy(dst, buf.Bytes()), nil
 }
 
-type zlibReader struct {
-	br bytes.Reader
-	zr io.ReadCloser
-}
-
-var zlibReaders sync.Pool
-
 func zlibDecompress(src, dst []byte) error {
-	r, _ := zlibReaders.Get().(*zlibReader)
-	if r == nil {
-		r = new(zlibReader)
-	}
-	r.br.Reset(src)
-	var err error
-	if r.zr == nil {
-		r.zr, err = zlib.NewReader(&r.br)
-	} else {
-		err = r.zr.(zlib.Resetter).Reset(&r.br, nil)
-	}
+	out, err := inflate.Zlib(dst[:0:len(dst)], src, len(dst))
 	if err != nil {
-		r.zr = nil
-		zlibReaders.Put(r)
 		return fmt.Errorf("%w: zlib: %v", ErrCorrupt, err)
 	}
-	defer zlibReaders.Put(r)
-	if _, err := io.ReadFull(r.zr, dst); err != nil {
-		return fmt.Errorf("%w: zlib split shorter than %d bytes: %v", ErrCorrupt, len(dst), err)
-	}
-	// The stream must end here (and its checksum must verify).
-	var one [1]byte
-	if n, err := r.zr.Read(one[:]); n != 0 || err != io.EOF {
-		if err == nil || err == io.EOF {
-			return fmt.Errorf("%w: zlib split longer than %d bytes", ErrCorrupt, len(dst))
-		}
-		return fmt.Errorf("%w: zlib: %v", ErrCorrupt, err)
+	if len(out) != len(dst) {
+		return fmt.Errorf("%w: zlib split decoded to %d bytes, want %d", ErrCorrupt, len(out), len(dst))
 	}
 	return nil
 }

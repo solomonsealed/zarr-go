@@ -43,6 +43,37 @@ func TestBoundedDecompressors(t *testing.T) {
 	}
 }
 
+// Decoding a gzip or zlib chunk allocates little more than the chunk. If it is
+// far smaller than the limit, that is still twice its size at most (#145).
+func TestInflateAllocations(t *testing.T) {
+	for _, data := range [][]byte{compressorInputs(512)["field"], make([]byte, 1<<20)} {
+		for _, c := range []struct {
+			name   string
+			encode func(in []byte, level int) ([]byte, error)
+			decode func(in []byte, max int) ([]byte, error)
+		}{{"gzip", gzipBytes, gunzip}, {"zlib", zlibBytes, unzlib}} {
+			in, err := c.encode(data, 6)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, max := range []int{len(data), 1 << 30, -1} {
+				var out []byte
+				n := allocated(func() { out, err = c.decode(in, max) })
+				if err != nil || !bytes.Equal(out, data) {
+					t.Fatalf("%s, at most %d bytes: %d bytes, %v", c.name, max, len(out), err)
+				}
+				most := uint64(2 * len(data))
+				if max == len(data) {
+					most = uint64(len(data) * 3 / 2)
+				}
+				if n > most {
+					t.Errorf("%s, at most %d bytes: allocated %d bytes to decode %d to %d", c.name, max, n, len(in), len(data))
+				}
+			}
+		}
+	}
+}
+
 func TestZstdLimitAcrossFrames(t *testing.T) {
 	data := bytes.Repeat([]byte("a"), 70000)
 	frame, err := zstdBytes(data, 1, true)

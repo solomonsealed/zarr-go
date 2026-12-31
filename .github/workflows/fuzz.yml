@@ -42,6 +42,7 @@ jobs:
           - { id: lz4-decompress, pkg: ./internal/lz4, name: FuzzDecompress }
           - { id: lz4-compress, pkg: ./internal/lz4, name: FuzzCompress }
           - { id: bzip2-compress, pkg: ./internal/bzip2, name: FuzzCompress }
+          - { id: inflate, pkg: ./internal/inflate, name: FuzzInflate }
           - { id: xz-decompress, pkg: ./internal/xz, name: FuzzDecompress }
     steps:
       - uses: actions/checkout@v4

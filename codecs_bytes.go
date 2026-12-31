@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/solomonsealed/zarr-go/internal/inflate"
 )
 
 // Bytes-to-bytes codecs: compressors and checksums, as Zarr v3 core codecs
@@ -376,35 +377,37 @@ func readAtMost(r io.Reader, max int) ([]byte, error) {
 	}
 	out, err := io.ReadAll(io.LimitReader(r, int64(max)+1))
 	if err == nil && len(out) > max {
-		return nil, fmt.Errorf("%w: it decompresses to more than %d bytes", ErrChunkTooLarge, max)
+		return nil, errTooLarge(max)
 	}
 	return out, err
 }
 
+func errTooLarge(max int) error {
+	return fmt.Errorf("%w: it decompresses to more than %d bytes", ErrChunkTooLarge, max)
+}
+
 func gunzip(in []byte, max int) ([]byte, error) {
-	r, err := gzip.NewReader(bytes.NewReader(in))
+	out, err := inflate.Gzip([]byte{}, in, max)
 	if err != nil {
-		return nil, fmt.Errorf("zarr: gzip: %w", err)
-	}
-	defer r.Close()
-	out, err := readAtMost(r, max)
-	if err != nil {
-		return nil, fmt.Errorf("zarr: gzip: %w", err)
+		return nil, fmt.Errorf("zarr: gzip: %w", inflateError(err, max))
 	}
 	return out, nil
 }
 
 func unzlib(in []byte, max int) ([]byte, error) {
-	r, err := zlib.NewReader(bytes.NewReader(in))
+	out, err := inflate.Zlib([]byte{}, in, max)
 	if err != nil {
-		return nil, fmt.Errorf("zarr: zlib: %w", err)
-	}
-	defer r.Close()
-	out, err := readAtMost(r, max)
-	if err != nil {
-		return nil, fmt.Errorf("zarr: zlib: %w", err)
+		return nil, fmt.Errorf("zarr: zlib: %w", inflateError(err, max))
 	}
 	return out, nil
+}
+
+// inflateError names the limit, max, in the error for a chunk that exceeds it.
+func inflateError(err error, max int) error {
+	if err == inflate.ErrTooLong {
+		return errTooLarge(max)
+	}
+	return err
 }
 
 func unbzip2(in []byte, max int) ([]byte, error) {
