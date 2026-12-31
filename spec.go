@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"unicode/utf8"
 )
 
 // ArraySpec describes a new array. Its Metadata method renders the
@@ -107,14 +108,12 @@ func Blosc(cname string, clevel int, shuffle string) CodecSpec {
 		cfg = append(cfg, jsonMember{"shuffle", shuffle})
 	}
 	cfg = append(cfg, jsonMember{"blocksize", 0})
-	b, _ := marshalPython(cfg, -1)
-	return CodecSpec{Name: "blosc", Configuration: b}
+	return CodecSpec{Name: "blosc", Configuration: marshalConfig(cfg)}
 }
 
 // Transpose reorders dimensions in storage.
 func Transpose(order []int) CodecSpec {
-	b, _ := marshalPython(jsonObject{{"order", order}}, -1)
-	return CodecSpec{Name: "transpose", Configuration: b}
+	return CodecSpec{Name: "transpose", Configuration: marshalConfig(jsonObject{{"order", order}})}
 }
 
 // VlenUTF8 is the serializer of "string" arrays.
@@ -136,8 +135,7 @@ func ScaleOffset(offset, scale any) CodecSpec {
 	if len(cfg) == 0 {
 		return CodecSpec{Name: "scale_offset"}
 	}
-	b, _ := marshalPython(cfg, -1)
-	return CodecSpec{Name: "scale_offset", Configuration: b}
+	return CodecSpec{Name: "scale_offset", Configuration: marshalConfig(cfg)}
 }
 
 func isNumber(v any, want float64) bool {
@@ -162,8 +160,7 @@ func CastValue(dataType, rounding, outOfRange string) CodecSpec {
 	if outOfRange != "" {
 		cfg = append(cfg, jsonMember{"out_of_range", outOfRange})
 	}
-	b, _ := marshalPython(cfg, -1)
-	return CodecSpec{Name: "cast_value", Configuration: b}
+	return CodecSpec{Name: "cast_value", Configuration: marshalConfig(cfg)}
 }
 
 // Sharding returns a sharding_indexed codec.
@@ -175,8 +172,7 @@ func Sharding(chunkShape []uint64, codecs, indexCodecs []CodecSpec, indexLocatio
 		indexLocation = "end"
 	}
 	cfg := jsonObject{{"chunk_shape", chunkShape}, {"codecs", codecsJSON(codecs)}, {"index_codecs", codecsJSON(indexCodecs)}, {"index_location", indexLocation}}
-	b, _ := marshalPython(cfg, -1)
-	return CodecSpec{Name: "sharding_indexed", Configuration: b}
+	return CodecSpec{Name: "sharding_indexed", Configuration: marshalConfig(cfg)}
 }
 
 func codecsJSON(cs []CodecSpec) []any {
@@ -269,6 +265,15 @@ func (s ArraySpec) buildWithOptions(opts *Options) (*Metadata, error) {
 	}
 	if err := opts.checkElementSize(dt); err != nil {
 		return nil, err
+	}
+	specs := slices.Concat(s.Codecs, s.Filters, s.Compressors, s.IndexCodecs)
+	if s.Serializer != nil {
+		specs = append(specs, *s.Serializer)
+	}
+	for _, c := range specs {
+		if !utf8.Valid(c.Configuration) {
+			return nil, fmt.Errorf("%w: codec %q: %q", ErrNotUTF8, c.Name, c.Configuration)
+		}
 	}
 	shape := s.Shape
 	if shape == nil {

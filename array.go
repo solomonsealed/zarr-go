@@ -19,9 +19,10 @@ type Options struct {
 	// adds no limit. This does not limit the whole read.
 	MaxVlenChunkBytes int
 	// Concurrency bounds the store calls each read or write has in
-	// progress at once, those reading parts of shards included. It also
-	// bounds the chunks each one decodes or encodes at once: in a sharded
-	// array, the inner chunks of all shards together. Zero means 16.
+	// progress at once, those reading parts of shards included, and those
+	// of a call that opens, lists, creates or overwrites nodes. It also
+	// bounds the chunks a read or write decodes or encodes at once: in a
+	// sharded array, the inner chunks of all shards together. Zero means 16.
 	Concurrency int
 	// WriteEmptyChunks stores chunks that hold only the fill value instead
 	// of deleting them (zarr-python's write_empty_chunks).

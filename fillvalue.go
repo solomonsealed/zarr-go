@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // parseFillValue decodes a JSON fill value (Zarr v3 rules, accepting the
@@ -356,6 +357,9 @@ func fillFromGo(d DataType, v any) (fillValue, error) {
 	}
 	switch x := v.(type) {
 	case json.RawMessage:
+		if !utf8.Valid(x) {
+			return fillValue{}, fmt.Errorf("%w: fill value %q", ErrNotUTF8, x)
+		}
 		return parseFillValue(x, d)
 	case *NDArray:
 		if !x.DataType.Equal(d) || x.Len() != 1 {
@@ -368,6 +372,9 @@ func fillFromGo(d DataType, v any) (fillValue, error) {
 	case string:
 		// Strings are values for string types, and the JSON spellings
 		// ("NaN", "Infinity", "0x7fc00000", "NaT", base64) otherwise.
+		if (d.Kind == KindString || d.Kind == KindFixedString) && !utf8.ValidString(x) {
+			return fillValue{}, fmt.Errorf("%w: fill value %q", ErrNotUTF8, x)
+		}
 		if d.Kind == KindString {
 			return fillValue{str: x}, nil
 		}

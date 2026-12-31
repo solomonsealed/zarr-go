@@ -36,9 +36,14 @@ type S3Config struct {
 	Region string
 	// Endpoint overrides the AWS endpoint, e.g.
 	// "https://<account>.r2.cloudflarestorage.com" or
-	// "http://localhost:9000". Custom endpoints are addressed path-style.
+	// "http://localhost:9000". Custom endpoints are addressed path-style,
+	// unless the host name starts with the bucket's name and a dot: the
+	// bucket is then taken to be part of it ("https://bucket.s3.example.com").
+	// ForcePathStyle prevents that.
 	Endpoint string
-	// ForcePathStyle addresses AWS buckets as s3.<region>.amazonaws.com/<bucket>.
+	// ForcePathStyle addresses buckets path-style, as
+	// s3.<region>.amazonaws.com/<bucket>. Buckets on AWS with a dot in their
+	// name always are, since no certificate covers their host names.
 	ForcePathStyle bool
 	// Anonymous sends unsigned requests (public buckets); so does an empty
 	// AccessKeyID.
@@ -57,7 +62,7 @@ type S3 struct {
 	now    func() time.Time
 }
 
-// NewS3 returns a store for cfg; a nil client means http.DefaultClient.
+// NewS3 returns a store for cfg; a nil client means the same as for New.
 func NewS3(cfg S3Config, client *http.Client) *S3 {
 	if client == nil {
 		client = http.DefaultClient
@@ -108,12 +113,14 @@ func (s *S3) target(key string) (base, host, path string, err error) {
 			return "", "", "", fmt.Errorf("httpstore: invalid S3 endpoint %q: %w", s.cfg.Endpoint, err)
 		}
 		basePath := strings.TrimRight(u.Path, "/")
-		if !strings.HasPrefix(u.Host, s.cfg.Bucket+".") {
+		if s.cfg.ForcePathStyle || !strings.HasPrefix(u.Host, s.cfg.Bucket+".") {
 			basePath += "/" + s.cfg.Bucket
 		}
 		return u.Scheme + "://" + u.Host, u.Host, s3EscapePath(basePath + "/" + key), nil
 	}
-	if s.cfg.ForcePathStyle {
+	// The certificates of S3 cover one label below the regional host. The AWS
+	// SDKs address a bucket with a dot in its name path-style, too.
+	if s.cfg.ForcePathStyle || strings.Contains(s.cfg.Bucket, ".") {
 		host = "s3." + s.region() + ".amazonaws.com"
 		return "https://" + host, host, s3EscapePath("/" + s.cfg.Bucket + "/" + key), nil
 	}
@@ -216,7 +223,7 @@ func (s *S3) do(ctx context.Context, r *s3Request) (int, http.Header, []byte, er
 	if r.body != nil {
 		req.ContentLength = int64(len(r.body))
 	}
-	resp, err := s.client.Do(req)
+	resp, err := do(s.client, req)
 	if err != nil {
 		return 0, nil, nil, err
 	}

@@ -2,6 +2,7 @@ package zarr
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -76,5 +77,51 @@ func TestMetadataNesting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Structs nested in structs take memory in proportion to the document. Each
+// level used to decode everything below it again and, in Zarr v3, to keep it
+// as DataType.Configuration: 92 kB with 1,200 levels held 742 MB (#173).
+func TestNestedStructsMemory(t *testing.T) {
+	const depth, field = 1200, `{"name": "struct", "configuration": {"fields": [{"name": "a", "data_type": `
+	for name, doc := range map[string]string{
+		"v3": `{"shape": [1], "data_type": ` + strings.Repeat(field, depth) + `"int8"` + strings.Repeat(`}]}}`, depth) +
+			`, "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}}, "chunk_key_encoding": {"name": "default"}, "fill_value": null, "codecs": [{"name": "bytes"}], "zarr_format": 3, "node_type": "array"}`,
+		"v2": `{"shape": [1], "chunks": [1], "dtype": ` + strings.Repeat(`[["a", `, depth) + `"|i1"` + strings.Repeat(`]]`, depth) +
+			`, "fill_value": null, "order": "C", "filters": null, "compressor": null, "zarr_format": 2}`,
+	} {
+		var m *Metadata
+		var err error
+		n := allocated(func() {
+			if name == "v3" {
+				m, err = ParseMetadata([]byte(doc))
+			} else {
+				m, err = ParseMetadataV2([]byte(doc), nil)
+			}
+		})
+		must(t, err)
+		if most := 250 * uint64(len(doc)); n > most {
+			t.Errorf("%s: parsing %d bytes allocated %d kB, more than %d", name, len(doc), n>>10, most>>10)
+		}
+		levels := 0
+		for d := m.DataType; d.Kind == KindStruct; d = d.Fields[0].Type {
+			levels++
+		}
+		if levels != depth || m.DataType.Size != 1 {
+			t.Errorf("%s: %d levels of %d bytes", name, levels, m.DataType.Size)
+		}
+	}
+
+	// Nested types still have their own Configuration.
+	d, err := ParseDataTypeJSON([]byte(`{"name": "struct", "configuration": {"fields": [["t", {"name": "struct", "configuration": {"fields": [
+		{"name": "x", "data_type": {"name": "numpy.datetime64", "configuration": {"unit": "s", "scale_factor": 10}}}]}}]]}}`))
+	must(t, err)
+	inner := d.Fields[0].Type
+	if x := inner.Fields[0].Type; x.ScaleFactor != 10 || !reflect.DeepEqual(x.Configuration, map[string]any{"unit": "s", "scale_factor": 10.0}) {
+		t.Errorf("the innermost type is %+v", x)
+	}
+	if fields, _ := inner.Configuration["fields"].([]any); len(fields) != 1 {
+		t.Errorf("the inner struct has the configuration %v", inner.Configuration)
 	}
 }

@@ -13,7 +13,7 @@ import (
 // path, unescaped ("tile.tif"). Every read requests exactly rawURL,
 // without its fragment: its path escaped as it was given, and its query,
 // which may name a version or hold a signature. Any other key is not
-// found. A nil client means http.DefaultClient.
+// found. A nil client means the same as for New.
 func NewObject(rawURL string, client *http.Client) (*HTTP, string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {

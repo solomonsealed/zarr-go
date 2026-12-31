@@ -2,7 +2,10 @@ package zarr
 
 import (
 	"bytes"
+	"cmp"
+	"encoding"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -12,6 +15,13 @@ import (
 	"strings"
 	"unicode/utf8"
 )
+
+// ErrNotUTF8 means that text to store is not valid UTF-8: the name or value of
+// an attribute, a dimension name, a string element or fill value, other text
+// in the metadata of an array or group, or the path of a node in consolidated
+// metadata. Documents that hold such text already can be read, with U+FFFD in
+// place of each byte that is not UTF-8.
+var ErrNotUTF8 = errors.New("zarr: not valid UTF-8")
 
 // Metadata documents are written the way zarr-python writes them
 // (json.dumps(doc, indent=2)): keys in insertion order, non-ASCII escaped,
@@ -130,9 +140,16 @@ func parseOrderedStrict(raw []byte) (any, error) {
 // unmarshalPython is json.Unmarshal for documents Python's json wrote:
 // it also accepts bare NaN, Infinity and -Infinity, which json.RawMessage
 // and json.Number values in v then hold as written (strconv.ParseFloat
-// reads all three).
+// reads all three). json.RawMessage values hold U+FFFD in place of bytes that
+// are not UTF-8, as strings do, so that they can be written back.
 func unmarshalPython(doc []byte, v any) error {
 	err := json.Unmarshal(doc, v)
+	if !utf8.Valid(doc) {
+		doc = []byte(string(bytes.Runes(doc)))
+		if err == nil {
+			return json.Unmarshal(doc, v)
+		}
+	}
 	if err == nil {
 		return nil
 	}
@@ -373,14 +390,36 @@ func parseOrderedValue(dec *json.Decoder) (any, error) {
 // marshalPython encodes v like Python's json.dumps(v, indent=indent);
 // indent < 0 means indent=None (compact, ", " and ": " separators).
 func marshalPython(v any, indent int) ([]byte, error) {
-	var buf bytes.Buffer
+	var buf pythonWriter
 	if err := writePython(&buf, v, indent, 0); err != nil {
 		return nil, err
+	}
+	if buf.notUTF8 != "" {
+		return nil, fmt.Errorf("%w: %q", ErrNotUTF8, buf.notUTF8)
 	}
 	return buf.Bytes(), nil
 }
 
-func writePython(buf *bytes.Buffer, v any, indent, depth int) error {
+// marshalConfig encodes a codec configuration for the functions that make a
+// CodecSpec and return no error. Text that is not UTF-8 stays as it is, and
+// marshalPython refuses the metadata that the configuration becomes part of.
+func marshalConfig(v any) json.RawMessage {
+	var buf pythonWriter
+	if writePython(&buf, v, -1, 0) != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+// pythonWriter holds a JSON document while it is written.
+type pythonWriter struct {
+	bytes.Buffer
+	// notUTF8 is the first text in the document that is not UTF-8. Its bytes
+	// are written as they are.
+	notUTF8 string
+}
+
+func writePython(buf *pythonWriter, v any, indent, depth int) error {
 	newline := func(d int) {
 		if indent >= 0 {
 			buf.WriteByte('\n')
@@ -438,6 +477,11 @@ func writePython(buf *bytes.Buffer, v any, indent, depth int) error {
 		buf.WriteString(strconv.FormatUint(x, 10))
 		return nil
 	case json.RawMessage:
+		if !utf8.Valid(x) {
+			buf.notUTF8 = cmp.Or(buf.notUTF8, string(x))
+			buf.Write(x)
+			return nil
+		}
 		p, err := parseOrdered(x)
 		if err != nil {
 			return err
@@ -569,16 +613,77 @@ func writePython(buf *bytes.Buffer, v any, indent, depth int) error {
 	if err != nil {
 		return err
 	}
+	if s := notUTF8In(rv); s != "" {
+		writePythonString(buf, s)
+		return nil
+	}
 	return writePython(buf, json.RawMessage(raw), indent, depth)
 }
 
+var (
+	jsonMarshaler = reflect.TypeFor[json.Marshaler]()
+	textMarshaler = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
+// notUTF8In returns the first text that is not UTF-8 in a value that
+// json.Marshal has encoded (which has no cycles, then), or "". Marshal writes
+// U+FFFD for such bytes and reports nothing. What a json.Marshaler returns it
+// writes as it is, so writePython finds it there. What an
+// encoding.TextMarshaler returns is not checked.
+func notUTF8In(v reflect.Value) string {
+	switch v.Kind() {
+	case reflect.Invalid: // the value of a nil interface or pointer
+		return ""
+	case reflect.Interface:
+		return notUTF8In(v.Elem())
+	}
+	if p := reflect.PointerTo(v.Type()); p.Implements(jsonMarshaler) || p.Implements(textMarshaler) {
+		return ""
+	}
+	switch v.Kind() {
+	case reflect.String:
+		if s := v.String(); !utf8.ValidString(s) {
+			return s
+		}
+	case reflect.Pointer:
+		return notUTF8In(v.Elem())
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			if s := notUTF8In(v.Index(i)); s != "" {
+				return s
+			}
+		}
+	case reflect.Map:
+		for it := v.MapRange(); it.Next(); {
+			if s := cmp.Or(notUTF8In(it.Key()), notUTF8In(it.Value())); s != "" {
+				return s
+			}
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			f := v.Type().Field(i)
+			encoded := f.IsExported() || f.Anonymous && f.Type.Kind() == reflect.Struct
+			if !encoded || f.Tag.Get("json") == "-" {
+				continue
+			}
+			if s := notUTF8In(v.Field(i)); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
 // writePythonString writes s as json.dumps does with ensure_ascii=True.
-func writePythonString(buf *bytes.Buffer, s string) {
+func writePythonString(buf *pythonWriter, s string) {
 	buf.WriteByte('"')
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		i += size
 		switch {
+		case r == utf8.RuneError && size == 1:
+			buf.notUTF8 = cmp.Or(buf.notUTF8, s)
+			buf.WriteByte(s[i-1])
 		case r == '"':
 			buf.WriteString(`\"`)
 		case r == '\\':
