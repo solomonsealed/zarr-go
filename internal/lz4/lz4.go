@@ -28,6 +28,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+
+	"github.com/solomonsealed/zarr-go/internal/lz77"
 )
 
 // Format constants (lz4.c "Common Constants").
@@ -77,17 +79,6 @@ func count(b []byte, in, match, inLimit int) int {
 		match++
 	}
 	return in - start
-}
-
-// copyMatch copies length bytes from dst[m:] to dst[op:] (m < op) with the
-// forward, byte-by-byte semantics of LZ77 matches, so that offsets shorter
-// than the length repeat the pattern. Overlapping copies double the copied
-// prefix each round.
-func copyMatch(dst []byte, op, m, length int) {
-	end := op + length
-	for op < end {
-		op += copy(dst[op:end], dst[m:op])
-	}
 }
 
 // Decompress decodes the raw LZ4 block src into dst, which must be exactly
@@ -144,7 +135,14 @@ func Decompress(src, dst []byte) error {
 			}
 			return nil
 		}
-		copy(dst[op:op+length], src[ip:ip+length])
+		// Most sequences hold a few bytes. Copying more of them, but always as
+		// many, is much faster than calling memmove, if there is room. The
+		// next sequence overwrites what is too much.
+		if length <= 16 && ip <= iend-16 && op <= oend-16 {
+			*(*[16]byte)(dst[op:]) = *(*[16]byte)(src[ip:])
+		} else {
+			copy(dst[op:op+length], src[ip:ip+length])
+		}
 		ip += length
 		op += length
 
@@ -172,7 +170,9 @@ func Decompress(src, dst []byte) error {
 		if offset == 0 || offset > op || op+length > oend-lastLiterals {
 			return ErrCorrupt
 		}
-		copyMatch(dst, op, op-offset, length)
+		if !lz77.CopyShort(dst, op, offset, length) {
+			lz77.CopyMatch(dst, op, offset, length)
+		}
 		op += length
 	}
 }
