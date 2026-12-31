@@ -61,6 +61,10 @@ func TestLocalStoreErrors(t *testing.T) {
 	if _, err := s.List(ctx, ""); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("List of an unreadable directory: %v", err)
 	}
+	// Only directories that can hold a key with the prefix are read.
+	if keys, err := s.List(ctx, "a/zarr"); err != nil || len(keys) != 1 {
+		t.Errorf("List beside an unreadable directory: %q, %v", keys, err)
+	}
 	if _, err := s.ListDir(ctx, "a/c/"); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("ListDir of an unreadable directory: %v", err)
 	}
@@ -185,6 +189,9 @@ func TestFSStoreErrors(t *testing.T) {
 	s := NewFSStore(brokenFS{files, "a/c", "readdir"})
 	if _, err := s.List(ctx, ""); !errors.Is(err, errInjected) {
 		t.Errorf("List: %v", err)
+	}
+	if keys, err := s.List(ctx, "a/zarr"); err != nil || len(keys) != 1 {
+		t.Errorf("List beside a directory that cannot be read: %q, %v", keys, err)
 	}
 	if _, err := s.ListDir(ctx, "a/c/"); !errors.Is(err, errInjected) {
 		t.Errorf("ListDir: %v", err)

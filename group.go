@@ -35,7 +35,8 @@ type CreateOptions struct {
 	// delete a directory cannot find a node's chunks to delete them, so
 	// there creating over a node fails with ErrExists even with Overwrite.
 	// Either way, a path inside an array is refused before anything is
-	// deleted.
+	// deleted. So is a path that is a symbolic link in a LocalStore. Links
+	// below the path are removed, and what they point to is kept.
 	Overwrite bool
 }
 
@@ -896,6 +897,11 @@ func deleteNode(ctx context.Context, store WritableStore, p string) error {
 			return err
 		}
 		return dd.DeleteDir(ctx, p)
+	}
+	if s, ok := store.(interface{ checkOverwrite(key string) error }); ok { // LocalStore, or a store that embeds it
+		if err := s.checkOverwrite(p); err != nil {
+			return err
+		}
 	}
 	ls, listable := store.(ListableStore)
 	if !listable {

@@ -58,6 +58,14 @@ func storeContract(t *testing.T, s Store) {
 		if err != nil || !slices.Equal(keys, []string{"a/c/0/1", "a/zarr.json"}) {
 			t.Errorf("List = %v, %v", keys, err)
 		}
+		for prefix, want := range map[string][]string{
+			"a/c": {"a/c/0/1"}, "a/c/0/1": {"a/c/0/1"}, "a/z": {"a/zarr.json"}, "z": {"zarr.json"},
+			"a/c/0/1/": nil, "a/x": nil, "a//": nil, "missing/x": nil, "../": nil, "/a": nil,
+		} {
+			if keys, err := ls.List(ctx, prefix); err != nil || !slices.Equal(keys, want) {
+				t.Errorf("List(%q) = %q, %v, want %q", prefix, keys, err, want)
+			}
+		}
 		names, err := ls.ListDir(ctx, "")
 		if err != nil || !slices.Equal(names, []string{"a", "b", "zarr.json"}) {
 			t.Errorf("ListDir root = %v, %v", names, err)
@@ -211,6 +219,9 @@ func TestLocalStore(t *testing.T) {
 	dir := t.TempDir()
 	storeContract(t, NewLocalStore(dir))
 	checkBelowValue(t, NewFSStore(os.DirFS(dir)), "b/x")
+	if keys, err := NewLocalStore(filepath.Join(dir, "zarr.json")).List(context.Background(), ""); err != nil || keys != nil {
+		t.Errorf("List of a store that is a file = %q, %v", keys, err)
+	}
 	s := NewLocalStore(dir)
 	if _, _, err := s.Get(context.Background(), "../x", ByteRange{}); err == nil {
 		t.Error("escaping key accepted")
@@ -592,6 +603,14 @@ func TestFSStore(t *testing.T) {
 	if keys, err := s.List(ctx, "a/"); err != nil || !slices.Equal(keys, []string{"a/c/0/1", "a/zarr.json"}) {
 		t.Errorf("List a/ = %v, %v", keys, err)
 	}
+	for prefix, want := range map[string][]string{
+		"a/c": {"a/c/0/1"}, "a/c/0/1": {"a/c/0/1"}, "a/z": {"a/zarr.json"}, "z": {"zarr.json"},
+		"a/c/0/1/": nil, "a/x": nil, "a//": nil, "missing/x": nil, "../": nil, "/a": nil,
+	} {
+		if keys, err := s.List(ctx, prefix); err != nil || !slices.Equal(keys, want) {
+			t.Errorf("List(%q) = %q, %v, want %q", prefix, keys, err, want)
+		}
+	}
 	if names, err := s.ListDir(ctx, ""); err != nil || !slices.Equal(names, []string{"a", "b", "zarr.json"}) {
 		t.Errorf("ListDir = %v, %v", names, err)
 	}
@@ -731,6 +750,146 @@ func TestLocalStoreOverwrite(t *testing.T) {
 	}
 	if got, err := a.ReadAll(ctx); err != nil || !slices.Equal(got.Data, []byte{0, 0}) {
 		t.Errorf("new array reads %v, %v", got, err)
+	}
+}
+
+// filesBelow returns every file and symbolic link below dir, which may be a
+// link itself.
+func filesBelow(t *testing.T, dir string) []string {
+	t.Helper()
+	dir += string(filepath.Separator)
+	var out []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		out = append(out, filepath.ToSlash(rel))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// Overwrite clears an array that is reached through a symbolic link. It
+// removes links below the array and keeps what they point to. An array that
+// is itself a link is refused before anything is deleted. The files left are
+// those that zarr-python 3.4.1 leaves, except that it refuses the array at
+// the root of a store whose directory is a link. List used to find nothing
+// behind a link, so the chunks stayed and the new array read them.
+func TestLocalStoreLinks(t *testing.T) {
+	ctx := context.Background()
+	spec := ArraySpec{Shape: []uint64{4}, ChunkShape: []uint64{2}, DataType: "uint8"}
+	array := []string{"c/0", "c/1", "zarr.json"}
+	for _, tc := range []struct {
+		name, path string
+		move       string   // moved to out/x, with a link to it in its place
+		link, to   string   // a link added below the array
+		list       []string // the keys listed below the array
+		out        []string // what is left in out
+		refused    bool
+	}{
+		{name: "store", path: "a", move: "store", list: array, out: []string{"x/a/zarr.json", "x/zarr.json"}},
+		{name: "store of one array", path: "", move: "store", list: array, out: []string{"x/zarr.json"}},
+		{name: "group", path: "g/a", move: "store/g", list: array, out: []string{"x/a/zarr.json", "x/zarr.json"}},
+		{name: "array", path: "a", move: "store/a", list: array, out: []string{"x/c/0", "x/c/1", "x/zarr.json"}, refused: true},
+		{name: "chunk directory", path: "a", move: "store/a/c", list: []string{"c", "zarr.json"}, out: []string{"x/0", "x/1"}},
+		{name: "chunk", path: "a", move: "store/a/c/0", list: array, out: []string{"x"}},
+		{name: "metadata", path: "a", move: "store/a/zarr.json", list: array, out: []string{"x"}},
+		{name: "parent", path: "a", link: "l", to: "..", list: []string{"c/0", "c/1", "l", "zarr.json"}},
+		{name: "itself", path: "a", link: "l", to: "l", list: []string{"c/0", "c/1", "l", "zarr.json"}},
+		{name: "nothing", path: "a", link: "c/2", to: "gone", list: []string{"c/0", "c/1", "c/2", "zarr.json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			root, out := filepath.Join(dir, "store"), filepath.Join(dir, "out")
+			s := NewLocalStore(root)
+			a, err := CreateArray(ctx, s, tc.path, spec, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, _ := FromSlice([]uint64{4}, []uint8{1, 2, 3, 4})
+			if err := a.Set(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(out, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link, to := filepath.Join(root, tc.path, tc.link), tc.to
+			if tc.move != "" {
+				link, to = filepath.Join(dir, tc.move), filepath.Join(out, "x")
+				if err := os.Rename(link, to); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(to, link); err != nil {
+				t.Skip(err)
+			}
+
+			prefix, want := "", slices.Clone(tc.list)
+			if tc.path != "" {
+				prefix = tc.path + "/"
+			}
+			for i := range want {
+				want[i] = prefix + want[i]
+			}
+			for name, s := range map[string]ListableStore{"LocalStore": s, "FSStore": NewFSStore(os.DirFS(root))} {
+				if keys, err := s.List(ctx, prefix); err != nil || !slices.Equal(keys, want) {
+					t.Errorf("%s: List(%q) = %q, %v, want %q", name, prefix, keys, err, want)
+				}
+			}
+
+			before := filesBelow(t, root)
+			values := []uint8{0, 0, 0, 0}
+			_, err = CreateArray(ctx, s, tc.path, spec, &CreateOptions{Overwrite: true})
+			if tc.refused {
+				values = old.Data
+				if err == nil {
+					t.Error("not refused")
+				}
+				if after := filesBelow(t, root); !slices.Equal(after, before) {
+					t.Errorf("refused, but the store holds %q, before %q", after, before)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else if keys := filesBelow(t, filepath.Join(root, tc.path)); !slices.Equal(keys, []string{"zarr.json"}) {
+				t.Errorf("left in the array: %q", keys)
+			}
+			if tc.move != "" {
+				if left := filesBelow(t, out); !slices.Equal(left, tc.out) {
+					t.Errorf("left behind the link: %q, want %q", left, tc.out)
+				}
+			}
+			if a, err = OpenArray(ctx, s, tc.path, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := a.ReadAll(ctx); err != nil || !slices.Equal(got.Data, values) {
+				t.Errorf("the array reads %v, %v, want %v", got, err, values)
+			}
+		})
+	}
+}
+
+// NewLocalStore("") is a store in the current directory. List and ListDir
+// found nothing there.
+func TestLocalStoreCurrentDirectory(t *testing.T) {
+	ctx := context.Background()
+	t.Chdir(t.TempDir())
+	s := NewLocalStore("")
+	for _, k := range []string{"a/c/0", "a/zarr.json"} {
+		if err := s.Set(ctx, k, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, prefix := range []string{"", "a", "a/"} {
+		if keys, err := s.List(ctx, prefix); err != nil || !slices.Equal(keys, []string{"a/c/0", "a/zarr.json"}) {
+			t.Errorf("List(%q) = %q, %v", prefix, keys, err)
+		}
+	}
+	if names, err := s.ListDir(ctx, ""); err != nil || !slices.Equal(names, []string{"a"}) {
+		t.Errorf("ListDir = %q, %v", names, err)
 	}
 }
 
