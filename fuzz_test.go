@@ -627,6 +627,8 @@ var decodeSpecs = []ArraySpec{
 	{Shape: []uint64{6, 5}, ChunkShape: []uint64{2, 3}, ShardShape: []uint64{4, 6}, DataType: "int16", Compressors: []CodecSpec{Codec("numcodecs.lz4", nil)}},
 	{ZarrFormat: 2, Shape: []uint64{6, 5}, ChunkShape: []uint64{4, 3}, DataType: "<i4", Filters: []CodecSpec{Codec("shuffle", map[string]any{"elementsize": 4}),
 		Codec("delta", map[string]any{"dtype": "<i4", "astype": ">i8"})}, Compressors: []CodecSpec{Codec("zlib", nil)}},
+	{Shape: []uint64{6, 5}, ChunkShape: []uint64{4, 6}, DataType: "int16",
+		Codecs: []CodecSpec{Sharding([]uint64{2, 3}, []CodecSpec{BytesLE(), Zstd(1)}, nil, "end"), Codec("numcodecs.bz2", nil)}},
 }
 
 // fuzzChunks serves one chunk's bytes for every chunk and keeps writes.
@@ -713,7 +715,7 @@ var decodeDocs = sync.OnceValue(func() (out [][2][]byte) {
 // than the size its chunk has, so that decoding costs what the chunk holds
 // and not what the stored bytes claim.
 func stopsAtChunkSize(p *pipeline) bool {
-	if _, ok := p.ab.(*bytesCodec); !ok || len(p.bb) == 0 {
+	if _, ok := p.ab.(*bytesCodec); !ok && p.shard() == nil || len(p.bb) == 0 {
 		return false
 	}
 	for _, c := range p.bb {
@@ -747,13 +749,15 @@ func FuzzDecodeChunk(f *testing.F) {
 	f.Add(uint8(5), []byte{0, 0, 0, 0x80, 0, 0, 0, 0, 0})
 	f.Add(uint8(7), []byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0})
 	// Chunks that decompress to 8 MiB for the gzip, zlib and bz2 arrays,
-	// whose chunks hold 96 bytes or fewer.
+	// whose chunks hold 96 bytes or fewer, the last one as a shard.
 	zeros := make([]byte, 8<<20)
 	for which, compress := range map[uint8]func() ([]byte, error){
 		3:  func() ([]byte, error) { return gzipBytes(zeros, 1) },
 		9:  func() ([]byte, error) { return zlibBytes(zeros, 1) },
 		14: func() ([]byte, error) { return bz2Compress(zeros, 1) },
 		29: func() ([]byte, error) { return zlibBytes(zeros, 1) },
+
+		uint8(len(decodeSpecs) - 1): func() ([]byte, error) { return bz2Compress(zeros, 1) },
 	} {
 		bomb, err := compress()
 		if err != nil {
@@ -773,9 +777,11 @@ func FuzzDecodeChunk(f *testing.F) {
 		runtime.ReadMemStats(&before)
 		zeros := make([]uint64, a.NDim())
 		_, spec := a.chunkSpec(zeros)
-		// Not through the pool, which turns panics into errors.
+		// Not through the pool, which turns panics into errors. A shard may
+		// take ten times what is stored, and a buffer that grows to a size
+		// allocates several times as much.
 		n := allocated(func() { a.pipe.decode(ctx, chunk, spec) })
-		if stopsAtChunkSize(a.pipe) && n > 8<<20+2*uint64(len(chunk)) {
+		if stopsAtChunkSize(a.pipe) && n > 8<<20+64*uint64(len(chunk)) {
 			t.Fatalf("decoding a %d-byte chunk of an array with small chunks allocated %d MB", len(chunk), n>>20)
 		}
 		a.ReadChunk(ctx, zeros)

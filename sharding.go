@@ -111,6 +111,36 @@ func (s *shardingCodec) indexSize(grid []uint64) int64 {
 	return int64(n)
 }
 
+// fullSize returns the size of a shard described by in that holds every
+// inner chunk, none of which its codecs could make smaller, and no unused
+// space. It is negative if it is not known.
+func (s *shardingCodec) fullSize(in ChunkSpec) (int, error) {
+	grid, err := s.gridShape(in.Shape)
+	if err != nil {
+		return 0, err
+	}
+	specs, err := s.innerPipe.resolve(in.withShape(s.inner))
+	if err != nil {
+		return 0, err
+	}
+	n, err := s.innerPipe.maxSerialized(specs[len(specs)-1])
+	if err != nil {
+		return 0, err
+	}
+	for _, c := range s.innerPipe.bb {
+		// A shard can have as many inner chunks as elements, so each gets
+		// less than 64 KiB for a compressor's framing. The most that one
+		// adds to a few bytes is 90 (xz with four filters and SHA-256).
+		n = maxEncoded(c, n, 256)
+	}
+	index, count := s.indexSize(grid), numElements(grid)
+	const most = math.MaxInt / 4 // for each of the two, so that twice their sum fits
+	if n < 0 || index > most || count > uint64(most/max(n, 1)) {
+		return -1, nil
+	}
+	return int(index) + int(count)*n, nil
+}
+
 // shardIndex holds the decoded (offset, nbytes) pairs; missing chunks are
 // marked with offset = nbytes = 2^64-1.
 type shardIndex []uint64

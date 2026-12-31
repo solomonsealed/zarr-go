@@ -119,13 +119,20 @@ the C libraries but compress differently. Add codecs of any kind with
 `RegisterCodec`.
 
 **Decoded chunks.** Built-in decompressors use the size implied by a
-fixed-width chunk and its codecs. To bound reads of `vlen-utf8` and
-`vlen-bytes`, set `Options.MaxVlenChunkBytes` to a positive byte count.
-Include four bytes for the item count and four bytes per item for lengths.
-The default leaves these chunks unlimited. For sharded arrays the limit
-applies to each inner chunk. It does not bound a whole shard, a selection,
-codec work buffers or intermediate data after a custom codec with unknown
-encoded size.
+fixed-width chunk and its codecs. For a compressor behind
+`sharding_indexed` that is twice the size of the index and the uncompressed
+inner chunks, or 64 KiB and ten times the stored size if that is more,
+because some writers leave the old bytes of a changed inner chunk in the
+shard. A shard with more unused space than that is refused; a codec
+registered in place of the built-in one has no limit.
+
+To bound reads of `vlen-utf8` and `vlen-bytes`, set
+`Options.MaxVlenChunkBytes` to a positive byte count. Include four bytes for
+the item count and four bytes per item for lengths. The default leaves these
+chunks unlimited. In sharded arrays it limits each inner chunk and, through
+them, what a compressor behind the shard may decompress to. It does not
+bound a selection, codec work buffers or intermediate data after a custom
+codec with unknown encoded size.
 
 **Sharding.** Reads fetch the shard index with one ranged request, then only
 the inner chunks a selection needs, coalescing nearby ones into one request

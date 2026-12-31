@@ -13,8 +13,9 @@ import (
 type Options struct {
 	// MaxVlenChunkBytes limits reads of vlen-utf8 and vlen-bytes chunks
 	// after decompression, including the count and per-item lengths.
-	// For sharded arrays the limit applies to each inner chunk. Zero or
-	// negative adds no limit. This does not limit the whole read or shard.
+	// In sharded arrays it limits each inner chunk and, through them, what
+	// a compressor behind the shard may decompress to. Zero or negative
+	// adds no limit. This does not limit the whole read.
 	MaxVlenChunkBytes int
 	// Concurrency bounds the store calls each read or write has in
 	// progress at once, those reading parts of shards included. Zero means
