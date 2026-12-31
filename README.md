@@ -301,12 +301,13 @@ count) as a Go slice in C order, without an `NDArray`: `ReadInto` copies
 each decoded chunk straight into the caller's slice and `WriteFrom` writes
 from it without copying it first (on little-endian machines; big-endian ones
 copy), so neither allocates a buffer for the region (chunk buffers are still
-allocated), and neither converts element by element as `Convert` and
-`FromSlice` do (`BenchmarkTypedSlices` compares them). The element type must
-be the array's own, one of the fixed-width numbers `int8`–`int64`,
-`uint8`–`uint64`, `float32`, `float64`, `complex64` and `complex128` (named
-types such as `type Celsius float32` included), or `int64` counts for
-datetimes and timedeltas; anything else is an error, and `Read` with
+allocated, except to read uncompressed little-endian chunks, which are copied
+from the bytes the store returns), and neither converts element by element as
+`Convert` and `FromSlice` do (`BenchmarkTypedSlices` compares them). The
+element type must be the array's own, one of the fixed-width numbers
+`int8`–`int64`, `uint8`–`uint64`, `float32`, `float64`, `complex64` and
+`complex128` (named types such as `type Celsius float32` included), or `int64`
+counts for datetimes and timedeltas; anything else is an error, and `Read` with
 `Convert` converts.
 
 `Array.StreamChunks` reads a region one chunk or shard at a time. It yields

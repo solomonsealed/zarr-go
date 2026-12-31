@@ -456,7 +456,19 @@ func (p *pipeline) resolve(in ChunkSpec) ([]ChunkSpec, error) {
 	return specs, nil
 }
 
+// decode decodes a chunk into an array that belongs to the caller alone.
 func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDArray, error) {
+	return p.decodeChunk(ctx, data, in, false)
+}
+
+// view decodes a chunk for a caller that only copies from it. The array may
+// share memory with data, which may be a stored value: nothing may change it.
+func (p *pipeline) view(ctx context.Context, data []byte, in ChunkSpec) (*NDArray, error) {
+	// Array-to-array codecs may work in place, so they get a copy.
+	return p.decodeChunk(ctx, data, in, len(p.aa) == 0)
+}
+
+func (p *pipeline) decodeChunk(ctx context.Context, data []byte, in ChunkSpec, view bool) (*NDArray, error) {
 	specs, err := p.resolve(in)
 	if err != nil {
 		return nil, err
@@ -477,7 +489,7 @@ func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDAr
 	}
 	var a *NDArray
 	if bc, ok := p.ab.(*bytesCodec); ok {
-		a, err = bc.decode(data, specs[len(p.aa)], owned)
+		a, err = bc.decode(data, specs[len(p.aa)], owned, view)
 	} else {
 		a, err = p.ab.Decode(ctx, data, specs[len(p.aa)])
 	}

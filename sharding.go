@@ -151,7 +151,7 @@ func (ix shardIndex) entry(i uint64) (off, n uint64, ok bool) {
 }
 
 func (s *shardingCodec) decodeIndex(ctx context.Context, raw []byte, grid []uint64) (shardIndex, error) {
-	a, err := s.indexPipe.decode(ctx, raw, s.indexSpec(grid))
+	a, err := s.indexPipe.view(ctx, raw, s.indexSpec(grid))
 	if err != nil {
 		return nil, fmt.Errorf("zarr: shard index: %w", err)
 	}
@@ -450,7 +450,7 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 	}
 	p := newPool(ctx, concurrency)
 	decode := func(ctx context.Context, data []byte, proj projection) error {
-		c, err := s.innerPipe.decode(ctx, data, innerSpec)
+		c, err := s.innerPipe.view(ctx, data, innerSpec)
 		if err != nil {
 			return fmt.Errorf("zarr: decoding inner chunk: %w", err)
 		}

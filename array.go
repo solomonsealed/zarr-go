@@ -437,7 +437,7 @@ func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *N
 			if err != nil || !ok {
 				return err
 			}
-			c, err := a.pipe.decode(p.ctx, data, spec)
+			c, err := a.pipe.view(p.ctx, data, spec)
 			if err != nil {
 				return fmt.Errorf("zarr: decoding chunk %v: %w", t.coords, err)
 			}
