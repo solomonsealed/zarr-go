@@ -234,11 +234,12 @@ stores a copy of the attributes it is given, and `Attributes` returns a copy:
 changing either map afterwards, or the slices and maps in it, changes neither
 the node nor what it stores.
 
-**Stores.** `MemoryStore`, `LocalStore` (zarr-python's directory layout,
-atomic writes through temporary files named `.zarr-go-tmp-…`, a prefix no
-key may use), `ZipStore`, and `FSStore` for any `io/fs.FS` such as
-`embed.FS`; in the `httpstore` package, `httpstore.NewS3` (AWS, R2, MinIO,
-GCS interoperability; SigV4; read, write and list), `httpstore.New`
+**Stores.** `MemoryStore`, `LocalStore` (zarr-python's directory layout and
+file modes, which follow the umask; atomic writes through temporary files
+named `.zarr-go-tmp-…`, a prefix no key may use), `ZipStore`, and `FSStore`
+for any `io/fs.FS` such as `embed.FS`; in the `httpstore` package,
+`httpstore.NewS3` (AWS, R2, MinIO, GCS interoperability; SigV4; read, write
+and list), `httpstore.New`
 (plain HTTP, read-only, with Range requests) and `httpstore.NewObject` (one
 object, such as a COG, read at exactly its URL, which may be pre-signed).
 They are separate so that programs not using them, such as WebAssembly
