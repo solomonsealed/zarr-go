@@ -18,7 +18,8 @@ type Options struct {
 	// adds no limit. This does not limit the whole read.
 	MaxVlenChunkBytes int
 	// Concurrency bounds the store calls each read or write has in
-	// progress at once, those reading parts of shards included. Zero means
+	// progress at once, those reading parts of shards included, and those
+	// of a call that opens, lists, creates or overwrites nodes. Zero means
 	// 16. Decoding is not counted: a read decodes up to Concurrency chunks
 	// at once, or up to Concurrency inner chunks of each of up to
 	// Concurrency shards.
