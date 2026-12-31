@@ -138,24 +138,30 @@ func zlibDecompress(src, dst []byte) error {
 // ---------------------------------------------------------------------------
 // Zstd (ZSTD_compress / ZSTD_decompress).
 
-func zstdCompress(in, dst []byte, level int) (int, error) {
-	out, err := zstdenc.Append(dst[:0:len(dst)], in, zstdenc.Options{
+// zstdEncoder returns an encoder for blocks of up to n bytes.
+func zstdEncoder(level, n int) (*zstdenc.Encoder, error) {
+	e, err := zstdenc.Get(zstdenc.Options{
 		Level: zstd.EncoderLevelFromZstd(level),
 		// Like C zstd, entropy-code the literals of blocks without matches
 		// (klauspost skips this below SpeedBetterCompression, which makes
 		// e.g. shuffled text incompressible).
 		AllLiterals: true,
-	})
+	}, n)
 	if err != nil {
-		return 0, fmt.Errorf("blosc: zstd: %w", err)
+		return nil, fmt.Errorf("blosc: zstd: %w", err)
 	}
+	return e, nil
+}
+
+func zstdCompress(enc *zstdenc.Encoder, in, dst []byte) int {
+	out := enc.Append(dst[:0:len(dst)], in)
 	if len(out) > len(dst) {
-		return 0, nil // dstSize_tooSmall
+		return 0 // dstSize_tooSmall
 	}
 	if len(out) > 0 && &out[0] != &dst[0] {
 		copy(dst, out)
 	}
-	return len(out), nil
+	return len(out)
 }
 
 var zstdDec struct {

@@ -56,9 +56,15 @@ func TestSameBytes(t *testing.T) {
 				if n > 300000 {
 					return
 				}
-				got, err = Append([]byte("before"), in, o)
-				if err != nil || string(got[:6]) != "before" || !bytes.Equal(got[6:], want) {
-					t.Errorf("%+v, %d bytes: Append gives %d bytes that differ from the %d of a new encoder (%v)", o, n, len(got), len(want), err)
+				e, err := Get(o, n)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer e.Release()
+				for range 2 {
+					if got := e.Append([]byte("before"), in); string(got[:6]) != "before" || !bytes.Equal(got[6:], want) {
+						t.Errorf("%+v, %d bytes: Append gives %d bytes that differ from the %d of a new encoder", o, n, len(got), len(want))
+					}
 				}
 			}
 			var in, want [][]byte
@@ -110,9 +116,9 @@ func TestConcurrent(t *testing.T) {
 // As many encoders as can run at once are in use, and no more.
 func TestInUse(t *testing.T) {
 	o := Options{Level: zstd.SpeedDefault}
-	var held []*encoder
+	var held []*Encoder
 	for range runtime.GOMAXPROCS(0) {
-		e, err := get(o, 1)
+		e, err := Get(o, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -121,9 +127,9 @@ func TestInUse(t *testing.T) {
 		}
 		held = append(held, e)
 	}
-	next := make(chan *encoder)
+	next := make(chan *Encoder)
 	go func() {
-		e, err := get(o, 1)
+		e, err := Get(o, 1)
 		if err != nil {
 			t.Error(err)
 		}
@@ -134,10 +140,10 @@ func TestInUse(t *testing.T) {
 		t.Fatalf("more than %d encoders in use", len(held))
 	case <-time.After(20 * time.Millisecond):
 	}
-	held[0].release()
+	held[0].Release()
 	held[0] = <-next
 	for _, e := range held {
-		e.release()
+		e.Release()
 	}
 }
 
@@ -146,18 +152,18 @@ func TestInUse(t *testing.T) {
 func TestIdleEncoders(t *testing.T) {
 	for level := zstd.SpeedFastest; level <= zstd.SpeedBestCompression; level++ {
 		o := Options{Level: level}
-		e, err := get(o, 1<<20)
+		e, err := Get(o, 1<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.enc.EncodeAll(repeated(1<<20), nil)
+		e.Append(nil, repeated(1<<20))
 		for n, fits := range map[int]bool{1: true, 1000: true, 1 << 20: true, 1<<20 + 1: false, 100 << 20: false} {
 			if (n <= e.fits) != fits {
 				t.Errorf("%v: an encoder for 1 MiB: fits %d bytes, want %v for %d", level, e.fits, fits, n)
 			}
 		}
 		idle := weak.Make(e)
-		e.release()
+		e.Release()
 		e = nil
 		for range 3 { // sync.Pool keeps its content for one collection more
 			runtime.GC()

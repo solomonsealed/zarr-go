@@ -23,30 +23,25 @@ type Options struct {
 	AllLiterals bool
 }
 
-// Append compresses src into one frame and appends it to dst.
-func Append(dst, src []byte, o Options) ([]byte, error) {
-	e, err := get(o, len(src))
-	if err != nil {
-		return nil, err
-	}
-	defer e.release()
-	return e.enc.EncodeAll(src, dst), nil
-}
-
 // Compress compresses src into one frame, a slice without room to spare.
 func Compress(src []byte, o Options) ([]byte, error) {
-	e, err := get(o, len(src))
+	if len(src) == 0 {
+		// The frame is the same with all options, and every new array encodes
+		// an empty chunk to check them.
+		o = Options{Level: zstd.SpeedFastest}
+	}
+	e, err := Get(o, len(src))
 	if err != nil {
 		return nil, err
 	}
-	defer e.release()
+	defer e.Release()
 	// EncodeAll would grow a slice of its own from nothing.
-	e.buf = e.enc.EncodeAll(src, slices.Grow(e.buf[:0], e.enc.MaxEncodedSize(len(src))))
+	e.buf = e.Append(slices.Grow(e.buf[:0], e.enc.MaxEncodedSize(len(src))), src)
 	return bytes.Clone(e.buf), nil
 }
 
-// An encoder compresses one input at a time.
-type encoder struct {
+// An Encoder compresses one input after another.
+type Encoder struct {
 	enc  *zstd.Encoder
 	pool *sync.Pool
 	fits int    // the longest input it is meant for
@@ -63,17 +58,13 @@ var (
 	slots = sync.OnceValue(func() chan struct{} { return make(chan struct{}, runtime.GOMAXPROCS(0)) })
 )
 
-// get returns an encoder for n bytes, which release has to follow. It waits
-// while there are as many in use as can run at once.
-func get(o Options, n int) (*encoder, error) {
-	if n == 0 {
-		// The frame is the same with all options, and every new array encodes
-		// an empty chunk to check them.
-		o = Options{Level: zstd.SpeedFastest}
-	}
+// Get returns an encoder for inputs of up to n bytes, which Release has to
+// follow. It waits while there are as many in use as can run at once, so the
+// caller must not hold one already.
+func Get(o Options, n int) (*Encoder, error) {
 	slots() <- struct{}{}
 	pool := &pools[o.Level][index(o.Checksum)][index(o.AllLiterals)]
-	e, _ := pool.Get().(*encoder)
+	e, _ := pool.Get().(*Encoder)
 	// Leave one that is too small to the garbage collector, so that chunks of
 	// several sizes do not keep an encoder each.
 	if e == nil || e.fits < n {
@@ -87,13 +78,17 @@ func get(o Options, n int) (*encoder, error) {
 	return e, nil
 }
 
-func (e *encoder) release() {
+// Release gives the encoder back for others to use.
+func (e *Encoder) Release() {
 	if cap(e.buf) > 2*maxWindow { // more than any history
 		e.buf = nil
 	}
 	e.pool.Put(e)
 	<-slots()
 }
+
+// Append compresses src into one frame and appends it to dst.
+func (e *Encoder) Append(dst, src []byte) []byte { return e.enc.EncodeAll(src, dst) }
 
 func index(b bool) int {
 	if b {
@@ -107,8 +102,8 @@ const (
 	minWindow = 128 << 10
 )
 
-// newEncoder returns an encoder for n bytes. Its output is the same as with
-// the default window and buffers, but it takes less memory.
+// newEncoder returns an encoder for inputs of up to n bytes. Its output is the
+// same as with the default window and buffers, but it takes less memory.
 //
 // An encoder copies its input to a history of twice the window, 16 MiB by
 // default, however short the input is. A window that is as long as the input
@@ -116,7 +111,7 @@ const (
 // the smaller one of WithLowerEncoderMem costs no time. For a longer input it
 // does, because the history moves for each block of 128 KiB. In WebAssembly,
 // where memory is scarce, it is still used.
-func newEncoder(o Options, n int) (*encoder, error) {
+func newEncoder(o Options, n int) (*Encoder, error) {
 	window, fits, lowMem := maxWindow, math.MaxInt, runtime.GOARCH == "wasm"
 	if o.Level == zstd.SpeedFastest {
 		window /= 2
@@ -136,5 +131,5 @@ func newEncoder(o Options, n int) (*encoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &encoder{enc: enc, fits: fits}, nil
+	return &Encoder{enc: enc, fits: fits}, nil
 }

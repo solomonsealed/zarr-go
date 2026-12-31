@@ -449,8 +449,8 @@ func TestConcurrent(t *testing.T) {
 	}
 }
 
-// WebAssembly builds encode zstd with WithLowerEncoderMem, which must not
-// change the frames: they are checked natively only.
+// Blocks are encoded with WithLowerEncoderMem, which must not change the
+// frames.
 func TestZstdLowEncoderMem(t *testing.T) {
 	src, _ := genSpec("walk32:2097152:4")
 	for clevel := 1; clevel <= 9; clevel++ {
@@ -474,15 +474,17 @@ func TestZstdLowEncoderMem(t *testing.T) {
 		if !bytes.Equal(frames[0], frames[1]) {
 			t.Errorf("clevel %d: WithLowerEncoderMem changed the output", clevel)
 		}
+		enc, err := zstdEncoder(level, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
 		dst := make([]byte, 1<<21)
 		var got []byte
 		for b := 0; b < len(src); b += 1 << 20 {
-			n, err := zstdCompress(src[b:min(b+1<<20, len(src))], dst, level)
-			if err != nil {
-				t.Fatal(err)
-			}
+			n := zstdCompress(enc, src[b:min(b+1<<20, len(src))], dst)
 			got = append(got, dst[:n]...)
 		}
+		enc.Release()
 		if !bytes.Equal(got, frames[0]) {
 			t.Errorf("clevel %d: zstdCompress gave other bytes", clevel)
 		}
