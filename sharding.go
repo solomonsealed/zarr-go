@@ -153,12 +153,29 @@ func (ix shardIndex) entry(i uint64) (off, n uint64, ok bool) {
 	return off, n, !(off == math.MaxUint64 && n == math.MaxUint64)
 }
 
-// hasAny reports whether ix has any of the inner chunks of tasks.
-func (ix shardIndex) hasAny(tasks []innerTask) bool {
-	return ix != nil && slices.ContainsFunc(tasks, func(t innerTask) bool {
-		_, _, ok := ix.entry(t.linear)
-		return ok
-	})
+// innerNeed is an inner chunk to read: the bytes [off, off+n) of the shard.
+type innerNeed struct {
+	proj   projection
+	off, n uint64
+}
+
+// locate returns the inner chunks of tasks that ix has.
+func (ix shardIndex) locate(tasks []innerTask) ([]innerNeed, error) {
+	if ix == nil {
+		return nil, nil
+	}
+	var needs []innerNeed
+	for _, t := range tasks {
+		off, n, ok := ix.entry(t.linear)
+		if !ok {
+			continue
+		}
+		if off > math.MaxInt64 || n > math.MaxInt64-off {
+			return nil, fmt.Errorf("zarr: shard index entry out of range")
+		}
+		needs = append(needs, innerNeed{t.proj, off, n})
+	}
+	return needs, nil
 }
 
 func (s *shardingCodec) decodeIndex(ctx context.Context, raw []byte, grid []uint64) (shardIndex, error) {
@@ -405,14 +422,17 @@ func subSource(src byteSource, off, n int64) byteSource {
 	}
 }
 
+// errChanged means that a stored value is not the one it was.
+var errChanged = errors.New("zarr: the value was changed")
+
 // ofVersion returns src for reads of a value in the given version. They fail
-// if it is of another one, or gone.
+// with errChanged if it is of another one now, or gone.
 func (src byteSource) ofVersion(version string) byteSource {
 	return func(ctx context.Context, r ByteRange) ([]byte, bool, error) {
 		ctx, info := expectReport(ctx)
 		data, ok, err := src(ctx, r)
 		if err == nil && (!ok || info().Version != version) {
-			err = errors.New("zarr: the shard was changed")
+			err = errChanged
 		}
 		return data, ok, err
 	}
@@ -461,12 +481,18 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 		}
 		src, kept = bytesSource(data), nil
 	}
-	if ix, version := kept.get(); ix.hasAny(tasks) {
-		if s.readInner(ctx, src.ofVersion(version), ix, spec, tasks, out, outStrides, concurrency, coding) == nil {
+	ix, version := kept.get()
+	// Only a request shows whether the kept index still is the shard's.
+	if needs, err := ix.locate(tasks); err == nil && len(needs) > 0 {
+		err := s.readInner(ctx, src.ofVersion(version), needs, spec, out, outStrides, concurrency, coding)
+		if err == nil {
 			return nil
 		}
-		// The shard was changed, or something else is wrong: read it as if
-		// no index were kept. Parts of the old shard may be in out already.
+		kept.put(nil, "")
+		if !errors.Is(err, errChanged) && !errors.Is(err, ErrOutOfRange) {
+			return err // not because the index is an old one
+		}
+		// Parts of the old shard may be in out already.
 		fillProjected(out, outStrides, spec.Shape, proj, spec.fill())
 	}
 	reportCtx, info := expectReport(ctx)
@@ -474,33 +500,21 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 	if err != nil || !ok {
 		return err
 	}
-	ix, err := s.decodeIndex(ctx, raw, grid)
-	if err != nil {
+	if ix, err = s.decodeIndex(ctx, raw, grid); err != nil {
 		return err
 	}
 	kept.put(ix, info().Version)
-	return s.readInner(ctx, src, ix, spec, tasks, out, outStrides, concurrency, coding)
+	needs, err := ix.locate(tasks)
+	if err != nil {
+		return err
+	}
+	return s.readInner(ctx, src, needs, spec, out, outStrides, concurrency, coding)
 }
 
-// readInner reads the inner chunks of tasks, which the index ix locates in src.
-func (s *shardingCodec) readInner(ctx context.Context, src byteSource, ix shardIndex, spec ChunkSpec, tasks []innerTask, out *NDArray, outStrides []uint64, concurrency int, coding limiter) error {
+// readInner copies the needed parts of a shard's inner chunks into out.
+func (s *shardingCodec) readInner(ctx context.Context, src byteSource, needs []innerNeed, spec ChunkSpec, out *NDArray, outStrides []uint64, concurrency int, coding limiter) error {
 	innerSpec := spec.withShape(s.inner)
 	nested := s.innerPipe.sharding()
-	type need struct {
-		proj   projection
-		off, n uint64
-	}
-	var needs []need
-	for _, t := range tasks {
-		off, n, ok := ix.entry(t.linear)
-		if !ok {
-			continue
-		}
-		if off > math.MaxInt64 || n > math.MaxInt64-off {
-			return fmt.Errorf("zarr: shard index entry out of range")
-		}
-		needs = append(needs, need{t.proj, off, n})
-	}
 	p := newPool(ctx, concurrency)
 	decode := func(ctx context.Context, data []byte, proj projection) error {
 		c, err := s.innerPipe.view(ctx, data, innerSpec)
@@ -600,7 +614,7 @@ func (s *indexSlot) get() (ix shardIndex, version string) {
 	return x.index, x.version
 }
 
-// put keeps ix in place of the shard's index so far, unless its version is
+// put keeps ix in place of the shard's index so far, or none if its version is
 // not known. It makes room by dropping the indexes not used for longest.
 func (s *indexSlot) put(ix shardIndex, version string) {
 	if s == nil {

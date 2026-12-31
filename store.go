@@ -360,7 +360,8 @@ func (m *MemoryStore) ListDir(ctx context.Context, prefix string) ([]string, err
 type ChunkSource interface {
 	// GetChunk returns the bytes in r of the chunk at coords. ok is false
 	// if the chunk was never written, in which case readers use the fill
-	// value.
+	// value. A range that does not lie inside the chunk is an error that is
+	// or wraps a *RangeError, as from Store.Get.
 	GetChunk(ctx context.Context, coords []uint64, r ByteRange) (data []byte, ok bool, err error)
 }
 

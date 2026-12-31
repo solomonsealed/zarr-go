@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"hash/crc32"
 	"math/rand"
 	"slices"
 	"strings"
@@ -193,6 +194,45 @@ func TestShardReplacedDuringRead(t *testing.T) {
 					t.Errorf("%s after request %d: read %v, want %v", c.what, at, got.Strings, want)
 				}
 			}
+		}
+	}
+}
+
+// The kept index of a damaged shard is no reason to fail once the shard has
+// been replaced, even if it shows without a request that something is wrong.
+func TestKeptIndexOfDamagedShard(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name   string
+		inner  []CodecSpec
+		off, n uint64 // the damaged entry
+	}{
+		{"offset too large", []CodecSpec{BytesLE()}, 1 << 63, 4},
+		{"outside the shard", []CodecSpec{BytesLE()}, 1000, 4},
+		{"nested shard too short", []CodecSpec{Sharding([]uint64{2}, []CodecSpec{BytesLE()}, nil, "end")}, 0, 3},
+	} {
+		s := &hashStore{MemoryStore: NewMemoryStore()}
+		a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{12}, ChunkShape: []uint64{12}, DataType: "uint8", Codecs: []CodecSpec{Sharding([]uint64{4}, c.inner, nil, "end")}},
+			&CreateOptions{Options: Options{ShardIndexCacheBytes: 1 << 20}})
+		must(t, err)
+		vals := []uint8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+		must(t, WriteFrom(ctx, a, []uint64{0}, []uint64{12}, vals))
+		good, _, err := s.Get(ctx, "a/c/0", ByteRange{})
+		must(t, err)
+		bad := slices.Clone(good)
+		index := bad[len(bad)-3*16-4:]
+		putUint(index[16:24], c.off) // of the second inner chunk
+		putUint(index[24:32], c.n)
+		putUint(index[48:], uint64(crc32.Checksum(index[:48], castagnoli)))
+		must(t, s.Set(ctx, "a/c/0", bad))
+		first, err := ReadSlice[uint8](ctx, a, []uint64{0}, []uint64{4}) // keeps the index
+		if err != nil || !slices.Equal(first, vals[:4]) {
+			t.Fatalf("%s: read %v, %v", c.name, first, err)
+		}
+		must(t, s.Set(ctx, "a/c/0", good))
+		got, err := ReadSlice[uint8](ctx, a, []uint64{4}, []uint64{2})
+		if err != nil || !slices.Equal(got, vals[4:6]) {
+			t.Errorf("%s: read %v, %v after the shard was replaced", c.name, got, err)
 		}
 	}
 }
