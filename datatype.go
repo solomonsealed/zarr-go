@@ -1,10 +1,13 @@
 package zarr
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -176,6 +179,34 @@ func byteSwap(d DataType, data []byte) []byte {
 func swapInPlace(d DataType, data []byte) {
 	units := d.swapUnits()
 	if len(units) == 0 || d.Size == 0 {
+		return
+	}
+	size := units[0][1]
+	uniform := len(units)*size == d.Size && (size == 2 || size == 4 || size == 8)
+	for i, u := range units {
+		uniform = uniform && u == [2]int{i * size, size}
+	}
+	if uniform { // numbers of one size, one after another: eight bytes at a time
+		data = data[:len(data)/d.Size*d.Size]
+		n := len(data) / 8 * 8
+		switch le, be := binary.LittleEndian, binary.BigEndian; size {
+		case 2:
+			for i := 0; i < n; i += 8 {
+				v := le.Uint64(data[i:])
+				le.PutUint64(data[i:], v>>8&0x00ff00ff00ff00ff|v&0x00ff00ff00ff00ff<<8)
+			}
+		case 4:
+			for i := 0; i < n; i += 8 {
+				le.PutUint64(data[i:], bits.RotateLeft64(be.Uint64(data[i:]), 32))
+			}
+		case 8:
+			for i := 0; i < n; i += 8 {
+				le.PutUint64(data[i:], be.Uint64(data[i:]))
+			}
+		}
+		for i := n; i < len(data); i += size {
+			slices.Reverse(data[i : i+size])
+		}
 		return
 	}
 	for e := 0; e+d.Size <= len(data); e += d.Size {

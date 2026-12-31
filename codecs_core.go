@@ -241,47 +241,130 @@ func (t *transposeCodec) Decode(_ context.Context, a *NDArray, in ChunkSpec) (*N
 // permute returns a transposed so that output dimension i is input
 // dimension p[i] (numpy's a.transpose(p)).
 func permute(a *NDArray, p []int) *NDArray {
-	n := len(a.Shape)
-	shape := make([]uint64, n)
+	shape := make([]uint64, len(p))
 	for i, o := range p {
 		shape[i] = a.Shape[o]
 	}
 	out := &NDArray{Shape: shape, DataType: a.DataType}
-	total := numElements(shape)
-	variable := a.DataType.Variable()
-	if variable {
-		out.Strings = make([]string, total)
+	from, to := stridesOf(a.Shape), stridesOf(shape)
+	axes := make([]axis, len(p))
+	for i, o := range p {
+		axes[i] = axis{shape[i], from[o], to[i]}
+	}
+	if a.DataType.Variable() {
+		out.Strings = make([]string, len(a.Strings))
+		copyAxes(out.Strings, a.Strings, 1, axes)
 	} else {
 		out.Data = make([]byte, len(a.Data))
-	}
-	inStride := stridesOf(a.Shape)
-	// Walking the output in C order, output dim i advances input dim p[i].
-	step := make([]uint64, n)
-	for i, o := range p {
-		step[i] = inStride[o]
-	}
-	es := uint64(a.DataType.Size)
-	idx := make([]uint64, n)
-	var src uint64
-	for dst := uint64(0); dst < total; dst++ {
-		if variable {
-			out.Strings[dst] = a.Strings[src]
-		} else {
-			copy(out.Data[dst*es:(dst+1)*es], a.Data[src*es:(src+1)*es])
-		}
-		for d := n - 1; d >= 0; d-- {
-			idx[d]++
-			src += step[d]
-			if idx[d] < shape[d] {
-				break
-			}
-			src -= step[d] * idx[d]
-			idx[d] = 0
-		}
+		copyAxes(out.Data, a.Data, uint64(a.DataType.Size), axes)
 	}
 	return out
 }
 
+// axis is a dimension of n elements. In the source of a copy they are from
+// elements apart, and in its destination to elements.
+type axis struct{ n, from, to uint64 }
+
+// copyAxes copies the elements at all positions along the axes from src to
+// dst, which holds them in C order. An element is size values of T.
+func copyAxes[T any](dst, src []T, size uint64, axes []axis) {
+	k := 0
+	for _, x := range axes {
+		if x.n == 0 {
+			return
+		}
+		x.from, x.to = x.from*size, x.to*size
+		if k > 0 && axes[k-1].from == x.n*x.from { // neighbours in src, too: one axis
+			k--
+			x.n *= axes[k].n
+		}
+		if x.n > 1 {
+			axes[k] = x
+			k++
+		}
+	}
+	if k > 0 && axes[k-1].from == size { // one after another in both: one element
+		k--
+		size *= axes[k].n
+	}
+	copyBlock(dst, src, size, axes[:k])
+}
+
+// copyBlock copies a block of elements, whose axes may have any order. It
+// halves a large block along the axis that reaches farthest in both arrays, so
+// that the cache lines of both are used up before they are dropped.
+func copyBlock[T any](dst, src []T, size uint64, axes []axis) {
+	if len(axes) == 0 {
+		copy(dst[:size], src[:size])
+		return
+	}
+	reach := func(x axis) uint64 { return (x.n - 1) * min(x.from, x.to) }
+	total, far, long := uint64(1), 0, 0
+	for i, x := range axes {
+		total *= x.n
+		if reach(x) > reach(axes[far]) {
+			far = i
+		}
+		if x.n > axes[long].n {
+			long = i
+		}
+	}
+	if x := axes[far]; total > 64*64 && x.n > 1 {
+		half := x.n / 2
+		axes[far].n = half
+		copyBlock(dst, src, size, axes)
+		axes[far].n = x.n - half
+		copyBlock(dst[half*x.to:], src[half*x.from:], size, axes)
+		axes[far].n = x.n
+		return
+	}
+	axes[0], axes[long] = axes[long], axes[0]
+	copyRuns(dst, src, size, axes[0], axes[1:])
+	axes[0], axes[long] = axes[long], axes[0]
+}
+
+// copyRuns copies the elements along run at all positions along the others.
+func copyRuns[T any](dst, src []T, size uint64, run axis, others []axis) {
+	if len(others) > 0 {
+		for i := range others[0].n {
+			copyRuns(dst[i*others[0].to:], src[i*others[0].from:], size, run, others[1:])
+		}
+		return
+	}
+	var d, s uint64
+	switch size {
+	case 1:
+		for range run.n {
+			dst[d] = src[s]
+			d, s = d+run.to, s+run.from
+		}
+	case 2:
+		for range run.n {
+			*(*[2]T)(dst[d:]) = *(*[2]T)(src[s:])
+			d, s = d+run.to, s+run.from
+		}
+	case 4:
+		for range run.n {
+			*(*[4]T)(dst[d:]) = *(*[4]T)(src[s:])
+			d, s = d+run.to, s+run.from
+		}
+	case 8:
+		for range run.n {
+			*(*[8]T)(dst[d:]) = *(*[8]T)(src[s:])
+			d, s = d+run.to, s+run.from
+		}
+	case 16:
+		for range run.n {
+			*(*[16]T)(dst[d:]) = *(*[16]T)(src[s:])
+			d, s = d+run.to, s+run.from
+		}
+	default:
+		for range run.n {
+			copy(dst[d:d+size], src[s:s+size])
+			d, s = d+run.to, s+run.from
+		}
+	}
+}
 func stridesOf(shape []uint64) []uint64 {
 	st := make([]uint64, len(shape))
 	acc := uint64(1)
