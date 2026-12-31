@@ -328,6 +328,13 @@ func TestS3Signature(t *testing.T) {
 		{S3Config{Bucket: "b", Region: "eu-west-1"}, "https://b.s3.eu-west-1.amazonaws.com/p/k%20x"},
 		{S3Config{Bucket: "b", ForcePathStyle: true}, "https://s3.us-east-1.amazonaws.com/b/p/k%20x"},
 		{S3Config{Bucket: "b", Endpoint: "https://acct.r2.cloudflarestorage.com"}, "https://acct.r2.cloudflarestorage.com/b/p/k%20x"},
+		// No certificate of S3 covers a host with this bucket's name (#170).
+		{S3Config{Bucket: "us-west-2.opendata.source.coop", Region: "us-west-2"}, "https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/p/k%20x"},
+		// The host starts with the bucket, unless ForcePathStyle says that it
+		// only looks so.
+		{S3Config{Bucket: "minio", Endpoint: "https://minio.example.com"}, "https://minio.example.com/p/k%20x"},
+		{S3Config{Bucket: "minio", Endpoint: "https://minio.example.com", ForcePathStyle: true}, "https://minio.example.com/minio/p/k%20x"},
+		{S3Config{Bucket: "b", Endpoint: "http://localhost:9000", ForcePathStyle: true}, "http://localhost:9000/b/p/k%20x"},
 	} {
 		base, _, path, _ := NewS3(tc.cfg, nil).target("p/k x")
 		if base+path != tc.want {
