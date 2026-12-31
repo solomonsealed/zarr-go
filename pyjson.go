@@ -60,10 +60,45 @@ type byteList []byte
 // MarshalJSON lets jsonObject values be passed to encoding/json too.
 func (o jsonObject) MarshalJSON() ([]byte, error) { return marshalPython(o, -1) }
 
+// maxNesting is how deep the arrays and objects of a document can be nested:
+// as deep as encoding/json decodes them. Python 3.12's json stops at 9,997.
+const maxNesting = 10000
+
+// checkNesting refuses a document nested deeper than maxNesting. Unlike the
+// other decoders of encoding/json, Decoder.Token has no limit before Go 1.27,
+// and parseOrderedValue calls itself for each level: a few megabytes of
+// brackets would overflow the stack, which ends the program.
+func checkNesting(doc []byte) error {
+	if len(doc) <= maxNesting {
+		return nil
+	}
+	depth := 0
+	for i := 0; i < len(doc); i++ {
+		switch doc[i] {
+		case '"':
+			for i++; i < len(doc) && doc[i] != '"'; i++ {
+				if doc[i] == '\\' {
+					i++
+				}
+			}
+		case '[', '{':
+			if depth++; depth > maxNesting {
+				return fmt.Errorf("%w: JSON nested more than %d levels deep", ErrUnsupported, maxNesting)
+			}
+		case ']', '}':
+			depth--
+		}
+	}
+	return nil
+}
+
 // parseOrdered decodes JSON keeping object key order (as jsonObject) and
 // numbers exact (as json.Number). Python's bare NaN, Infinity and
 // -Infinity become float64 values.
 func parseOrdered(raw []byte) (any, error) {
+	if err := checkNesting(raw); err != nil {
+		return nil, err
+	}
 	v, err := parseOrderedStrict(raw)
 	if err == nil {
 		return v, nil
@@ -100,6 +135,9 @@ func unmarshalPython(doc []byte, v any) error {
 	err := json.Unmarshal(doc, v)
 	if err == nil {
 		return nil
+	}
+	if nested := checkNesting(doc); nested != nil {
+		return nested // callers can test for this one
 	}
 	fixed, marks, ok := pythonNonFinite(doc)
 	if !ok || json.Unmarshal(fixed, v) != nil {

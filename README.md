@@ -413,6 +413,9 @@ Icechunk repositories.
   value or codecs). Another writer can still change it between that check
   and the chunks written after it.
 - Attributes written from Go maps have sorted keys.
+- Metadata with arrays or objects nested more than 10,000 levels deep is
+  refused with `ErrUnsupported`. (With Python 3.12, zarr-python 3.4.1 stops at
+  9,991.)
 - A JSON string escape of a lone surrogate (`"\ud800"`, which Python
   keeps) is read as U+FFFD, so attributes holding one are written back
   changed.
