@@ -2,14 +2,17 @@ package zarr
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
 	"slices"
 	"sort"
+	"sync"
 )
 
 // shardingCodec implements the sharding_indexed array-to-bytes codec: a
@@ -150,6 +153,14 @@ func (ix shardIndex) entry(i uint64) (off, n uint64, ok bool) {
 	return off, n, !(off == math.MaxUint64 && n == math.MaxUint64)
 }
 
+// hasAny reports whether ix has any of the inner chunks of tasks.
+func (ix shardIndex) hasAny(tasks []innerTask) bool {
+	return ix != nil && slices.ContainsFunc(tasks, func(t innerTask) bool {
+		_, _, ok := ix.entry(t.linear)
+		return ok
+	})
+}
+
 func (s *shardingCodec) decodeIndex(ctx context.Context, raw []byte, grid []uint64) (shardIndex, error) {
 	a, err := s.indexPipe.view(ctx, raw, s.indexSpec(grid))
 	if err != nil {
@@ -180,7 +191,7 @@ func (s *shardingCodec) decode(ctx context.Context, in []byte, spec ChunkSpec, c
 	out := newFilled(spec.Shape, spec.DataType, spec.fill())
 	all := fullProjection(spec.Shape)
 	src := bytesSource(in)
-	if err := s.readPartial(ctx, src, spec, all, out, stridesOf(spec.Shape), 1, coding); err != nil {
+	if err := s.readPartial(ctx, src, spec, all, out, stridesOf(spec.Shape), 1, coding, nil); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -394,6 +405,19 @@ func subSource(src byteSource, off, n int64) byteSource {
 	}
 }
 
+// ofVersion returns src for reads of a value in the given version. They fail
+// if it is of another one, or gone.
+func (src byteSource) ofVersion(version string) byteSource {
+	return func(ctx context.Context, r ByteRange) ([]byte, bool, error) {
+		ctx, info := expectReport(ctx)
+		data, ok, err := src(ctx, r)
+		if err == nil && (!ok || info().Version != version) {
+			err = errors.New("zarr: the shard was changed")
+		}
+		return data, ok, err
+	}
+}
+
 // innerTask is the part of a projection that falls in one inner chunk.
 type innerTask struct {
 	linear uint64 // the inner chunk's position in the shard's grid
@@ -418,8 +442,9 @@ func (s *shardingCodec) innerTasks(grid []uint64, proj projection) []innerTask {
 // readPartial copies the projected part of a shard into out, reading only
 // the index and the inner chunks the projection touches. out is
 // pre-filled with the fill value. It makes up to concurrency requests at once
-// and decodes as many inner chunks at once as coding allows.
-func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec ChunkSpec, proj projection, out *NDArray, outStrides []uint64, concurrency int, coding limiter) error {
+// and decodes as many inner chunks at once as coding allows. kept is where the
+// shard's index may be from an earlier read, and where it is put.
+func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec ChunkSpec, proj projection, out *NDArray, outStrides []uint64, concurrency int, coding limiter, kept *indexSlot) error {
 	grid, err := s.gridShape(spec.Shape)
 	if err != nil {
 		return err
@@ -434,9 +459,18 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 		if err != nil || !ok {
 			return err
 		}
-		src = bytesSource(data)
+		src, kept = bytesSource(data), nil
 	}
-	raw, ok, err := src(ctx, s.indexRange(grid))
+	if ix, version := kept.get(); ix.hasAny(tasks) {
+		if s.readInner(ctx, src.ofVersion(version), ix, spec, tasks, out, outStrides, concurrency, coding) == nil {
+			return nil
+		}
+		// The shard was changed, or something else is wrong: read it as if
+		// no index were kept. Parts of the old shard may be in out already.
+		fillProjected(out, outStrides, spec.Shape, proj, spec.fill())
+	}
+	reportCtx, info := expectReport(ctx)
+	raw, ok, err := src(reportCtx, s.indexRange(grid))
 	if err != nil || !ok {
 		return err
 	}
@@ -444,6 +478,12 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 	if err != nil {
 		return err
 	}
+	kept.put(ix, info().Version)
+	return s.readInner(ctx, src, ix, spec, tasks, out, outStrides, concurrency, coding)
+}
+
+// readInner reads the inner chunks of tasks, which the index ix locates in src.
+func (s *shardingCodec) readInner(ctx context.Context, src byteSource, ix shardIndex, spec ChunkSpec, tasks []innerTask, out *NDArray, outStrides []uint64, concurrency int, coding limiter) error {
 	innerSpec := spec.withShape(s.inner)
 	nested := s.innerPipe.sharding()
 	type need struct {
@@ -473,7 +513,7 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 	if nested != nil {
 		for _, nd := range needs {
 			if !p.do(func() error {
-				return nested.readPartial(p.ctx, subSource(src, int64(nd.off), int64(nd.n)), innerSpec, nd.proj, out, outStrides, 1, coding)
+				return nested.readPartial(p.ctx, subSource(src, int64(nd.off), int64(nd.n)), innerSpec, nd.proj, out, outStrides, 1, coding, nil)
 			}) {
 				break
 			}
@@ -509,6 +549,86 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 		i = j
 	}
 	return p.wait()
+}
+
+// indexCache keeps the indexes of the shards read last, each with the version
+// of the shard it is from.
+type indexCache struct {
+	limit int // bytes
+
+	mu    sync.Mutex
+	size  int
+	items map[string]*list.Element // by the shard's coordinates
+	order list.List                // of *indexItem, the one used last first
+}
+
+type indexItem struct {
+	shard, version string
+	index          shardIndex
+}
+
+// size is about how much memory the item takes.
+func (x *indexItem) size() int { return 8*len(x.index) + len(x.shard) + len(x.version) + 200 }
+
+// indexSlot is the place of one shard's index in a cache. A nil slot is
+// always empty.
+type indexSlot struct {
+	cache *indexCache
+	shard string
+}
+
+func (c *indexCache) of(coords []uint64) *indexSlot {
+	if c == nil {
+		return nil
+	}
+	return &indexSlot{c, fmt.Sprint(coords)}
+}
+
+func (s *indexSlot) get() (ix shardIndex, version string) {
+	if s == nil {
+		return nil, ""
+	}
+	c := s.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.items[s.shard]
+	if !ok {
+		return nil, ""
+	}
+	c.order.MoveToFront(e)
+	x := e.Value.(*indexItem)
+	return x.index, x.version
+}
+
+// put keeps ix in place of the shard's index so far, unless its version is
+// not known. It makes room by dropping the indexes not used for longest.
+func (s *indexSlot) put(ix shardIndex, version string) {
+	if s == nil {
+		return
+	}
+	c := s.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	drop := func(e *list.Element) {
+		x := c.order.Remove(e).(*indexItem)
+		delete(c.items, x.shard)
+		c.size -= x.size()
+	}
+	if e, ok := c.items[s.shard]; ok {
+		drop(e)
+	}
+	x := &indexItem{shard: s.shard, version: version, index: ix}
+	if version == "" || x.size() > c.limit {
+		return
+	}
+	for c.size+x.size() > c.limit {
+		drop(c.order.Back())
+	}
+	if c.items == nil {
+		c.items = map[string]*list.Element{}
+	}
+	c.items[s.shard] = c.order.PushFront(x)
+	c.size += x.size()
 }
 
 // ---------------------------------------------------------------------------

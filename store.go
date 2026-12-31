@@ -121,8 +121,56 @@ type Store interface {
 	// Get returns the bytes of key in r. ok is false if the key does not
 	// exist. A range that does not lie inside the value is an error that
 	// is or wraps a *RangeError, with ok true, as from the stores in this
-	// module.
+	// module. What else the store knows about the value, it can tell with
+	// ReportValue.
 	Get(ctx context.Context, key string, r ByteRange) (data []byte, ok bool, err error)
+}
+
+// ValueInfo is what a store may know about a stored value besides its bytes.
+type ValueInfo struct {
+	// Version names the content of the value: reads that report the same
+	// version are of the same content, as with a strong ETag of HTTP. If a
+	// value can never change, any constant will do. Empty means unknown.
+	Version string
+}
+
+// ReportValue describes the value that a call of a Store's Get, or a
+// ChunkSource's GetChunk, returns bytes of. The method passes the context it
+// was called with, before it returns. Reporting is optional: it can save
+// requests (see Options.ShardIndexCacheBytes). A store that wraps another has
+// nothing to do but pass its context on. If a call reports different
+// versions, none counts.
+func ReportValue(ctx context.Context, info ValueInfo) {
+	r, ok := ctx.Value(valueReportKey{}).(*valueReport)
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.done && info != r.info {
+		info = ValueInfo{}
+	}
+	r.info, r.done = info, true
+}
+
+// valueReport is what a call of a store reported.
+type valueReport struct {
+	mu   sync.Mutex
+	info ValueInfo
+	done bool
+}
+
+type valueReportKey struct{}
+
+// expectReport returns the context for one call of a store, and a function
+// that returns what the call reported.
+func expectReport(ctx context.Context) (context.Context, func() ValueInfo) {
+	r := &valueReport{}
+	return context.WithValue(ctx, valueReportKey{}, r), func() ValueInfo {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.info
+	}
 }
 
 // WritableStore is a Store that can be modified.
