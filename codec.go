@@ -3,6 +3,7 @@ package zarr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -630,6 +631,10 @@ func maxEncoded(c BytesCodec, n, slack int) int {
 	}
 	return -1
 }
+
+// ErrChunkTooLarge means that a chunk decompresses to more bytes than its
+// array can hold, or that a vlen chunk exceeds Options.MaxVlenChunkBytes.
+var ErrChunkTooLarge = errors.New("zarr: chunk too large")
 
 // decodeAtMost decodes in with c, which may return at most max bytes if max
 // is not negative. Codecs that cannot stop early decode all of in.

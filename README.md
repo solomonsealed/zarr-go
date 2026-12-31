@@ -124,7 +124,8 @@ fixed-width chunk and its codecs. For a compressor behind
 inner chunks, or 64 KiB and ten times the stored size if that is more,
 because some writers leave the old bytes of a changed inner chunk in the
 shard. A shard with more unused space than that is refused; a codec
-registered in place of the built-in one has no limit.
+registered in place of the built-in one has no limit. Chunks beyond a limit
+fail with `ErrChunkTooLarge`.
 
 To bound reads of `vlen-utf8` and `vlen-bytes`, set
 `Options.MaxVlenChunkBytes` to a positive byte count. Include four bytes for

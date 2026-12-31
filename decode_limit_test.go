@@ -3,6 +3,7 @@ package zarr
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"math"
 	"math/rand/v2"
@@ -31,8 +32,8 @@ func TestBoundedDecompressors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := decodeAtMost(c, in, len(data)-1); err == nil {
-				t.Error("accepted one byte too many")
+			if _, err := decodeAtMost(c, in, len(data)-1); !errors.Is(err, ErrChunkTooLarge) {
+				t.Errorf("one byte too many: %v, want ErrChunkTooLarge", err)
 			}
 			out, err := decodeAtMost(c, in, len(data))
 			if err != nil || !bytes.Equal(out, data) {
@@ -49,8 +50,8 @@ func TestZstdLimitAcrossFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := bytes.Repeat(frame, 2)
-	if _, err := unzstdAtMost(in, 2*len(data)-1); err == nil {
-		t.Error("allowed a second frame past the limit")
+	if _, err := unzstdAtMost(in, 2*len(data)-1); !errors.Is(err, ErrChunkTooLarge) {
+		t.Errorf("a second frame past the limit: %v, want ErrChunkTooLarge", err)
 	}
 	out, err := unzstdAtMost(in, 2*len(data))
 	if err != nil || !bytes.Equal(out, bytes.Repeat(data, 2)) {
@@ -84,12 +85,20 @@ func TestZstdLimitWithoutContentSize(t *testing.T) {
 	if n, err := zstdCapacity(in.Bytes(), math.MaxInt32); err != nil || n > 1<<20 {
 		t.Fatalf("initial reservation %d bytes, %v", n, err)
 	}
-	if _, err := unzstdAtMost(in.Bytes(), len(data)-1); err == nil {
-		t.Error("accepted too much output")
-	}
 	got, err := unzstdAtMost(in.Bytes(), len(data))
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("at limit: %d bytes, %v", len(got), err)
+	}
+	// Whether the limit falls in the last block or an earlier one, the
+	// error tells such a chunk from a corrupt one.
+	for _, max := range []int{len(data) - 1, len(data) - 200000, 1} {
+		if _, err := unzstdAtMost(in.Bytes(), max); !errors.Is(err, ErrChunkTooLarge) {
+			t.Errorf("at most %d of %d bytes: %v, want ErrChunkTooLarge", max, len(data), err)
+		}
+	}
+	cut := in.Bytes()[:in.Len()-20]
+	if _, err := unzstdAtMost(cut, len(data)); err == nil || errors.Is(err, ErrChunkTooLarge) {
+		t.Errorf("truncated chunk: %v", err)
 	}
 }
 
@@ -146,11 +155,11 @@ func TestMaxVlenChunkBytes(t *testing.T) {
 				}
 				got, err := r.Get(ctx)
 				if limit == c.limit-1 {
-					if err == nil {
-						t.Error("accepted oversized vlen chunk")
+					if !errors.Is(err, ErrChunkTooLarge) {
+						t.Errorf("oversized vlen chunk: %v, want ErrChunkTooLarge", err)
 					}
-					if _, err := r.ReadChunk(ctx, []uint64{0}); err == nil {
-						t.Error("ReadChunk accepted oversized vlen chunk")
+					if _, err := r.ReadChunk(ctx, []uint64{0}); !errors.Is(err, ErrChunkTooLarge) {
+						t.Errorf("ReadChunk of an oversized vlen chunk: %v, want ErrChunkTooLarge", err)
 					}
 				} else if err != nil || !slices.Equal(got.Strings, values) {
 					t.Fatalf("limit %d: got %v, %v", limit, got, err)
@@ -229,8 +238,8 @@ func TestDecompressionBehindShard(t *testing.T) {
 					"Set":       func() error { return a.Set(ctx, one, Index(16)) },
 				} {
 					n := allocated(func() { err = use() })
-					if err == nil {
-						t.Errorf("%s decoded a %d-byte chunk that decompresses to 16 MiB", name, len(l.chunk))
+					if err == nil || l.grid == regular && !errors.Is(err, ErrChunkTooLarge) {
+						t.Errorf("%s of a %d-byte chunk that decompresses to 16 MiB: %v, want ErrChunkTooLarge", name, len(l.chunk), err)
 					}
 					if n > expanded/2 {
 						t.Errorf("%s of a %d-byte chunk allocated %d KiB before failing with: %v", name, len(l.chunk), n>>10, err)
