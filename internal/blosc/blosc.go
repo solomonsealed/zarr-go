@@ -31,6 +31,7 @@ import (
 	"math"
 
 	"github.com/solomonsealed/zarr-go/internal/lz4"
+	"github.com/solomonsealed/zarr-go/internal/zstdenc"
 )
 
 // Frame and library constants (blosc.h, blosc.c).
@@ -297,6 +298,12 @@ func Compress(src []byte, o Options) ([]byte, error) {
 	var ntbytes int
 	if flags&flagMemcpyed == 0 {
 		var err error
+		if code == codeZstd {
+			if c.zstd, err = zstdEncoder(ZstdLevel(clevel), c.blocksize); err != nil {
+				return nil, err
+			}
+			defer c.zstd.Release()
+		}
 		if ntbytes, err = c.serial(); err != nil {
 			return nil, err
 		}
@@ -324,6 +331,7 @@ type cctx struct {
 	blocksize              int
 	nblocks, leftover      int
 	tmp, tmp2              []byte // shuffle output, bitshuffle scratch
+	zstd                   *zstdenc.Encoder
 }
 
 // serial is serial_blosc() for compression. It returns the total frame size,
@@ -440,7 +448,7 @@ func (c *cctx) compressSplit(in, dst []byte, split bool) (int, error) {
 	case codeZlib:
 		return zlibCompress(in, dst, ZlibLevel(c.clevel))
 	case codeZstd:
-		return zstdCompress(in, dst, ZstdLevel(c.clevel))
+		return zstdCompress(c.zstd, in, dst), nil
 	}
 	return 0, fmt.Errorf("blosc: unknown compressor code %d", c.code)
 }

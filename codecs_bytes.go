@@ -13,12 +13,12 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
-	"runtime"
 	"slices"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/solomonsealed/zarr-go/internal/inflate"
+	"github.com/solomonsealed/zarr-go/internal/zstdenc"
 )
 
 // Bytes-to-bytes codecs: compressors and checksums, as Zarr v3 core codecs
@@ -495,13 +495,6 @@ var (
 	zstdLimited   = zstdReader(true)
 )
 
-// lowEncoderMem makes zstd encoders keep smaller buffers in WebAssembly,
-// where memory is scarce. In Node, an encoder for 1000 x 1000 int32 or
-// float32 chunks then keeps 8 MB less, for the same output and no
-// measurable cost in time. Chunks over 8 MiB, zstd's window, take longer:
-// the history is moved for every 128 KiB block.
-const lowEncoderMem = runtime.GOARCH == "wasm"
-
 func unzstd(in []byte) ([]byte, error) {
 	return unzstdAtMost(in, -1)
 }
@@ -672,15 +665,6 @@ func readZstdFrame(in []byte, limit uint64) (zstdFrameInfo, error) {
 	return zstdFrameInfo{size: h.FrameContentSize, unknown: !h.HasFCS, rest: rest}, nil
 }
 
-// zstdEncoders holds an encoder for each encoder level and checksum
-// setting, made on first use. zstd levels that map to the same encoder
-// level share one.
-var zstdEncoders [zstd.SpeedBestCompression + 1][2]struct {
-	once sync.Once
-	enc  *zstd.Encoder
-	err  error
-}
-
 // zstdBytes compresses one frame. Level follows zstd's numbering (0 means
 // the default, 3; negative levels are the fastest); checksum adds the
 // frame checksum.
@@ -688,24 +672,7 @@ func zstdBytes(in []byte, level int, checksum bool) ([]byte, error) {
 	if level == 0 {
 		level = 3
 	}
-	lvl := zstd.EncoderLevelFromZstd(level)
-	var crc int
-	if checksum {
-		crc = 1
-	}
-	e := &zstdEncoders[lvl][crc]
-	e.once.Do(func() {
-		e.enc, e.err = zstd.NewWriter(nil,
-			zstd.WithEncoderLevel(lvl),
-			zstd.WithEncoderCRC(checksum),
-			zstd.WithEncoderConcurrency(1),
-			zstd.WithLowerEncoderMem(lowEncoderMem),
-			zstd.WithZeroFrames(true))
-	})
-	if e.err != nil {
-		return nil, e.err
-	}
-	return e.enc.EncodeAll(in, nil), nil
+	return zstdenc.Compress(in, zstdenc.Options{Level: zstd.EncoderLevelFromZstd(level), Checksum: checksum})
 }
 
 // unlz4Numcodecs decodes numcodecs' LZ4 framing: a little-endian uint32
