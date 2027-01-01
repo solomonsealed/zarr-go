@@ -35,15 +35,12 @@ func repeated(n int) []byte {
 // own encoder with the same options.
 func TestSameBytes(t *testing.T) {
 	for level := zstd.SpeedFastest; level <= zstd.SpeedBestCompression; level++ {
-		for _, o := range []Options{{level, false, false}, {level, true, true}} {
+		for _, o := range []Options{{level, false}, {level, true}} {
 			sizes := []int{0, 1, 1000, 1024, 1025, 64 << 10, 64<<10 + 1, 128 << 10, 128<<10 + 1, 300000, 1<<20 + 1}
 			if level <= zstd.SpeedDefault && !o.Checksum && !testing.Short() {
 				sizes = append(sizes, 4<<20+1, 8<<20, 8<<20+1)
 			}
-			opts := []zstd.EOption{zstd.WithEncoderLevel(level), zstd.WithEncoderCRC(o.Checksum), zstd.WithEncoderConcurrency(1), zstd.WithZeroFrames(true)}
-			if o.AllLiterals {
-				opts = append(opts, zstd.WithAllLitEntropyCompression(true))
-			}
+			opts := []zstd.EOption{zstd.WithEncoderLevel(level), zstd.WithEncoderCRC(o.Checksum), zstd.WithEncoderConcurrency(1), zstd.WithZeroFrames(true), zstd.WithAllLitEntropyCompression(true)}
 			plain, err := zstd.NewWriter(nil, opts...)
 			if err != nil {
 				t.Fatal(err)
@@ -203,7 +200,7 @@ func TestAppendParts(t *testing.T) {
 	defer dec.Close()
 	rng := rand.New(rand.NewPCG(147, 0))
 	for _, level := range []zstd.EncoderLevel{zstd.SpeedFastest, zstd.SpeedDefault, zstd.SpeedBetterCompression, zstd.SpeedBestCompression} {
-		o := Options{Level: level, AllLiterals: true}
+		o := Options{Level: level}
 		fresh := map[int][]byte{}
 		for round := range 2 {
 			for _, n := range []int{1, 2999, 3000, 3001, 5999, 6000, 50_000, 400_000} {

@@ -20,6 +20,7 @@ func newTestZstdEncoder(t testing.TB, level int, checksum, lowMem bool) *zstd.En
 		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)),
 		zstd.WithEncoderCRC(checksum),
 		zstd.WithEncoderConcurrency(1),
+		zstd.WithAllLitEntropyCompression(true),
 		zstd.WithLowerEncoderMem(lowMem),
 		zstd.WithZeroFrames(true))
 	if err != nil {
