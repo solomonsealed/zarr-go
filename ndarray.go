@@ -24,7 +24,9 @@ type NDArray struct {
 	// Data holds fixed-size elements, little-endian, DataType.Size bytes
 	// each (see DataType for the layout of each kind).
 	Data []byte
-	// Strings holds the elements of variable-length (string/bytes) types.
+	// Strings holds the elements of variable-length (string/bytes) types. Those
+	// that were read can share memory with their neighbours, up to 4 KiB. To keep
+	// a few of many, use strings.Clone.
 	Strings []string
 }
 
