@@ -286,22 +286,31 @@ func TestShardIndexCacheConcurrentUse(t *testing.T) {
 	wg.Wait()
 }
 
-// What a store reports reaches the array through stores around it. Of a call
-// that reads two versions, nothing is known.
+// What a store reports reaches the array through stores around it, which can
+// add to it. Of a call that reads two versions, none is known.
 func TestReportValue(t *testing.T) {
-	ReportValue(context.Background(), ValueInfo{Version: "a"}) // to no one
+	v := func(s string) ValueInfo { return ValueInfo{Version: s} }
+	n := func(n int64) ValueInfo { return ValueInfo{Size: n} }
+	ReportValue(context.Background(), v("a")) // to no one
 	for _, c := range []struct {
-		reports []string
-		want    string
-	}{{nil, ""}, {[]string{"a"}, "a"}, {[]string{"a", "a"}, "a"}, {[]string{"a", "b"}, ""}, {[]string{"a", "b", "b"}, ""}, {[]string{"", "b"}, ""}} {
+		reports []ValueInfo
+		want    ValueInfo
+	}{
+		{nil, ValueInfo{}},
+		{[]ValueInfo{v("a")}, v("a")},
+		{[]ValueInfo{v("a"), v(""), v("a")}, v("a")},
+		{[]ValueInfo{v("a"), v("b"), v("b")}, ValueInfo{}},
+		{[]ValueInfo{n(5), v("a")}, ValueInfo{Version: "a", Size: 5}},
+		{[]ValueInfo{n(5), {Version: "a", Size: 6}, n(6)}, v("a")},
+	} {
 		ctx, info := expectReport(context.Background())
 		ctx, cancel := context.WithCancel(ctx)
-		for _, v := range c.reports {
-			ReportValue(ctx, ValueInfo{Version: v})
+		for _, r := range c.reports {
+			ReportValue(ctx, r)
 		}
 		cancel()
-		if got := info().Version; got != c.want {
-			t.Errorf("%q: version %q, want %q", c.reports, got, c.want)
+		if got := info(); got != c.want {
+			t.Errorf("%v: %v, want %v", c.reports, got, c.want)
 		}
 	}
 }

@@ -124,7 +124,9 @@ func (s *ZipStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bo
 			return nil, true, err
 		}
 		// What reading the whole entry checks, but its checksum: the
-		// entry lies in the archive, and its sizes agree.
+		// entry lies in the archive, and its sizes agree. Because of the
+		// checksum the size is not reported (see ReportValue): chunks that
+		// are not in shards are then read whole.
 		size := f.UncompressedSize64
 		if f.CompressedSize64 != size || size > uint64(s.size) || off > s.size-int64(size) {
 			return nil, true, fmt.Errorf("zarr: zip entry %q: %w", key, zip.ErrFormat)

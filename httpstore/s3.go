@@ -294,13 +294,14 @@ func (s *S3) get(ctx context.Context, key string, r zarr.ByteRange, slots chan s
 	status, header := resp.StatusCode, resp.Header
 	switch status {
 	case http.StatusOK:
-		b, err := r.Slice(body) // the server ignored the range
+		reportValue(ctx, header, int64(len(body)))
+		b, err := r.Slice(body) // the server may have ignored the range
 		return b, true, err
 	case http.StatusPartialContent:
 		if err := checkRange(r, header.Get("Content-Range"), len(body)); err != nil {
 			return nil, true, fmt.Errorf("httpstore: S3 GET %s: %w", key, err)
 		}
-		reportETag(ctx, header)
+		reportValue(ctx, header, sizeOf(header))
 		return body, true, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		data, err := notSatisfiable(r, header.Get("Content-Range"))

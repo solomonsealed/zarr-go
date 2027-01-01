@@ -739,4 +739,14 @@ func (p *pipeline) sharding() *shardingCodec {
 	return nil
 }
 
+// uncompressed returns the bytes codec if it is the pipeline's only codec, in
+// which case each element is at a known place in the stored chunk.
+func (p *pipeline) uncompressed() *bytesCodec {
+	if len(p.aa) == 0 && len(p.bb) == 0 {
+		b, _ := p.ab.(*bytesCodec)
+		return b
+	}
+	return nil
+}
+
 func (p *pipeline) String() string { return strings.Join(p.names, ", ") }

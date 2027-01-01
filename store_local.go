@@ -57,7 +57,7 @@ func (s *LocalStore) file(key string) (string, error) {
 	return filepath.Join(s.root, filepath.FromSlash(key)), nil
 }
 
-func (s *LocalStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bool, error) {
+func (s *LocalStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bool, error) {
 	name, err := s.file(key)
 	if err != nil {
 		return nil, false, err
@@ -77,6 +77,7 @@ func (s *LocalStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bo
 	if fi.IsDir() {
 		return nil, false, nil
 	}
+	ReportValue(ctx, ValueInfo{Size: fi.Size()})
 	b, err := readRange(f, 0, fi.Size(), r)
 	return b, true, err
 }
@@ -308,7 +309,7 @@ type FSStore struct{ fsys fs.FS }
 // NewFSStore returns a store reading from fsys.
 func NewFSStore(fsys fs.FS) *FSStore { return &FSStore{fsys: fsys} }
 
-func (s *FSStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bool, error) {
+func (s *FSStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bool, error) {
 	if !fs.ValidPath(key) {
 		return nil, false, nil
 	}
@@ -327,6 +328,7 @@ func (s *FSStore) Get(_ context.Context, key string, r ByteRange) ([]byte, bool,
 	if fi.IsDir() {
 		return nil, false, nil
 	}
+	ReportValue(ctx, ValueInfo{Size: fi.Size()})
 	if ra, ok := f.(io.ReaderAt); ok && !r.IsFull() {
 		b, err := readRange(ra, 0, fi.Size(), r)
 		return b, true, err
