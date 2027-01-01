@@ -119,6 +119,10 @@ func (b *bytesCodec) encodedSize(spec ChunkSpec) (int, bool) {
 
 type vlenCodec struct{ maxBytes int }
 
+// sharedItems is how many bytes of decoded items share one allocation. A longer
+// item has its own.
+const sharedItems = 4 << 10
+
 func (v vlenCodec) Decode(_ context.Context, in []byte, spec ChunkSpec) (*NDArray, error) {
 	if v.maxBytes > 0 && len(in) > v.maxBytes {
 		return nil, fmt.Errorf("%w: %d-byte vlen chunk exceeds MaxVlenChunkBytes %d", ErrChunkTooLarge, len(in), v.maxBytes)
@@ -134,18 +138,32 @@ func (v vlenCodec) Decode(_ context.Context, in []byte, spec ChunkSpec) (*NDArra
 		return nil, fmt.Errorf("zarr: truncated vlen chunk")
 	}
 	strs := make([]string, n)
-	pos := 4
-	for i := range strs {
-		if pos+4 > len(in) {
-			return nil, fmt.Errorf("zarr: truncated vlen chunk")
+	in = in[4:]
+	for i := 0; i < len(strs); {
+		// The next end bytes hold items i to j-1 with their lengths. One copy of
+		// them all takes far less time than one of each item. It is small, so
+		// that an item that a caller keeps does not keep much else.
+		end, j := 0, i
+		for ; j < len(strs); j++ {
+			if end+4 > len(in) {
+				return nil, fmt.Errorf("zarr: truncated vlen chunk")
+			}
+			l := int(binary.LittleEndian.Uint32(in[end:]))
+			if l < 0 || l > len(in)-end-4 {
+				return nil, fmt.Errorf("zarr: truncated vlen chunk")
+			}
+			if j > i && end+4+l > sharedItems {
+				break
+			}
+			end += 4 + l
 		}
-		l := int(binary.LittleEndian.Uint32(in[pos:]))
-		pos += 4
-		if l < 0 || l > len(in)-pos {
-			return nil, fmt.Errorf("zarr: truncated vlen chunk")
+		shared := string(in[:end])
+		for pos := 0; i < j; i++ {
+			l := int(binary.LittleEndian.Uint32(in[pos:]))
+			strs[i] = shared[pos+4 : pos+4+l]
+			pos += 4 + l
 		}
-		strs[i] = string(in[pos : pos+l])
-		pos += l
+		in = in[end:]
 	}
 	return &NDArray{Shape: spec.Shape, DataType: spec.DataType, Strings: strs}, nil
 }
