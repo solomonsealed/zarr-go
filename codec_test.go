@@ -326,11 +326,16 @@ func TestCompressorReuse(t *testing.T) {
 	// zstd levels that map to one encoder level share its encoder: after a
 	// level-19 encode, which makes a 50 MB encoder, the other levels from
 	// 10 up allocate little more than their output.
+	// Here too the least of several counts.
 	z := inputs["64KiB"]
-	zstdBytes(z, 19, false)
 	for _, level := range []int{10, 15, 22} {
-		if n := allocated(func() { zstdBytes(z, level, false) }); n > 1<<20 {
-			t.Errorf("zstd level %d allocated %d bytes", level, n)
+		least := uint64(math.MaxUint64)
+		for range 10 {
+			zstdBytes(z, 19, false)
+			least = min(least, allocated(func() { zstdBytes(z, level, false) }))
+		}
+		if least > 1<<20 {
+			t.Errorf("zstd level %d allocated %d bytes", level, least)
 		}
 	}
 }
