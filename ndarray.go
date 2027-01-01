@@ -131,32 +131,43 @@ func fillOf(n *NDArray) fillValue {
 }
 
 func newFilled(shape []uint64, dt DataType, fill fillValue) *NDArray {
+	out := newZeroed(shape, dt)
+	switch {
+	case dt.Variable() && fill.str != "":
+		for i := range out.Strings {
+			out.Strings[i] = fill.str
+		}
+	case !allZero(fill.fixed):
+		fillBytes(out.Data, fill.fixed)
+	}
+	return out
+}
+
+// newZeroed returns an array of zeros, or of empty strings. Its memory is not
+// touched if it comes fresh from the system.
+func newZeroed(shape []uint64, dt DataType) *NDArray {
 	n := numElements(shape)
 	out := &NDArray{Shape: append([]uint64{}, shape...), DataType: dt}
 	if dt.Variable() {
 		out.Strings = make([]string, n)
-		if fill.str != "" {
-			for i := range out.Strings {
-				out.Strings[i] = fill.str
-			}
-		}
-		return out
+	} else {
+		out.Data = make([]byte, n*uint64(dt.Size))
 	}
-	out.Data = make([]byte, n*uint64(dt.Size))
-	fillBytes(out.Data, fill.fixed)
 	return out
+}
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // fillBytes repeats elem over buf.
 func fillBytes(buf, elem []byte) {
-	allZero := true
-	for _, b := range elem {
-		if b != 0 {
-			allZero = false
-			break
-		}
-	}
-	if allZero || len(buf) == 0 {
+	if allZero(elem) || len(buf) == 0 {
 		clear(buf)
 		return
 	}
