@@ -164,3 +164,15 @@ func readInto[T Element](ctx context.Context, a *Array, ds []dimSel, count []uin
 func asBytes[T Element](s []T) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))), len(s)*int(unsafe.Sizeof(*new(T))))
 }
+
+// elementsAs returns the memory of the slice s as elements of T, of which each
+// element of s holds one or more.
+func elementsAs[T byte | float32 | float64](s reflect.Value) []T {
+	return unsafe.Slice((*T)(s.UnsafePointer()), s.Len()*int(s.Type().Elem().Size()/unsafe.Sizeof(T(0))))
+}
+
+// components returns the real and imaginary parts of s, one after another, in
+// its own memory.
+func components[F float32 | float64, C complex64 | complex128](s []C) []F {
+	return elementsAs[F](reflect.ValueOf(s))
+}
