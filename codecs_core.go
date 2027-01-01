@@ -365,6 +365,7 @@ func copyRuns[T any](dst, src []T, size uint64, run axis, others []axis) {
 		}
 	}
 }
+
 func stridesOf(shape []uint64) []uint64 {
 	st := make([]uint64, len(shape))
 	acc := uint64(1)
