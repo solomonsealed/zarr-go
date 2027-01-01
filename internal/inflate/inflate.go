@@ -21,6 +21,8 @@ import (
 	"math"
 	"math/bits"
 	"sync"
+
+	"github.com/solomonsealed/zarr-go/internal/lz77"
 )
 
 // ErrTooLong is returned for data that decodes to more than the limit.
@@ -523,14 +525,8 @@ func (d *decoder) block(t *tables) error {
 		if length > len(d.out)-d.op {
 			return ErrTooLong
 		}
-		end := d.op + length
-		if end+16 <= len(d.out) {
-			copyMatch(d.out, d.op, dist, length)
-			d.op = end
-		}
-		for d.op < end {
-			d.op += copy(d.out[d.op:end], d.out[d.op-dist:d.op])
-		}
+		lz77.CopyMatch(d.out, d.op, dist, length)
+		d.op += length
 	}
 }
 
@@ -545,9 +541,8 @@ func (d *decoder) symbol(table []uint32, tableBits uint) (e uint32, value int) {
 	return e, int(e>>16 + d.take(uint(e&0xff))>>(e>>8&15))
 }
 
-// margin is the room that fast needs for one turn: two literals, a match and
-// what is copied beyond it.
-const margin = 2 + maxMatch + 16
+// margin is the room that fast needs for one turn: two literals and a match.
+const margin = 2 + maxMatch
 
 // fast decodes symbols as long as there are 16 bytes of input, more than it
 // takes in one turn, and margin bytes of room, so that neither needs a check.
@@ -625,35 +620,11 @@ func (d *decoder) fast(t *tables) (done bool, err error) {
 			return true, d.corrupt()
 		}
 
-		copyMatch(out, op, dist, length)
+		if !lz77.CopyShort(out, op, dist, length) {
+			lz77.CopyMatch(out, op, dist, length)
+		}
 		op += length
 	}
 	d.pos, d.bits, d.n, d.op = pos, bitbuf, n, op
 	return false, nil
-}
-
-// copyMatch copies length bytes from dist bytes before op to op. It copies
-// whole words, up to 15 bytes too many, which the next symbols overwrite.
-func copyMatch(out []byte, op, dist, length int) {
-	from, end := op-dist, op+length
-	switch {
-	case dist >= 16:
-		for ; op < end; op, from = op+16, from+16 {
-			*(*[16]byte)(out[op:]) = *(*[16]byte)(out[from:])
-		}
-	case dist >= 8:
-		for ; op < end; op, from = op+8, from+8 {
-			*(*[8]byte)(out[op:]) = *(*[8]byte)(out[from:])
-		}
-	default:
-		// Repeat the dist bytes to fill a word. It can be written again after
-		// a multiple of them.
-		word := binary.LittleEndian.Uint64(out[from:]) & (1<<(8*dist) - 1)
-		for shift := 8 * dist; shift < 64; shift *= 2 {
-			word |= word << shift
-		}
-		for step := 8 - 8%dist; op < end; op += step {
-			binary.LittleEndian.PutUint64(out[op:], word)
-		}
-	}
 }

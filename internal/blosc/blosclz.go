@@ -1,6 +1,10 @@
 package blosc
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"github.com/solomonsealed/zarr-go/internal/lz77"
+)
 
 // Port of blosclz.c from c-blosc 1.21.7.dev (commit 04c06fb, the version
 // bundled by numcodecs 0.17.0). BloscLZ is a FastLZ derivative; the
@@ -423,19 +427,24 @@ func blosclzDecompress(src, dst []byte) int {
 			}
 			ctrl = int(src[ip])
 			ip++
-			ref--
-			// Forward LZ77 copy (memset for runs, copy_match/wild_copy in
-			// C): overlapping copies double the copied prefix each round.
-			for end := op + length; op < end; {
-				op += copy(dst[op:end], dst[ref:op])
+			// memset for runs, copy_match/wild_copy in C.
+			if offset := op - ref + 1; !lz77.CopyShort(dst, op, offset, length) {
+				lz77.CopyMatch(dst, op, offset, length)
 			}
+			op += length
 		} else {
 			// Literal run.
 			ctrl++
 			if op+ctrl > opLimit || ip+ctrl > ipLimit {
 				return 0
 			}
-			copy(dst[op:op+ctrl], src[ip:ip+ctrl])
+			if op+blzMaxCopy <= opLimit && ip+blzMaxCopy <= ipLimit {
+				// Copying as many as a run can have saves a call of memmove.
+				// The next one overwrites what is too much.
+				*(*[blzMaxCopy]byte)(dst[op:]) = *(*[blzMaxCopy]byte)(src[ip:])
+			} else {
+				copy(dst[op:op+ctrl], src[ip:ip+ctrl])
+			}
 			op += ctrl
 			ip += ctrl
 			if ip >= ipLimit {
