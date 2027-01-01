@@ -300,6 +300,7 @@ func (s *S3) get(ctx context.Context, key string, r zarr.ByteRange, slots chan s
 		if err := checkRange(r, header.Get("Content-Range"), len(body)); err != nil {
 			return nil, true, fmt.Errorf("httpstore: S3 GET %s: %w", key, err)
 		}
+		reportETag(ctx, header)
 		return body, true, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		data, err := notSatisfiable(r, header.Get("Content-Range"))

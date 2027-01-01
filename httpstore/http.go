@@ -138,6 +138,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		if err != nil {
 			return nil, true, err
 		}
+		reportETag(ctx, resp.Header)
 		return b, true, nil
 	case http.StatusPartialContent:
 		data, err := io.ReadAll(resp.Body)
@@ -147,6 +148,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		if err := checkRange(r, resp.Header.Get("Content-Range"), len(data)); err != nil {
 			return nil, true, fmt.Errorf("httpstore: GET %s: %w", shown, err)
 		}
+		reportETag(ctx, resp.Header)
 		return data, true, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
@@ -182,6 +184,14 @@ func do(client *http.Client, req *http.Request) (*http.Response, error) {
 		client = &c
 	}
 	return client.Do(req)
+}
+
+// reportETag tells the array that reads a value which version of it a response
+// holds. A weak ETag can be the same for different bytes.
+func reportETag(ctx context.Context, h http.Header) {
+	if etag := h.Get("ETag"); !strings.HasPrefix(etag, "W/") {
+		zarr.ReportValue(ctx, zarr.ValueInfo{Version: etag})
+	}
 }
 
 // DefaultMaxIgnoredRange is the MaxIgnoredRange of a store that leaves it

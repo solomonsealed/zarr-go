@@ -422,6 +422,22 @@ func gather(out *NDArray, outStrides []uint64, c *NDArray, p projection) {
 	})
 }
 
+// fillProjected stores the fill value at the projected positions of a chunk of
+// the given shape in out.
+func fillProjected(out *NDArray, outStrides, chunkShape []uint64, p projection, fill fillValue) {
+	es := uint64(out.DataType.Size)
+	p.walk(chunkShape, outStrides, func(_, _, oi, ostep, n uint64) {
+		for k := uint64(0); k < n; k++ {
+			o := oi + k*ostep
+			if out.Strings != nil {
+				out.Strings[o] = fill.str
+			} else {
+				copy(out.Data[o*es:(o+1)*es], fill.fixed)
+			}
+		}
+	})
+}
+
 // scatter copies data (the selection's values, strides dataStrides) into
 // the projected positions of chunk c.
 func scatter(c *NDArray, data *NDArray, dataStrides []uint64, p projection) {

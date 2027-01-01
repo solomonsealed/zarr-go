@@ -143,6 +143,14 @@ order. One read or write decodes or encodes up to `Options.Concurrency` inner
 chunks at once. Nested sharding, `index_location: "start"` and any fixed-size
 index codecs work.
 
+A program that reads many small parts of the same shards, such as a tile
+server, can set `Options.ShardIndexCacheBytes`. The array then keeps the
+indexes of the shards it read last, and each further part takes one request
+instead of two. An index is only used together with inner chunks of the same
+version of the shard, so the store has to report versions (`ReportValue`). The
+stores of `httpstore` do if the server sends strong ETags. If a shard was
+rewritten, by whatever program, the read finds out and reads the new index.
+
 **Selections.** Every zarr-python selection kind, for reading and writing:
 
 | zarr-python | Go |
@@ -322,7 +330,9 @@ of the loop to stop before the next chunk is read.
 `ChunkSource` that returns chunks by grid coordinates (with byte ranges, for
 partial shard reads); a `ChunkWriter` makes it writable. This is how
 [icechunk-go](https://github.com/solomonsealed/icechunk-go) serves arrays from
-Icechunk repositories.
+Icechunk repositories. A source that can name the versions of a chunk, or whose
+chunks never change, can say so with `ReportValue`, which saves requests for
+shard indexes (see [Sharding](#features)).
 
 ## Limitations
 

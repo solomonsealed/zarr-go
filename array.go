@@ -31,6 +31,17 @@ type Options struct {
 	// bytes before allocating its fill value. Zero allows any supported
 	// type. This does not limit variable-length values or whole chunks.
 	MaxElementBytes int
+	// ShardIndexCacheBytes is how much memory the array may use to keep the
+	// indexes of the shards it read last: 16 bytes for each inner chunk of a
+	// shard. The next read of a part of such a shard takes one request
+	// instead of two. Zero keeps none.
+	//
+	// This needs a store that reports versions (see ReportValue), as those of
+	// httpstore do if the server sends strong ETags, and has no effect with
+	// others. An index is only used together with inner chunks of the same
+	// version of the shard. If the shard was rewritten or deleted, by this
+	// program or another, the read finds out and reads the new index.
+	ShardIndexCacheBytes int
 }
 
 // Array is a Zarr array (format 2 or 3). It is safe for concurrent use,
@@ -49,6 +60,7 @@ type Array struct {
 	// noWrites, if set, is why the chunks cannot be written: their keys,
 	// in the store, are not all distinct.
 	noWrites error
+	indexes  *indexCache // nil without Options.ShardIndexCacheBytes
 
 	// For arrays opened from a store.
 	store Store
@@ -80,6 +92,9 @@ func NewArrayFromMetadata(meta *Metadata, src ChunkSource, opts *Options) (*Arra
 		}
 		a.maxElementBytes = opts.MaxElementBytes
 		a.writeEmpty = opts.WriteEmptyChunks
+		if opts.ShardIndexCacheBytes > 0 {
+			a.indexes = &indexCache{limit: opts.ShardIndexCacheBytes}
+		}
 	}
 	var err error
 	if a.pipe, a.elem, err = chunkPipeline(meta); err != nil {
@@ -429,7 +444,7 @@ func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *N
 			if sc != nil {
 				// Separate pool inside: waiting on the outer one from a
 				// task could deadlock.
-				if err := sc.readPartial(p.ctx, io.source(a.chunkBytes(t.coords)), spec, t.proj, out, outStrides, a.concurrency, coding); err != nil {
+				if err := sc.readPartial(p.ctx, io.source(a.chunkBytes(t.coords)), spec, t.proj, out, outStrides, a.concurrency, coding, a.indexes.of(t.coords)); err != nil {
 					return fmt.Errorf("zarr: reading shard %v: %w", t.coords, err)
 				}
 				return nil
