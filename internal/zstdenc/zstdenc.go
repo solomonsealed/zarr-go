@@ -90,6 +90,41 @@ func (e *Encoder) Release() {
 // Append compresses src into one frame and appends it to dst.
 func (e *Encoder) Append(dst, src []byte) []byte { return e.enc.EncodeAll(src, dst) }
 
+// AppendParts is Append, but ends a zstd block after every n bytes of src. The
+// last part also has what is left over of less than n bytes. A block has one code for all of its literals, so this helps if the bytes of one
+// part differ widely from those of the next. C zstd finds such places by itself.
+func (e *Encoder) AppendParts(dst, src []byte, n int) ([]byte, error) {
+	out := &appender{dst}
+	e.enc.ResetContentSize(out, int64(len(src)))
+	for len(src) > 0 {
+		part := src
+		if len(src) >= 2*n {
+			part = src[:n]
+		}
+		if _, err := e.enc.Write(part); err != nil {
+			return nil, err
+		}
+		if src = src[len(part):]; len(src) > 0 {
+			if err := e.enc.Flush(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := e.enc.Close(); err != nil {
+		return nil, err
+	}
+	dst, out.buf = out.buf, nil // the library's encoder keeps out
+	return dst, nil
+}
+
+// An appender is a writer that appends to a slice.
+type appender struct{ buf []byte }
+
+func (a *appender) Write(p []byte) (int, error) {
+	a.buf = append(a.buf, p...)
+	return len(p), nil
+}
+
 func index(b bool) int {
 	if b {
 		return 1

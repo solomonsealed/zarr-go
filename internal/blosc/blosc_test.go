@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"runtime"
 	"testing"
 
@@ -481,12 +483,60 @@ func TestZstdLowEncoderMem(t *testing.T) {
 		dst := make([]byte, 1<<21)
 		var got []byte
 		for b := 0; b < len(src); b += 1 << 20 {
-			n := zstdCompress(enc, src[b:min(b+1<<20, len(src))], dst)
+			n, err := zstdCompress(enc, src[b:min(b+1<<20, len(src))], dst, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			got = append(got, dst[:n]...)
 		}
 		enc.Release()
 		if !bytes.Equal(got, frames[0]) {
 			t.Errorf("clevel %d: zstdCompress gave other bytes", clevel)
+		}
+	}
+}
+
+// Shuffled chunks that zstd compresses are about as small as those of numcodecs
+// 0.17.1, whose sizes are given here by level. The library's encoder gives all
+// bytes of its elements one code unless a block ends with each of them.
+func TestZstdShuffledSize(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	chunks := map[string][]byte{}
+	for y := range 128 {
+		for x := range 128 {
+			fx, fy := float64(x)/512, float64(y)/512
+			h := 850 + 120*math.Sin(3*fx+1)*math.Cos(2*fy) + 25*math.Sin(17*fx)*math.Sin(13*fy) + 0.03*rng.NormFloat64()
+			c := math.Round(100*(280+15*math.Sin(5*fx)*math.Cos(3*fy)+0.3*rng.NormFloat64())) / 100
+			chunks["heights float32"] = binary.LittleEndian.AppendUint32(chunks["heights float32"], math.Float32bits(float32(h)))
+			chunks["temperature float32"] = binary.LittleEndian.AppendUint32(chunks["temperature float32"], math.Float32bits(float32(c)))
+			if y < 64 {
+				chunks["heights float64"] = binary.LittleEndian.AppendUint64(chunks["heights float64"], math.Float64bits(h))
+			}
+		}
+	}
+	for name, sizes := range map[string]map[int]int{
+		"heights float32":     {1: 35189, 3: 34524, 5: 34137, 9: 33846},
+		"temperature float32": {1: 32031, 3: 31694, 5: 31503, 9: 30577},
+		"heights float64":     {1: 49563, 3: 48546, 5: 48382, 9: 47347},
+	} {
+		typesize := 4
+		if name == "heights float64" {
+			typesize = 8
+		}
+		for level, want := range sizes {
+			// A few bytes that form no whole element stay behind the last plane.
+			for _, src := range [][]byte{chunks[name], append(bytes.Clone(chunks[name]), 1, 2, 3)} {
+				frame, err := Compress(src, Options{Compressor: "zstd", Level: level, Shuffle: ByteShuffle, TypeSize: typesize})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := Decompress(frame); err != nil || !bytes.Equal(got, src) {
+					t.Fatalf("%s, level %d: no round trip, %v", name, level, err)
+				}
+				if len(frame) > want*105/100 {
+					t.Errorf("%s, level %d: %d bytes, numcodecs has %d", name, level, len(frame), want)
+				}
+			}
 		}
 	}
 }

@@ -192,3 +192,54 @@ func BenchmarkCompress(b *testing.B) {
 		}
 	}
 }
+
+// A frame made of parts holds the same data, whatever the encoder did before, and
+// each part starts a block.
+func TestAppendParts(t *testing.T) {
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	rng := rand.New(rand.NewPCG(147, 0))
+	for _, level := range []zstd.EncoderLevel{zstd.SpeedFastest, zstd.SpeedDefault, zstd.SpeedBetterCompression, zstd.SpeedBestCompression} {
+		o := Options{Level: level, AllLiterals: true}
+		fresh := map[int][]byte{}
+		for round := range 2 {
+			for _, n := range []int{1, 2999, 3000, 3001, 5999, 6000, 50_000, 400_000} {
+				src := make([]byte, n)
+				for i := range src {
+					src[i] = byte(i/3000*50 + i%(7+i/3000))
+				}
+				e, err := Get(o, n)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if round == 1 { // leave something in the encoder
+					junk := make([]byte, 1+rng.IntN(n))
+					e.Append(nil, junk)
+					if _, err := e.AppendParts(nil, junk, 100); err != nil {
+						t.Fatal(err)
+					}
+				}
+				frame, err := e.AppendParts([]byte("before"), src, 3000)
+				e.Release()
+				if err != nil || string(frame[:6]) != "before" {
+					t.Fatalf("%v, %d bytes: %.10q, %v", level, n, frame, err)
+				}
+				if round == 0 {
+					fresh[n] = frame
+				} else if !bytes.Equal(frame, fresh[n]) {
+					t.Errorf("%v, %d bytes: another frame from a used encoder", level, n)
+				}
+				if got, err := dec.DecodeAll(frame[6:], nil); err != nil || !bytes.Equal(got, src) {
+					t.Errorf("%v, %d bytes: no round trip, %v", level, n, err)
+				}
+				var h zstd.Header
+				if err := h.Decode(frame[6:]); err != nil || n > 255 && (!h.HasFCS || h.FrameContentSize != uint64(n)) {
+					t.Errorf("%v, %d bytes: header %+v, %v", level, n, h, err)
+				}
+			}
+		}
+	}
+}
