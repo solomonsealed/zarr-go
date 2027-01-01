@@ -57,7 +57,7 @@ func TestShuffle(t *testing.T) {
 			}
 
 			bs := make([]byte, n)
-			bitshuffle(ts, src, bs, make([]byte, n))
+			bitshuffle(ts, src, bs)
 			if q%8 == 0 {
 				if want := naiveBitShuffle(ts, src); !bytes.Equal(bs, want) {
 					t.Fatalf("bitshuffle ts=%d n=%d mismatch", ts, n)
@@ -66,9 +66,58 @@ func TestShuffle(t *testing.T) {
 				t.Fatalf("bitshuffle ts=%d n=%d: c-blosc 1.x copies blocks of %d elements", ts, n, q)
 			}
 			back = make([]byte, n)
-			bitunshuffle(ts, bs, back, 2, make([]byte, n))
+			bitunshuffle(ts, bs, back, 2)
 			if !bytes.Equal(back, src) {
 				t.Fatalf("bitunshuffle ts=%d n=%d mismatch", ts, n)
+			}
+		}
+	}
+}
+
+// The shuffles work on whole words, 64 elements at a time. They give what plain
+// loops over the bytes give, for all numbers of elements around those steps, with
+// bytes left over that form no element, and write nothing behind the data.
+func TestShuffleByWords(t *testing.T) {
+	rng := rand.New(rand.NewPCG(149, 0))
+	src := make([]byte, 32*330+40)
+	for i := range src {
+		src[i] = byte(rng.Uint32())
+	}
+	for _, ts := range []int{1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 24, 32} {
+		for n := range 330 {
+			for _, more := range []int{0, 1, ts - 1} {
+				in := src[:n*ts+more%ts]
+				want := bytes.Clone(in)
+				for i := range n {
+					for j := range ts {
+						want[j*n+i] = in[i*ts+j]
+					}
+				}
+				out := func(f func(dst []byte)) []byte {
+					t.Helper()
+					buf := bytes.Repeat([]byte{0xA5}, len(in)+16)
+					f(buf[:len(in)])
+					if !bytes.Equal(buf[len(in):], bytes.Repeat([]byte{0xA5}, 16)) {
+						t.Fatalf("%d elements of %d bytes: wrote behind the data", n, ts)
+					}
+					return buf[:len(in)]
+				}
+				if got := out(func(dst []byte) { Shuffle(ts, in, dst) }); !bytes.Equal(got, want) {
+					t.Fatalf("shuffle of %d elements of %d bytes", n, ts)
+				}
+				if got := out(func(dst []byte) { Unshuffle(ts, want, dst) }); !bytes.Equal(got, in) {
+					t.Fatalf("unshuffle of %d elements of %d bytes", n, ts)
+				}
+				if n%8 != 0 {
+					continue
+				}
+				bits := append(naiveBitShuffle(ts, in[:n*ts]), in[n*ts:]...)
+				if got := out(func(dst []byte) { bitshuffle(ts, in, dst) }); !bytes.Equal(got, bits) {
+					t.Fatalf("bitshuffle of %d elements of %d bytes", n, ts)
+				}
+				if got := out(func(dst []byte) { bitunshuffle(ts, bits, dst, 2) }); !bytes.Equal(got, in) {
+					t.Fatalf("bitunshuffle of %d elements of %d bytes", n, ts)
+				}
 			}
 		}
 	}
@@ -82,7 +131,7 @@ func TestBitunshuffleV3(t *testing.T) {
 		m := (len(src) / ts) &^ 7
 		enc := append(naiveBitShuffle(ts, src[:m*ts]), src[m*ts:]...)
 		got := make([]byte, len(src))
-		bitunshuffle(ts, enc, got, 3, make([]byte, len(src)))
+		bitunshuffle(ts, enc, got, 3)
 		if !bytes.Equal(got, src) {
 			t.Errorf("typesize %d: version 3 bitunshuffle mismatch", ts)
 		}

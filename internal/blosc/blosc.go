@@ -353,13 +353,12 @@ type cctx struct {
 	src, dest              []byte
 	blocksize              int
 	nblocks, leftover      int
-	tmp, tmp2              *[]byte // shuffle output, bitshuffle scratch
+	tmp                    *[]byte // shuffle output
 	zstd                   *zstdenc.Encoder
 }
 
 func (c *cctx) release() {
 	putWork(c.tmp)
-	putWork(c.tmp2)
 }
 
 // serial is serial_blosc() for compression. It returns the total frame size,
@@ -401,10 +400,7 @@ func (c *cctx) block(src []byte, leftoverblock bool, ntbytes int) (int, error) {
 		shuffle(typesize, src, data)
 	} else if c.flags&flagBitShuffle != 0 && bsize >= typesize {
 		data = c.scratch(bsize)
-		if c.tmp2 == nil {
-			c.tmp2 = getWork(c.blocksize)
-		}
-		bitshuffle(typesize, src, data, (*c.tmp2)[:bsize])
+		bitshuffle(typesize, src, data)
 	}
 
 	nsplits := 1
@@ -665,11 +661,8 @@ func (f *frame) decode(out []byte) error {
 		copy(out, f.src[headerLen:])
 		return nil
 	}
-	var tmp, tmp2 *[]byte
-	defer func() {
-		putWork(tmp)
-		putWork(tmp2)
-	}()
+	var tmp *[]byte
+	defer func() { putWork(tmp) }()
 	for j := range f.nblocks {
 		bsize, leftoverblock := f.blockSize(j)
 		dest := out[j*f.blocksize : j*f.blocksize+bsize]
@@ -705,10 +698,7 @@ func (f *frame) decode(out []byte) error {
 		case doShuffle:
 			unshuffle(f.typesize, target, dest)
 		case doBitShuffle:
-			if tmp2 == nil {
-				tmp2 = getWork(f.blocksize)
-			}
-			bitunshuffle(f.typesize, target, dest, f.version, (*tmp2)[:bsize])
+			bitunshuffle(f.typesize, target, dest, f.version)
 		}
 	}
 	return nil

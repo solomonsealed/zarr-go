@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/solomonsealed/zarr-go/internal/blosc"
 	"github.com/solomonsealed/zarr-go/internal/inflate"
 	"github.com/solomonsealed/zarr-go/internal/zstdenc"
 )
@@ -198,7 +199,7 @@ func init() {
 				return out, nil
 			}
 		}
-		return sizedBytesFuncs{bytesFuncs{name: name, dec: apply(unshuffle), enc: apply(shuffle)}}, nil
+		return sizedBytesFuncs{bytesFuncs{name: name, dec: apply(blosc.Unshuffle), enc: apply(blosc.Shuffle)}}, nil
 	})
 
 	// Checksums. numcodecs' default location is "start", except "end" for
@@ -759,29 +760,4 @@ func unlz4AtMost(in []byte, max int) ([]byte, error) {
 		return nil, err
 	}
 	return out, nil
-}
-
-// shuffle groups byte j of every element together (the inverse of unshuffle).
-func shuffle(typesize int, src, dst []byte) {
-	n := len(src) / typesize
-	for j := 0; j < typesize; j++ {
-		row := dst[j*n : (j+1)*n]
-		for i := range row {
-			row[i] = src[i*typesize+j]
-		}
-	}
-	copy(dst[n*typesize:], src[n*typesize:])
-}
-
-// unshuffle reverses shuffle. Trailing bytes that do not form a whole
-// element are copied.
-func unshuffle(typesize int, src, dst []byte) {
-	n := len(src) / typesize
-	for j := 0; j < typesize; j++ {
-		row := src[j*n : (j+1)*n]
-		for i, b := range row {
-			dst[i*typesize+j] = b
-		}
-	}
-	copy(dst[n*typesize:], src[n*typesize:])
 }
