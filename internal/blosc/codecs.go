@@ -153,15 +153,32 @@ func zstdEncoder(level, n int) (*zstdenc.Encoder, error) {
 	return e, nil
 }
 
-func zstdCompress(enc *zstdenc.Encoder, in, dst []byte) int {
-	out := enc.Append(dst[:0:len(dst)], in)
+// zstdCompress compresses a block, in which plane is the number of elements if
+// their bytes are shuffled, and 0 if not. The first byte of all elements comes
+// first then, next the second byte of all, and so on. These planes differ widely:
+// the last bytes of a mantissa are noise, and exponents hardly vary. So each gets
+// zstd blocks of its own.
+func zstdCompress(enc *zstdenc.Encoder, in, dst []byte, plane int) (int, error) {
+	const (
+		largest  = 128 << 10 // the encoder ends a block here in any case
+		smallest = 1 << 10   // a block costs a header and a Huffman table
+	)
+	out := dst[:0:len(dst)]
+	if plane < smallest || plane >= len(in) || plane%largest == 0 {
+		out = enc.Append(out, in)
+	} else {
+		var err error
+		if out, err = enc.AppendParts(out, in, plane); err != nil {
+			return 0, fmt.Errorf("blosc: zstd: %w", err)
+		}
+	}
 	if len(out) > len(dst) {
-		return 0 // dstSize_tooSmall
+		return 0, nil // dstSize_tooSmall
 	}
 	if len(out) > 0 && &out[0] != &dst[0] {
 		copy(dst, out)
 	}
-	return len(out)
+	return len(out), nil
 }
 
 var zstdDec struct {

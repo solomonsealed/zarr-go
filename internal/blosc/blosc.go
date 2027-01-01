@@ -476,7 +476,11 @@ func (c *cctx) compressSplit(in, dst []byte, split bool) (int, error) {
 	case codeZlib:
 		return zlibCompress(in, dst, ZlibLevel(c.clevel))
 	case codeZstd:
-		return zstdCompress(c.zstd, in, dst), nil
+		plane := 0
+		if c.flags&flagShuffle != 0 && c.typesize > 1 {
+			plane = len(in) / c.typesize
+		}
+		return zstdCompress(c.zstd, in, dst, plane)
 	}
 	return 0, fmt.Errorf("blosc: unknown compressor code %d", c.code)
 }
