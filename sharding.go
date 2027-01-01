@@ -255,12 +255,20 @@ func (s *shardingCodec) assemble(ctx context.Context, grid []uint64, chunks [][]
 	n := len(chunks)
 	index := make([]byte, 16*n)
 	idxSize := int(s.indexSize(grid))
-	pos := 0
-	if s.indexAtStart {
-		pos = idxSize
+	if !slices.Contains(present, true) {
+		return nil, nil
 	}
-	var body []byte
-	any := false
+	size := idxSize
+	for i, c := range chunks {
+		if present[i] {
+			size += len(c)
+		}
+	}
+	// The size is known, so the shard is allocated once.
+	shard := make([]byte, 0, size)
+	if s.indexAtStart {
+		shard = shard[:idxSize]
+	}
 	strides := stridesOf(grid)
 	for _, coords := range mortonOrder(grid) {
 		var i uint64
@@ -272,23 +280,19 @@ func (s *shardingCodec) assemble(ctx context.Context, grid []uint64, chunks [][]
 			binary.LittleEndian.PutUint64(index[16*i+8:], math.MaxUint64)
 			continue
 		}
-		any = true
-		binary.LittleEndian.PutUint64(index[16*i:], uint64(pos))
+		binary.LittleEndian.PutUint64(index[16*i:], uint64(len(shard)))
 		binary.LittleEndian.PutUint64(index[16*i+8:], uint64(len(chunks[i])))
-		body = append(body, chunks[i]...)
-		pos += len(chunks[i])
-	}
-	if !any {
-		return nil, nil
+		shard = append(shard, chunks[i]...)
 	}
 	encIndex, err := s.encodeIndex(ctx, grid, index)
 	if err != nil {
 		return nil, err
 	}
 	if s.indexAtStart {
-		return append(encIndex, body...), nil
+		copy(shard, encIndex)
+		return shard, nil
 	}
-	return append(body, encIndex...), nil
+	return append(shard, encIndex...), nil
 }
 
 // emptyShard returns a shard without inner chunks: an index that marks each
