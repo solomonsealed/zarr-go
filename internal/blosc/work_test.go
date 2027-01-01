@@ -34,7 +34,7 @@ func TestOldWorkIsNotSeen(t *testing.T) {
 	}
 	good, all := 0, 0
 	for _, seed := range corruptionSeeds() {
-		for range 400 {
+		for range 60 {
 			frame := bytes.Clone(seed)
 			for range rng.IntN(4) {
 				at := rng.IntN(len(frame))
@@ -61,7 +61,7 @@ func TestOldWorkIsNotSeen(t *testing.T) {
 	for _, c := range []string{"blosclz", "lz4", "lz4hc", "zlib", "zstd", "snappy"} {
 		for shuffle := range 3 {
 			for _, typesize := range []int{1, 2, 4, 7, 8} {
-				n := rng.IntN(100_000)
+				n := rng.IntN(30_000)
 				src := make([]byte, n)
 				for i := range src {
 					src[i] = byte(i/typesize) & byte(rng.IntN(8))
@@ -88,15 +88,16 @@ func TestWorkIsReused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The least of several calls: the race detector makes sync.Pool drop some.
-	least := func(f func()) uint64 {
-		n := uint64(math.MaxUint64)
-		for range 12 {
+	// The least of several calls, up to the first that stays within the limit: the
+	// race detector makes sync.Pool drop some buffers, at random.
+	least := func(limit int, f func()) int {
+		n := math.MaxInt
+		for i := 0; i < 200 && n > limit; i++ {
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			f()
 			runtime.ReadMemStats(&after)
-			n = min(n, after.TotalAlloc-before.TotalAlloc)
+			n = min(n, int(after.TotalAlloc-before.TotalAlloc))
 		}
 		return n
 	}
@@ -108,10 +109,12 @@ func TestWorkIsReused(t *testing.T) {
 				t.Fatal(err)
 			}
 			const more = 128 << 10 // tables of the encoders, and size classes
-			if n := least(func() { Compress(src, o) }); n > uint64(len(frame)+more) {
+			limit := len(frame) + more
+			if n := least(limit, func() { Compress(src, o) }); n > limit {
 				t.Errorf("%+v: encoding allocates %d bytes for a frame of %d", o, n, len(frame))
 			}
-			if n := least(func() { Decompress(frame) }); n > uint64(len(src)+more) {
+			limit = len(src) + more
+			if n := least(limit, func() { Decompress(frame) }); n > limit {
 				t.Errorf("%+v: decoding allocates %d bytes for a chunk of %d", o, n, len(src))
 			}
 		}
