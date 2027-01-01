@@ -139,8 +139,9 @@ codec with unknown encoded size.
 the inner chunks a selection needs, coalescing nearby ones into one request
 as zarr-python does. Writes decode and re-encode only the inner chunks they
 touch, copy the others' bytes, and lay the shard out in zarr-python's Morton
-order. Nested sharding, `index_location: "start"` and any fixed-size index
-codecs work.
+order. One read or write decodes or encodes up to `Options.Concurrency` inner
+chunks at once. Nested sharding, `index_location: "start"` and any fixed-size
+index codecs work.
 
 **Selections.** Every zarr-python selection kind, for reading and writing:
 
