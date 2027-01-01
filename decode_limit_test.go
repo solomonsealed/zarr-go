@@ -113,7 +113,7 @@ func TestZstdLimitWithoutContentSize(t *testing.T) {
 	if err := h.Decode(in.Bytes()); err != nil || h.HasFCS {
 		t.Fatalf("expected streaming frame: %v, %v", h, err)
 	}
-	if n, err := zstdCapacity(in.Bytes(), math.MaxInt32); err != nil || n > 1<<20 {
+	if n, _, err := zstdCapacity(in.Bytes(), math.MaxInt32); err != nil || n > 1<<20 {
 		t.Fatalf("initial reservation %d bytes, %v", n, err)
 	}
 	got, err := unzstdAtMost(in.Bytes(), len(data))
@@ -133,19 +133,71 @@ func TestZstdLimitWithoutContentSize(t *testing.T) {
 	}
 }
 
+// A chunk of many frames allocates about what it decodes to. Making room for
+// one frame at a time copied all output before it for each: 128 times the
+// chunk for 256 frames (#134).
+func TestZstdManyFrames(t *testing.T) {
+	const size, frames = 64 << 10, 256
+	declared, err := zstdBytes(make([]byte, size), 3, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole, err := zstdBytes(make([]byte, size*frames), 3, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A run of 64 KiB of zeros in a frame that does not declare its size.
+	undeclared := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0x38, 3, 0, 8, 0}
+	for _, c := range []struct {
+		name  string
+		in    []byte
+		max   int
+		times float64 // how much may be allocated for each byte decoded
+	}{
+		{"one frame", whole, size * frames, 1},
+		{"many frames", bytes.Repeat(declared, frames), size * frames, 1},
+		{"many frames, no limit", bytes.Repeat(declared, frames), -1, 1},
+		// These take the room for the frames after them.
+		{"sizes missing, no limit", append(bytes.Repeat(undeclared, frames/2), bytes.Repeat(declared, frames/2)...), -1, 6},
+	} {
+		var out []byte
+		var err error
+		n := allocated(func() { out, err = unzstdAtMost(c.in, c.max) })
+		if err != nil || len(out) != size*frames {
+			t.Fatalf("%s: %d bytes, %v", c.name, len(out), err)
+		}
+		if most := uint64(c.times*size*frames) + 1<<20; n > most {
+			t.Errorf("%s: allocated %d KiB for a chunk of %d KiB, want at most %d", c.name, n>>10, len(out)>>10, most>>10)
+		}
+	}
+}
+
 func TestZstdBlockBounds(t *testing.T) {
 	// No declared size, 1 KiB window, then a final RLE block of
 	// 1025 bytes or a reserved block type. Only inspect the headers.
 	for _, block := range [][]byte{{11, 32, 0, 0}, {7, 0, 0}} {
 		frame := append([]byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0}, block...)
-		if _, err := zstdCapacity(frame, math.MaxInt); err == nil {
+		if _, _, err := zstdCapacity(frame, math.MaxInt); err == nil {
 			t.Fatalf("accepted invalid block %x", block)
 		}
 	}
 	// A caller's generous limit cannot raise the decoder's 16 GiB ceiling.
 	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0}
-	if _, err := zstdCapacity(frame, math.MaxInt); err == nil {
+	if _, _, err := zstdCapacity(frame, math.MaxInt); err == nil {
 		t.Fatal("accepted frame beyond decoder ceiling")
+	}
+	// 2 GiB in blocks of 128 KiB are within it. A slice of a 32-bit platform
+	// cannot hold them.
+	frame = binary.LittleEndian.AppendUint32([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x80, 0x38}, 1<<31)
+	frame = append(frame, bytes.Repeat([]byte{2, 0, 16, 0}, 1<<14)...)
+	frame[len(frame)-4] = 3 // the last block
+	n, _, err := zstdCapacity(frame, -1)
+	if math.MaxInt == math.MaxInt32 {
+		if !errors.Is(err, ErrChunkTooLarge) {
+			t.Errorf("a frame of 2 GiB: %v, want ErrChunkTooLarge", err)
+		}
+	} else if err != nil || uint64(n) != 1<<31 {
+		t.Errorf("a frame of 2 GiB: %d bytes, %v", n, err)
 	}
 }
 

@@ -115,10 +115,10 @@ func canonicalName(name string) string {
 // floatFormat returns the conversion rules of a narrow float type (or of
 // the components of a narrow complex type); nil for float32/float64.
 func (d DataType) floatFormat() *floatFormat {
-	switch d.Kind {
-	case KindFloat:
+	switch {
+	case d.Kind == KindFloat && d.Size < 4:
 		return floatFormats[d.Name]
-	case KindComplex:
+	case d.Kind == KindComplex && d.Size < 8:
 		return floatFormats[strings.TrimPrefix(d.Name, "complex_")]
 	}
 	return nil

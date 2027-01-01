@@ -2,14 +2,17 @@ package zarr
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
 	"slices"
 	"sort"
+	"sync"
 )
 
 // shardingCodec implements the sharding_indexed array-to-bytes codec: a
@@ -150,6 +153,31 @@ func (ix shardIndex) entry(i uint64) (off, n uint64, ok bool) {
 	return off, n, !(off == math.MaxUint64 && n == math.MaxUint64)
 }
 
+// innerNeed is an inner chunk to read: the bytes [off, off+n) of the shard.
+type innerNeed struct {
+	proj   projection
+	off, n uint64
+}
+
+// locate returns the inner chunks of tasks that ix has.
+func (ix shardIndex) locate(tasks []innerTask) ([]innerNeed, error) {
+	if ix == nil {
+		return nil, nil
+	}
+	var needs []innerNeed
+	for _, t := range tasks {
+		off, n, ok := ix.entry(t.linear)
+		if !ok {
+			continue
+		}
+		if off > math.MaxInt64 || n > math.MaxInt64-off {
+			return nil, fmt.Errorf("zarr: shard index entry out of range")
+		}
+		needs = append(needs, innerNeed{t.proj, off, n})
+	}
+	return needs, nil
+}
+
 func (s *shardingCodec) decodeIndex(ctx context.Context, raw []byte, grid []uint64) (shardIndex, error) {
 	a, err := s.indexPipe.view(ctx, raw, s.indexSpec(grid))
 	if err != nil {
@@ -173,10 +201,14 @@ func (s *shardingCodec) indexRange(grid []uint64) ByteRange {
 
 // Decode decodes a complete shard.
 func (s *shardingCodec) Decode(ctx context.Context, in []byte, spec ChunkSpec) (*NDArray, error) {
+	return s.decode(ctx, in, spec, nil)
+}
+
+func (s *shardingCodec) decode(ctx context.Context, in []byte, spec ChunkSpec, coding limiter) (*NDArray, error) {
 	out := newFilled(spec.Shape, spec.DataType, spec.fill())
 	all := fullProjection(spec.Shape)
 	src := bytesSource(in)
-	if err := s.readPartial(ctx, src, spec, all, out, stridesOf(spec.Shape), 1); err != nil {
+	if err := s.readPartial(ctx, src, spec, all, out, stridesOf(spec.Shape), 1, coding, nil); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -185,6 +217,10 @@ func (s *shardingCodec) Decode(ctx context.Context, in []byte, spec ChunkSpec) (
 // Encode writes a complete shard. Inner chunks that hold only the fill
 // value are omitted unless writeEmpty is set.
 func (s *shardingCodec) Encode(ctx context.Context, a *NDArray, spec ChunkSpec) ([]byte, error) {
+	return s.encode(ctx, a, spec, nil)
+}
+
+func (s *shardingCodec) encode(ctx context.Context, a *NDArray, spec ChunkSpec, coding limiter) ([]byte, error) {
 	grid, err := s.gridShape(spec.Shape)
 	if err != nil {
 		return nil, err
@@ -192,27 +228,23 @@ func (s *shardingCodec) Encode(ctx context.Context, a *NDArray, spec ChunkSpec) 
 	chunks := make([][]byte, numElements(grid))
 	present := make([]bool, len(chunks))
 	innerSpec := spec.withShape(s.inner)
-	var firstErr error
-	forEachIndex(grid, func(i uint64, coords []uint64) bool {
+	strides := stridesOf(grid)
+	err = coding.each(ctx, len(chunks), func(i int) error {
 		inner := newFilled(s.inner, spec.DataType, spec.fill())
-		lo := make([]uint64, len(coords))
-		for d := range coords {
-			lo[d] = coords[d] * s.inner[d]
+		lo := make([]uint64, len(grid))
+		for d := range grid {
+			lo[d] = uint64(i) / strides[d] % grid[d] * s.inner[d]
 		}
-		copyBox(inner, make([]uint64, len(coords)), a, lo, s.inner)
+		copyBox(inner, make([]uint64, len(grid)), a, lo, s.inner)
 		if !s.writeEmpty && spec.isFill(inner) {
-			return true
+			return nil
 		}
 		enc, err := s.innerPipe.encode(ctx, inner, innerSpec)
-		if err != nil {
-			firstErr = err
-			return false
-		}
 		chunks[i], present[i] = enc, true
-		return true
+		return err
 	})
-	if firstErr != nil {
-		return nil, firstErr
+	if err != nil {
+		return nil, err
 	}
 	return s.assemble(ctx, grid, chunks, present)
 }
@@ -390,18 +422,30 @@ func subSource(src byteSource, off, n int64) byteSource {
 	}
 }
 
-// readPartial copies the projected part of a shard into out, reading only
-// the index and the inner chunks the projection touches. out is
-// pre-filled with the fill value.
-func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec ChunkSpec, proj projection, out *NDArray, outStrides []uint64, concurrency int) error {
-	grid, err := s.gridShape(spec.Shape)
-	if err != nil {
-		return err
+// errChanged means that a stored value is not the one it was.
+var errChanged = errors.New("zarr: the value was changed")
+
+// ofVersion returns src for reads of a value in the given version. They fail
+// with errChanged if it is of another one now, or gone.
+func (src byteSource) ofVersion(version string) byteSource {
+	return func(ctx context.Context, r ByteRange) ([]byte, bool, error) {
+		ctx, info := expectReport(ctx)
+		data, ok, err := src(ctx, r)
+		if err == nil && (!ok || info().Version != version) {
+			err = errChanged
+		}
+		return data, ok, err
 	}
-	type innerTask struct {
-		linear uint64
-		proj   projection
-	}
+}
+
+// innerTask is the part of a projection that falls in one inner chunk.
+type innerTask struct {
+	linear uint64 // the inner chunk's position in the shard's grid
+	proj   projection
+}
+
+// innerTasks splits a projection onto a shard by inner chunk.
+func (s *shardingCodec) innerTasks(grid []uint64, proj projection) []innerTask {
 	var tasks []innerTask
 	strides := stridesOf(grid)
 	proj.split(s.inner, func(coords []uint64, p projection) bool {
@@ -412,6 +456,20 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 		tasks = append(tasks, innerTask{i, p})
 		return true
 	})
+	return tasks
+}
+
+// readPartial copies the projected part of a shard into out, reading only
+// the index and the inner chunks the projection touches. out is
+// pre-filled with the fill value. It makes up to concurrency requests at once
+// and decodes as many inner chunks at once as coding allows. kept is where the
+// shard's index may be from an earlier read, and where it is put.
+func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec ChunkSpec, proj projection, out *NDArray, outStrides []uint64, concurrency int, coding limiter, kept *indexSlot) error {
+	grid, err := s.gridShape(spec.Shape)
+	if err != nil {
+		return err
+	}
+	tasks := s.innerTasks(grid, proj)
 	if len(tasks) == 0 {
 		return nil
 	}
@@ -421,33 +479,42 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 		if err != nil || !ok {
 			return err
 		}
-		src = bytesSource(data)
+		src, kept = bytesSource(data), nil
 	}
-	raw, ok, err := src(ctx, s.indexRange(grid))
+	ix, version := kept.get()
+	// Only a request shows whether the kept index still is the shard's.
+	if needs, err := ix.locate(tasks); err == nil && len(needs) > 0 {
+		err := s.readInner(ctx, src.ofVersion(version), needs, spec, out, outStrides, concurrency, coding)
+		if err == nil {
+			return nil
+		}
+		kept.put(nil, "")
+		if !errors.Is(err, errChanged) && !errors.Is(err, ErrOutOfRange) {
+			return err // not because the index is an old one
+		}
+		// Parts of the old shard may be in out already.
+		fillProjected(out, outStrides, spec.Shape, proj, spec.fill())
+	}
+	reportCtx, info := expectReport(ctx)
+	raw, ok, err := src(reportCtx, s.indexRange(grid))
 	if err != nil || !ok {
 		return err
 	}
-	ix, err := s.decodeIndex(ctx, raw, grid)
+	if ix, err = s.decodeIndex(ctx, raw, grid); err != nil {
+		return err
+	}
+	kept.put(ix, info().Version)
+	needs, err := ix.locate(tasks)
 	if err != nil {
 		return err
 	}
+	return s.readInner(ctx, src, needs, spec, out, outStrides, concurrency, coding)
+}
+
+// readInner copies the needed parts of a shard's inner chunks into out.
+func (s *shardingCodec) readInner(ctx context.Context, src byteSource, needs []innerNeed, spec ChunkSpec, out *NDArray, outStrides []uint64, concurrency int, coding limiter) error {
 	innerSpec := spec.withShape(s.inner)
 	nested := s.innerPipe.sharding()
-	type need struct {
-		proj   projection
-		off, n uint64
-	}
-	var needs []need
-	for _, t := range tasks {
-		off, n, ok := ix.entry(t.linear)
-		if !ok {
-			continue
-		}
-		if off > math.MaxInt64 || n > math.MaxInt64-off {
-			return fmt.Errorf("zarr: shard index entry out of range")
-		}
-		needs = append(needs, need{t.proj, off, n})
-	}
 	p := newPool(ctx, concurrency)
 	decode := func(ctx context.Context, data []byte, proj projection) error {
 		c, err := s.innerPipe.view(ctx, data, innerSpec)
@@ -460,7 +527,7 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 	if nested != nil {
 		for _, nd := range needs {
 			if !p.do(func() error {
-				return nested.readPartial(p.ctx, subSource(src, int64(nd.off), int64(nd.n)), innerSpec, nd.proj, out, outStrides, 1)
+				return nested.readPartial(p.ctx, subSource(src, int64(nd.off), int64(nd.n)), innerSpec, nd.proj, out, outStrides, 1, coding, nil)
 			}) {
 				break
 			}
@@ -486,12 +553,10 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 			if uint64(len(data)) != end-start {
 				return fmt.Errorf("zarr: inner chunk range [%d, %d) outside the shard", start, end)
 			}
-			for _, nd := range group {
-				if err := decode(p.ctx, data[nd.off-start:nd.off-start+nd.n], nd.proj); err != nil {
-					return err
-				}
-			}
-			return nil
+			return coding.each(p.ctx, len(group), func(k int) error {
+				nd := group[k]
+				return decode(p.ctx, data[nd.off-start:nd.off-start+nd.n], nd.proj)
+			})
 		}) {
 			break
 		}
@@ -500,15 +565,95 @@ func (s *shardingCodec) readPartial(ctx context.Context, src byteSource, spec Ch
 	return p.wait()
 }
 
+// indexCache keeps the indexes of the shards read last, each with the version
+// of the shard it is from.
+type indexCache struct {
+	limit int // bytes
+
+	mu    sync.Mutex
+	size  int
+	items map[string]*list.Element // by the shard's coordinates
+	order list.List                // of *indexItem, the one used last first
+}
+
+type indexItem struct {
+	shard, version string
+	index          shardIndex
+}
+
+// size is about how much memory the item takes.
+func (x *indexItem) size() int { return 8*len(x.index) + len(x.shard) + len(x.version) + 200 }
+
+// indexSlot is the place of one shard's index in a cache. A nil slot is
+// always empty.
+type indexSlot struct {
+	cache *indexCache
+	shard string
+}
+
+func (c *indexCache) of(coords []uint64) *indexSlot {
+	if c == nil {
+		return nil
+	}
+	return &indexSlot{c, fmt.Sprint(coords)}
+}
+
+func (s *indexSlot) get() (ix shardIndex, version string) {
+	if s == nil {
+		return nil, ""
+	}
+	c := s.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.items[s.shard]
+	if !ok {
+		return nil, ""
+	}
+	c.order.MoveToFront(e)
+	x := e.Value.(*indexItem)
+	return x.index, x.version
+}
+
+// put keeps ix in place of the shard's index so far, or none if its version is
+// not known. It makes room by dropping the indexes not used for longest.
+func (s *indexSlot) put(ix shardIndex, version string) {
+	if s == nil {
+		return
+	}
+	c := s.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	drop := func(e *list.Element) {
+		x := c.order.Remove(e).(*indexItem)
+		delete(c.items, x.shard)
+		c.size -= x.size()
+	}
+	if e, ok := c.items[s.shard]; ok {
+		drop(e)
+	}
+	x := &indexItem{shard: s.shard, version: version, index: ix}
+	if version == "" || x.size() > c.limit {
+		return
+	}
+	for c.size+x.size() > c.limit {
+		drop(c.order.Back())
+	}
+	if c.items == nil {
+		c.items = map[string]*list.Element{}
+	}
+	c.items[s.shard] = c.order.PushFront(x)
+	c.size += x.size()
+}
+
 // ---------------------------------------------------------------------------
 // Partial writes
 
 // writePartial applies a write to a shard: inner chunks the projection
 // touches are merged (decoding existing data only when partly covered) and
-// re-encoded; all others keep their encoded bytes. existing is the current
-// shard (nil if absent). It returns the new shard, or nil if it holds no
-// inner chunks.
-func (s *shardingCodec) writePartial(ctx context.Context, existing []byte, spec ChunkSpec, proj projection, data *NDArray, dataStrides []uint64) ([]byte, error) {
+// re-encoded, as many at once as coding allows; all others keep their encoded
+// bytes. existing is the current shard (nil if absent). It returns the new
+// shard, or nil if it holds no inner chunks.
+func (s *shardingCodec) writePartial(ctx context.Context, existing []byte, spec ChunkSpec, proj projection, data *NDArray, dataStrides []uint64, coding limiter) ([]byte, error) {
 	grid, err := s.gridShape(spec.Shape)
 	if err != nil {
 		return nil, err
@@ -538,35 +683,27 @@ func (s *shardingCodec) writePartial(ctx context.Context, existing []byte, spec 
 	}
 	innerSpec := spec.withShape(s.inner)
 	fill := spec.fill()
-	var firstErr error
-	strides := stridesOf(grid)
-	proj.split(s.inner, func(coords []uint64, p projection) bool {
-		var i uint64
-		for d, x := range coords {
-			i += x * strides[d]
-		}
+	tasks := s.innerTasks(grid, proj)
+	err = coding.each(ctx, len(tasks), func(k int) error {
+		i, p := tasks[k].linear, tasks[k].proj
 		var c *NDArray
+		var err error
 		if p.covers(s.inner) || !present[i] {
 			c = newFilled(s.inner, spec.DataType, fill)
 		} else if c, err = s.innerPipe.decode(ctx, chunks[i], innerSpec); err != nil {
-			firstErr = fmt.Errorf("zarr: decoding inner chunk: %w", err)
-			return false
+			return fmt.Errorf("zarr: decoding inner chunk: %w", err)
 		}
 		scatter(c, data, dataStrides, p)
 		if !s.writeEmpty && innerSpec.isFill(c) {
 			chunks[i], present[i] = nil, false
-			return true
+			return nil
 		}
-		enc, err := s.innerPipe.encode(ctx, c, innerSpec)
-		if err != nil {
-			firstErr = err
-			return false
-		}
-		chunks[i], present[i] = enc, true
-		return true
+		chunks[i], err = s.innerPipe.encode(ctx, c, innerSpec)
+		present[i] = true
+		return err
 	})
-	if firstErr != nil {
-		return nil, firstErr
+	if err != nil {
+		return nil, err
 	}
 	return s.assemble(ctx, grid, chunks, present)
 }

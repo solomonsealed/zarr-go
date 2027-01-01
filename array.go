@@ -7,6 +7,7 @@ import (
 	"iter"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // Options tunes array access.
@@ -19,10 +20,9 @@ type Options struct {
 	MaxVlenChunkBytes int
 	// Concurrency bounds the store calls each read or write has in
 	// progress at once, those reading parts of shards included, and those
-	// of a call that opens, lists, creates or overwrites nodes. Zero means
-	// 16. Decoding is not counted: a read decodes up to Concurrency chunks
-	// at once, or up to Concurrency inner chunks of each of up to
-	// Concurrency shards.
+	// of a call that opens, lists, creates or overwrites nodes. It also
+	// bounds the chunks a read or write decodes or encodes at once: in a
+	// sharded array, the inner chunks of all shards together. Zero means 16.
 	Concurrency int
 	// WriteEmptyChunks stores chunks that hold only the fill value instead
 	// of deleting them (zarr-python's write_empty_chunks).
@@ -31,6 +31,17 @@ type Options struct {
 	// bytes before allocating its fill value. Zero allows any supported
 	// type. This does not limit variable-length values or whole chunks.
 	MaxElementBytes int
+	// ShardIndexCacheBytes is how much memory the array may use to keep the
+	// indexes of the shards it read last: 16 bytes for each inner chunk of a
+	// shard. The next read of a part of such a shard takes one request
+	// instead of two. Zero keeps none.
+	//
+	// This needs a store that reports versions (see ReportValue), as those of
+	// httpstore do if the server sends strong ETags, and has no effect with
+	// others. An index is only used together with inner chunks of the same
+	// version of the shard. If the shard was rewritten or deleted, by this
+	// program or another, the read finds out and reads the new index.
+	ShardIndexCacheBytes int
 }
 
 // Array is a Zarr array (format 2 or 3). It is safe for concurrent use,
@@ -49,6 +60,7 @@ type Array struct {
 	// noWrites, if set, is why the chunks cannot be written: their keys,
 	// in the store, are not all distinct.
 	noWrites error
+	indexes  *indexCache // nil without Options.ShardIndexCacheBytes
 
 	// For arrays opened from a store.
 	store Store
@@ -80,6 +92,9 @@ func NewArrayFromMetadata(meta *Metadata, src ChunkSource, opts *Options) (*Arra
 		}
 		a.maxElementBytes = opts.MaxElementBytes
 		a.writeEmpty = opts.WriteEmptyChunks
+		if opts.ShardIndexCacheBytes > 0 {
+			a.indexes = &indexCache{limit: opts.ShardIndexCacheBytes}
+		}
 	}
 	var err error
 	if a.pipe, a.elem, err = chunkPipeline(meta); err != nil {
@@ -405,7 +420,7 @@ func (a *Array) ReadChunk(ctx context.Context, coords []uint64) (*NDArray, error
 			c = newFilled(spec.Shape, a.meta.DataType, a.meta.fill)
 			return nil
 		}
-		if c, err = a.pipe.decode(p.ctx, data, spec); err != nil {
+		if c, err = a.pipe.decodeChunk(p.ctx, data, spec, false, a.newLimiter()); err != nil {
 			return fmt.Errorf("zarr: decoding chunk %v: %w", coords, err)
 		}
 		return nil
@@ -421,15 +436,15 @@ func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *N
 	p := newPool(ctx, a.concurrency)
 	sc := a.pipe.sharding()
 	// The pools of a shard's read nest in this one, so their store calls
-	// share one limit.
-	io := make(limiter, max(a.concurrency, 1))
+	// share one limit, and so do the inner chunks they decode.
+	io, coding := a.newLimiter(), a.newLimiter()
 	for t := range tasks {
 		if !p.do(func() error {
 			_, spec := a.chunkSpec(t.coords)
 			if sc != nil {
 				// Separate pool inside: waiting on the outer one from a
 				// task could deadlock.
-				if err := sc.readPartial(p.ctx, io.source(a.chunkBytes(t.coords)), spec, t.proj, out, outStrides, a.concurrency); err != nil {
+				if err := sc.readPartial(p.ctx, io.source(a.chunkBytes(t.coords)), spec, t.proj, out, outStrides, a.concurrency, coding, a.indexes.of(t.coords)); err != nil {
 					return fmt.Errorf("zarr: reading shard %v: %w", t.coords, err)
 				}
 				return nil
@@ -438,7 +453,7 @@ func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *N
 			if err != nil || !ok {
 				return err
 			}
-			c, err := a.pipe.view(p.ctx, data, spec)
+			c, err := a.pipe.decodeChunk(p.ctx, data, spec, true, coding)
 			if err != nil {
 				return fmt.Errorf("zarr: decoding chunk %v: %w", t.coords, err)
 			}
@@ -711,13 +726,7 @@ func (p *pool) do(task func() error) bool {
 
 func (p *pool) work() {
 	defer p.wg.Done()
-	// A panic here would take down the whole program (in a Worker: the
-	// isolate serving every in-flight request).
-	defer func() {
-		if r := recover(); r != nil {
-			p.fail(fmt.Errorf("zarr: panic while processing a chunk: %v", r))
-		}
-	}()
+	defer catch(p.fail)
 	for task := range p.tasks {
 		if p.ctx.Err() != nil {
 			return
@@ -726,6 +735,15 @@ func (p *pool) work() {
 			p.fail(err)
 			return
 		}
+	}
+}
+
+// catch, when deferred, turns a panic into an error for fail. In a goroutine
+// it would take down the whole program (in a Worker: the isolate serving every
+// in-flight request).
+func catch(fail func(error)) {
+	if r := recover(); r != nil {
+		fail(fmt.Errorf("zarr: panic while processing a chunk: %v", r))
 	}
 }
 
@@ -748,20 +766,89 @@ func (p *pool) wait() error {
 	return p.err
 }
 
-// limiter bounds the store calls in progress across nested pools. A call
-// holds it only while the store works, never while waiting on a pool, so
-// nested pools cannot deadlock on it.
+// limiter bounds how much work of one kind is in progress across nested
+// pools: store calls, or the coding of inner chunks. Whoever holds a place in
+// it works, and never waits for a pool or for another place, so nested pools
+// cannot deadlock on it.
 type limiter chan struct{}
+
+func (a *Array) newLimiter() limiter { return make(limiter, max(a.concurrency, 1)) }
+
+// take waits for a place, which the caller has to give back.
+func (l limiter) take(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l limiter) giveBack() { <-l }
 
 // source returns src, waiting for the limiter before each call.
 func (l limiter) source(src byteSource) byteSource {
 	return func(ctx context.Context, r ByteRange) ([]byte, bool, error) {
-		select {
-		case l <- struct{}{}:
-		case <-ctx.Done():
-			return nil, false, ctx.Err()
+		if err := l.take(ctx); err != nil {
+			return nil, false, err
 		}
-		defer func() { <-l }()
+		defer l.giveBack()
 		return src(ctx, r)
 	}
+}
+
+// each does what a loop over the tasks 0 to n-1 does, in this goroutine and in
+// as many others as find a place in l (none if l is nil). The error it returns
+// is the one at which the loop would stop: tasks start in order, and none
+// starts after a failure.
+func (l limiter) each(ctx context.Context, n int, task func(i int) error) error {
+	if l == nil {
+		l = make(limiter, 1)
+	}
+	if err := l.take(ctx); err != nil {
+		return err
+	}
+	var (
+		started atomic.Int64
+		others  sync.WaitGroup
+		mu      sync.Mutex
+		first   = n // the first task that failed, and its error
+		failed  error
+		work    func()
+	)
+	work = func() {
+		defer l.giveBack()
+		i := 0
+		fail := func(err error) {
+			started.Store(int64(n))
+			mu.Lock()
+			defer mu.Unlock()
+			if i < first {
+				first, failed = i, err
+			}
+		}
+		defer catch(fail)
+		for ctx.Err() == nil {
+			if i = int(started.Add(1)) - 1; i >= n {
+				return
+			}
+			if i < n-1 {
+				select {
+				case l <- struct{}{}:
+					others.Go(work)
+				default: // the limit is reached
+				}
+			}
+			if err := task(i); err != nil {
+				fail(err)
+				return
+			}
+		}
+	}
+	work()
+	others.Wait()
+	if failed == nil {
+		return ctx.Err()
+	}
+	return failed
 }
