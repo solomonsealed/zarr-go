@@ -36,9 +36,14 @@ type S3Config struct {
 	Region string
 	// Endpoint overrides the AWS endpoint, e.g.
 	// "https://<account>.r2.cloudflarestorage.com" or
-	// "http://localhost:9000". Custom endpoints are addressed path-style.
+	// "http://localhost:9000". Custom endpoints are addressed path-style,
+	// unless the host name starts with the bucket's name and a dot: the
+	// bucket is then taken to be part of it ("https://bucket.s3.example.com").
+	// ForcePathStyle prevents that.
 	Endpoint string
-	// ForcePathStyle addresses AWS buckets as s3.<region>.amazonaws.com/<bucket>.
+	// ForcePathStyle addresses buckets path-style, as
+	// s3.<region>.amazonaws.com/<bucket>. Buckets on AWS with a dot in their
+	// name always are, since no certificate covers their host names.
 	ForcePathStyle bool
 	// Anonymous sends unsigned requests (public buckets); so does an empty
 	// AccessKeyID.
@@ -52,17 +57,19 @@ type S3Config struct {
 // requests with AWS Signature Version 4. It can read (with ranged
 // requests), write, delete and list.
 type S3 struct {
-	cfg    S3Config
-	client *http.Client
-	now    func() time.Time
+	cfg      S3Config
+	client   *http.Client
+	now      func() time.Time
+	partSize int64         // see readValue
+	slots    chan struct{} // for requests for parts
 }
 
-// NewS3 returns a store for cfg; a nil client means http.DefaultClient.
+// NewS3 returns a store for cfg; a nil client means the same as for New.
 func NewS3(cfg S3Config, client *http.Client) *S3 {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &S3{cfg: cfg, client: client, now: time.Now}
+	return &S3{cfg: cfg, client: client, now: time.Now, partSize: partSize, slots: make(chan struct{}, partsAtOnce)}
 }
 
 type s3Request struct {
@@ -108,12 +115,14 @@ func (s *S3) target(key string) (base, host, path string, err error) {
 			return "", "", "", fmt.Errorf("httpstore: invalid S3 endpoint %q: %w", s.cfg.Endpoint, err)
 		}
 		basePath := strings.TrimRight(u.Path, "/")
-		if !strings.HasPrefix(u.Host, s.cfg.Bucket+".") {
+		if s.cfg.ForcePathStyle || !strings.HasPrefix(u.Host, s.cfg.Bucket+".") {
 			basePath += "/" + s.cfg.Bucket
 		}
 		return u.Scheme + "://" + u.Host, u.Host, s3EscapePath(basePath + "/" + key), nil
 	}
-	if s.cfg.ForcePathStyle {
+	// The certificates of S3 cover one label below the regional host. The AWS
+	// SDKs address a bucket with a dot in its name path-style, too.
+	if s.cfg.ForcePathStyle || strings.Contains(s.cfg.Bucket, ".") {
 		host = "s3." + s.region() + ".amazonaws.com"
 		return "https://" + host, host, s3EscapePath("/" + s.cfg.Bucket + "/" + key), nil
 	}
@@ -201,14 +210,14 @@ func hmacSHA256(key []byte, data string) []byte {
 	return h.Sum(nil)
 }
 
-func (s *S3) do(ctx context.Context, r *s3Request) (int, http.Header, []byte, error) {
+func (s *S3) send(ctx context.Context, r *s3Request) (*http.Response, error) {
 	var body io.Reader
 	if r.body != nil {
 		body = bytes.NewReader(r.body)
 	}
 	req, err := http.NewRequestWithContext(ctx, r.method, r.url, body)
 	if err != nil {
-		return 0, nil, nil, err
+		return nil, err
 	}
 	for k, v := range r.header {
 		req.Header.Set(k, v)
@@ -216,7 +225,11 @@ func (s *S3) do(ctx context.Context, r *s3Request) (int, http.Header, []byte, er
 	if r.body != nil {
 		req.ContentLength = int64(len(r.body))
 	}
-	resp, err := s.client.Do(req)
+	return do(s.client, req)
+}
+
+func (s *S3) do(ctx context.Context, r *s3Request) (int, http.Header, []byte, error) {
+	resp, err := s.send(ctx, r)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -233,7 +246,8 @@ func s3Error(op, key string, status int, body []byte) error {
 	return fmt.Errorf("httpstore: S3 %s %s: status %d: %s", op, key, status, msg)
 }
 
-func (s *S3) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+// ask requests r of key, of the version with the given ETag if there is one.
+func (s *S3) ask(ctx context.Context, key string, r zarr.ByteRange, etag string) (*http.Response, error) {
 	h := map[string]string{}
 	switch {
 	case r.IsFull():
@@ -244,14 +258,40 @@ func (s *S3) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, boo
 	default:
 		h["range"] = "bytes=" + strconv.FormatInt(r.Offset, 10) + "-" + strconv.FormatInt(r.Offset+r.Length-1, 10)
 	}
+	if etag != "" {
+		h["if-match"] = etag
+	}
 	req, err := s.request("GET", s.fullKey(key), "", h, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	status, header, body, err := s.do(ctx, req)
+	return s.send(ctx, req)
+}
+
+// Get returns the bytes of key in r. A whole value of 32 MiB or more is read
+// over several connections at a time, in parts of the same version of it.
+func (s *S3) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	data, ok, err := s.get(ctx, key, r, s.slots)
+	if err == errParts {
+		return s.get(ctx, key, r, nil)
+	}
+	return data, ok, err
+}
+
+func (s *S3) get(ctx context.Context, key string, r zarr.ByteRange, slots chan struct{}) ([]byte, bool, error) {
+	resp, err := s.ask(ctx, key, r, "")
 	if err != nil {
 		return nil, false, err
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !r.IsFull() {
+		slots = nil
+	}
+	body, err := s.readValue(ctx, key, resp, slots)
+	if err != nil {
+		return nil, false, err
+	}
+	status, header := resp.StatusCode, resp.Header
 	switch status {
 	case http.StatusOK:
 		b, err := r.Slice(body) // the server ignored the range
@@ -260,6 +300,7 @@ func (s *S3) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, boo
 		if err := checkRange(r, header.Get("Content-Range"), len(body)); err != nil {
 			return nil, true, fmt.Errorf("httpstore: S3 GET %s: %w", key, err)
 		}
+		reportETag(ctx, header)
 		return body, true, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		data, err := notSatisfiable(r, header.Get("Content-Range"))

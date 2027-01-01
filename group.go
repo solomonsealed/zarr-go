@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // ErrNotFound is returned when a node does not exist.
@@ -95,42 +97,46 @@ type nodeDocs struct {
 	attrs    []byte // v2 .zattrs
 }
 
-// readNode reads the metadata of the node at p. With format 0, Zarr v3
-// zarr.json wins over Zarr v2 documents, as in zarr-python's zarr.open;
-// with 3 or 2, only that format's documents count, as for the members of
-// a group in zarr-python.
-func readNode(ctx context.Context, store Store, p string, format int) (*nodeDocs, error) {
+// readNode reads the metadata of the node at p with up to limit store calls
+// at once. With format 0, Zarr v3 zarr.json wins over Zarr v2 documents, as
+// in zarr-python's zarr.open; with 3 or 2, only that format's documents
+// count, as for the members of a group in zarr-python.
+func readNode(ctx context.Context, store Store, p string, format, limit int) (*nodeDocs, error) {
 	if format != 2 {
 		doc, ok, err := store.Get(ctx, joinKey(p, "zarr.json"), ByteRange{})
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			var probe struct {
-				ZarrFormat int    `json:"zarr_format"`
-				NodeType   string `json:"node_type"`
+			nodeType, err := nodeTypeV3(p, doc)
+			if err != nil {
+				return nil, err
 			}
-			if err := unmarshalPython(doc, &probe); err != nil {
-				return nil, fmt.Errorf("zarr: invalid %s: %w", joinKey(p, "zarr.json"), err)
-			}
-			return &nodeDocs{format: 3, nodeType: probe.NodeType, doc: doc}, nil
+			return &nodeDocs{format: 3, nodeType: nodeType, doc: doc}, nil
 		}
 		if format == 3 {
 			return nil, fmt.Errorf("%w: no Zarr v3 node at %q", ErrNotFound, p)
 		}
 	}
 	n := &nodeDocs{format: 2}
-	attrs, ok, err := store.Get(ctx, joinKey(p, ".zattrs"), ByteRange{})
+	var attrs, array []byte
+	var hasAttrs, isArray bool
+	err := each(ctx, limit, 2, func(i int) (err error) {
+		if i == 0 {
+			attrs, hasAttrs, err = store.Get(ctx, joinKey(p, ".zattrs"), ByteRange{})
+		} else {
+			array, isArray, err = store.Get(ctx, joinKey(p, ".zarray"), ByteRange{})
+		}
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	if ok {
+	if hasAttrs {
 		n.attrs = attrs
 	}
-	if doc, ok, err := store.Get(ctx, joinKey(p, ".zarray"), ByteRange{}); err != nil {
-		return nil, err
-	} else if ok {
-		n.nodeType, n.doc = "array", doc
+	if isArray {
+		n.nodeType, n.doc = "array", array
 		return n, nil
 	}
 	if doc, ok, err := store.Get(ctx, joinKey(p, ".zgroup"), ByteRange{}); err != nil {
@@ -142,6 +148,78 @@ func readNode(ctx context.Context, store Store, p string, format int) (*nodeDocs
 	return nil, fmt.Errorf("%w: %q", ErrNotFound, p)
 }
 
+// nodeTypeV3 returns the node_type of doc, the zarr.json at p.
+func nodeTypeV3(p string, doc []byte) (string, error) {
+	var probe struct {
+		ZarrFormat int    `json:"zarr_format"`
+		NodeType   string `json:"node_type"`
+	}
+	if err := unmarshalPython(doc, &probe); err != nil {
+		return "", fmt.Errorf("zarr: invalid %s: %w", joinKey(p, "zarr.json"), err)
+	}
+	return probe.NodeType, nil
+}
+
+// each calls f with 0 to n-1, up to limit calls at once, and returns the
+// error that calling it in a loop would: that of the first call to fail in
+// this order, not in time. So once a call has failed or ctx is done, no more
+// start, but those in progress finish before each returns.
+func each(ctx context.Context, limit, n int, f func(i int) error) error {
+	var (
+		mu     sync.Mutex
+		next   int
+		failed = n // the first to fail
+		err    error
+	)
+	take := func() (i int, ok bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		i = next
+		next++
+		return i, i < failed
+	}
+	call := func(i int) (err error) {
+		// As in a pool: a panic in a goroutine would end the program.
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("zarr: panic while processing a node: %v", r)
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return f(i)
+	}
+	work := func() {
+		for i, ok := take(); ok; i, ok = take() {
+			if e := call(i); e != nil {
+				mu.Lock()
+				if i < failed {
+					failed, err = i, e
+				}
+				mu.Unlock()
+			}
+		}
+	}
+	var others sync.WaitGroup
+	for range min(limit, n) - 1 {
+		others.Go(work)
+	}
+	work()
+	others.Wait()
+	return err
+}
+
+// defaultConcurrency is what a zero Options.Concurrency means.
+const defaultConcurrency = 16
+
+func (o *Options) concurrency() int {
+	if o == nil || o.Concurrency <= 0 {
+		return defaultConcurrency
+	}
+	return o.Concurrency
+}
+
 // Open opens the array or group at path.
 func Open(ctx context.Context, store Store, p string, opts *Options) (Node, error) {
 	if err := ctx.Err(); err != nil {
@@ -151,7 +229,7 @@ func Open(ctx context.Context, store Store, p string, opts *Options) (Node, erro
 	if err != nil {
 		return nil, err
 	}
-	n, err := readNode(ctx, store, p, 0)
+	n, err := readNode(ctx, store, p, 0, opts.concurrency())
 	if err != nil {
 		return nil, err
 	}
@@ -345,7 +423,7 @@ func (g *Group) Member(ctx context.Context, name string) (Node, error) {
 			return nil, fmt.Errorf("%w: %q not in consolidated metadata", ErrNotFound, name)
 		}
 		n = e.nodeDocs()
-	} else if n, err = readNode(ctx, g.store, full, g.format); err != nil {
+	} else if n, err = readNode(ctx, g.store, full, g.format, g.opts.concurrency()); err != nil {
 		return nil, err
 	}
 	return g.openMember(ctx, name, full, n)
@@ -454,8 +532,7 @@ type member struct {
 }
 
 // members returns the group's children, as MemberNames lists them, with
-// their metadata: from the consolidated metadata, or read from the store
-// once each.
+// their metadata: from the consolidated metadata, or from the store.
 func (g *Group) members(ctx context.Context) ([]member, error) {
 	if g.consolidated != nil {
 		var out []member
@@ -467,31 +544,64 @@ func (g *Group) members(ctx context.Context) ([]member, error) {
 		slices.SortFunc(out, func(a, b member) int { return strings.Compare(a.name, b.name) })
 		return out, nil
 	}
-	ls, ok := g.store.(ListableStore)
-	if !ok {
-		return nil, fmt.Errorf("zarr: listing members needs a listable store or consolidated metadata")
-	}
-	prefix := g.path
-	if prefix != "" {
-		prefix += "/"
-	}
-	names, err := ls.ListDir(ctx, prefix)
+	found, err := storedMembers(ctx, g.store, g.opts.concurrency(), g)
 	if err != nil {
 		return nil, err
 	}
-	var out []member
-	for _, n := range names {
-		switch n {
-		case "zarr.json", ".zattrs", ".zgroup", ".zarray", ".zmetadata":
-			continue
+	return found[0], nil
+}
+
+// storedMembers returns the children of each of the groups in store. It reads
+// their metadata once each, with up to limit store calls at once.
+func storedMembers(ctx context.Context, store Store, limit int, groups ...*Group) ([][]member, error) {
+	ls, ok := store.(ListableStore)
+	if !ok {
+		return nil, fmt.Errorf("zarr: listing members needs a listable store or consolidated metadata")
+	}
+	names := make([][]string, len(groups))
+	err := each(ctx, limit, len(groups), func(i int) (err error) {
+		prefix := groups[i].path
+		if prefix != "" {
+			prefix += "/"
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		names[i], err = ls.ListDir(ctx, prefix)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	type child struct {
+		of int // the group
+		member
+	}
+	var children []child
+	for i := range groups {
+		for _, n := range names[i] {
+			switch n {
+			case "zarr.json", ".zattrs", ".zgroup", ".zarray", ".zmetadata":
+				continue
+			}
+			children = append(children, child{i, member{name: n}})
 		}
-		if docs, err := readNode(ctx, g.store, joinKey(g.path, n), g.format); err == nil {
-			out = append(out, member{n, docs})
-		} else if !errors.Is(err, ErrNotFound) {
-			return nil, err
+	}
+	// A few children leave calls for reading two documents of each at once.
+	perNode := max(limit/max(len(children), 1), 1)
+	err = each(ctx, limit, len(children), func(i int) (err error) {
+		c := &children[i]
+		g := groups[c.of]
+		c.docs, err = readNode(ctx, store, joinKey(g.path, c.name), g.format, perNode)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]member, len(groups))
+	for _, c := range children {
+		if c.docs != nil {
+			out[c.of] = append(out[c.of], c.member)
 		}
 	}
 	return out, nil
@@ -506,20 +616,22 @@ func (g *Group) Members(ctx context.Context) ([]Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Node, 0, len(members))
-	for _, m := range members {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		rel, full, err := g.memberPath(m.name)
+	return g.openMembers(ctx, members)
+}
+
+// openMembers opens the members, which reads the .zmetadata of Zarr v2 groups.
+func (g *Group) openMembers(ctx context.Context, members []member) ([]Node, error) {
+	out := make([]Node, len(members))
+	err := each(ctx, g.opts.concurrency(), len(members), func(i int) error {
+		rel, full, err := g.memberPath(members[i].name)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		node, err := g.openMember(ctx, rel, full, m.docs)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, node)
+		out[i], err = g.openMember(ctx, rel, full, members[i].docs)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -840,35 +952,52 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 	if p != "" {
 		parts = strings.Split(p, "/")
 	}
-	missing := make([]bool, len(parts))
-	for i := range parts {
-		parent := strings.Join(parts[:i], "/")
-		missing[i] = true
-		for _, f := range []int{3, 2} {
-			n, err := readNode(ctx, store, parent, f)
-			if errors.Is(err, ErrNotFound) {
-				continue
-			}
+	var o *Options
+	overwrite := false
+	if opts != nil {
+		o, overwrite = &opts.Options, opts.Overwrite
+	}
+	// Look for a node at each parent and, unless it is overwritten, at p.
+	nodes := len(parts)
+	if !overwrite {
+		nodes++
+	}
+	isGroup := make([]atomic.Bool, len(parts))
+	docs := []string{"zarr.json", ".zarray", ".zgroup"}
+	err := each(ctx, o.concurrency(), nodes*len(docs), func(i int) error {
+		depth, name := i/len(docs), docs[i%len(docs)]
+		at := strings.Join(parts[:depth], "/")
+		doc, ok, err := store.Get(ctx, joinKey(at, name), ByteRange{})
+		if err != nil || !ok {
+			return err
+		}
+		isArray := name == ".zarray"
+		if name == "zarr.json" {
+			nodeType, err := nodeTypeV3(at, doc)
 			if err != nil {
 				return err
 			}
-			if n.nodeType == "array" {
-				return fmt.Errorf("zarr: cannot create %q inside array %q", p, parent)
-			}
-			missing[i] = false
+			isArray = nodeType == "array"
 		}
-	}
-	if opts != nil && opts.Overwrite {
-		if err := deleteNode(ctx, store, p); err != nil {
-			return err
+		switch {
+		case depth == len(parts):
+			return fmt.Errorf("%w: %q", ErrExists, p)
+		case isArray:
+			return fmt.Errorf("zarr: cannot create %q inside array %q", p, at)
 		}
-	} else if _, err := readNode(ctx, store, p, 0); err == nil {
-		return fmt.Errorf("%w: %q", ErrExists, p)
-	} else if !errors.Is(err, ErrNotFound) {
+		isGroup[depth].Store(true)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
+	if overwrite {
+		if err := deleteNode(ctx, store, p, o.concurrency()); err != nil {
+			return err
+		}
+	}
 	for i := range parts {
-		if !missing[i] {
+		if isGroup[i].Load() {
 			continue
 		}
 		parent := strings.Join(parts[:i], "/")
@@ -890,8 +1019,10 @@ func prepareNode(ctx context.Context, store WritableStore, p string, format int,
 // unless the store has its own (DirDeleter). A store that cannot list
 // shows only a node's metadata, and deleting that alone would leave
 // chunks for the next node at p to read, so it refuses p if a node is
-// there and otherwise removes just the metadata names.
-func deleteNode(ctx context.Context, store WritableStore, p string) error {
+// there and otherwise removes just the metadata names. The documents that
+// make p a node go first and its chunks last, so that a failure leaves no
+// node at p that has lost its attributes or some of its chunks.
+func deleteNode(ctx context.Context, store WritableStore, p string, limit int) error {
 	if dd, ok := store.(DirDeleter); ok {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -905,17 +1036,20 @@ func deleteNode(ctx context.Context, store WritableStore, p string) error {
 	}
 	ls, listable := store.(ListableStore)
 	if !listable {
-		if _, err := readNode(ctx, store, p, 0); err == nil {
+		if _, err := readNode(ctx, store, p, 0, limit); err == nil {
 			return fmt.Errorf("%w: %q, and the store cannot list the keys below it to delete them", ErrExists, p)
 		} else if !errors.Is(err, ErrNotFound) {
 			return err
 		}
 	}
-	for _, k := range []string{"zarr.json", ".zarray", ".zgroup", ".zattrs", ".zmetadata"} {
-		if err := ctx.Err(); err != nil {
-			return err
+	remove := func(keys []string) error {
+		return each(ctx, limit, len(keys), func(i int) error { return store.Delete(ctx, keys[i]) })
+	}
+	for _, docs := range [][]string{{"zarr.json", ".zarray", ".zgroup"}, {".zattrs", ".zmetadata"}} {
+		for i := range docs {
+			docs[i] = joinKey(p, docs[i])
 		}
-		if err := store.Delete(ctx, joinKey(p, k)); err != nil {
+		if err := remove(docs); err != nil {
 			return err
 		}
 	}
@@ -930,15 +1064,7 @@ func deleteNode(ctx context.Context, store WritableStore, p string) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range keys {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := store.Delete(ctx, k); err != nil {
-			return err
-		}
-	}
-	return nil
+	return remove(keys)
 }
 
 // ---------------------------------------------------------------------------
@@ -949,9 +1075,10 @@ func deleteNode(ctx context.Context, store WritableStore, p string) error {
 // "consolidated_metadata" in zarr.json (Zarr v3) or .zmetadata (Zarr v2).
 // The nodes are read from the store, not from consolidated metadata stored
 // for the group or the groups below it, which may be older. The store must
-// be listable. Later changes are not reflected until it is called again:
-// a group opened with consolidated metadata lists only the members it
-// held, none if it held none.
+// be listable, and up to 16 calls to it are in progress at once. Later
+// changes are not reflected until it is called again: a group opened with
+// consolidated metadata lists only the members it held, none if it held
+// none.
 func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*Group, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -960,7 +1087,7 @@ func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*G
 	if err != nil {
 		return nil, err
 	}
-	n, err := readNode(ctx, store, p, 0)
+	n, err := readNode(ctx, store, p, 0, defaultConcurrency)
 	if err != nil {
 		return nil, err
 	}
@@ -987,11 +1114,25 @@ func ConsolidateMetadata(ctx context.Context, store WritableStore, p string) (*G
 		node Node
 	}
 	var entries []entry
-	if err := root.Walk(ctx, func(rel string, node Node) error {
-		entries = append(entries, entry{rel, node})
-		return nil
-	}); err != nil {
-		return nil, err
+	for level := []*Group{root}; len(level) > 0; { // the groups of one depth at once
+		found, err := storedMembers(ctx, store, defaultConcurrency, level...)
+		if err != nil {
+			return nil, err
+		}
+		var next []*Group
+		for i, g := range level {
+			nodes, err := g.openMembers(ctx, found[i])
+			if err != nil {
+				return nil, err
+			}
+			for _, n := range nodes {
+				entries = append(entries, entry{strings.Trim(strings.TrimPrefix(n.Path(), p), "/"), n})
+				if sub, ok := n.(*Group); ok {
+					next = append(next, sub)
+				}
+			}
+		}
+		level = next
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
 		di, dj := strings.Count(entries[i].rel, "/"), strings.Count(entries[j].rel, "/")

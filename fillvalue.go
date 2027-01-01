@@ -11,11 +11,19 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // parseFillValue decodes a JSON fill value (Zarr v3 rules, accepting the
 // v2 spellings too) into one element of the in-memory representation.
 func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
+	return parseFill(raw, d, false)
+}
+
+// parseFill is parseFillValue for a Zarr v2 dtype of either byte order. It
+// matters only for a struct given as bytes (base64), which are those of an
+// element in a chunk. Numbers in JSON have no byte order.
+func parseFill(raw json.RawMessage, d DataType, bigEndian bool) (fillValue, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		if d.Variable() {
 			return fillValue{}, nil
@@ -152,7 +160,7 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 				if !ok {
 					return bad()
 				}
-				fv, err := parseFillValue(v, f.Type)
+				fv, err := parseFill(v, f.Type, bigEndian)
 				if err != nil {
 					return fillValue{}, err
 				}
@@ -165,6 +173,9 @@ func parseFillValue(raw json.RawMessage, d DataType) (fillValue, error) {
 			return bad()
 		}
 		copy(out, b)
+		if bigEndian {
+			swapInPlace(d, out)
+		}
 	}
 	return fillValue{fixed: out}, nil
 }
@@ -348,6 +359,15 @@ func fillJSON(d DataType, f fillValue, format int) any {
 	return nil
 }
 
+// v2FillJSON renders a fill value for a .zarray whose dtype has the given
+// byte order, as parseFill reads it.
+func v2FillJSON(d DataType, f fillValue, bigEndian bool) any {
+	if bigEndian && d.Kind == KindStruct {
+		f.fixed = byteSwap(d, f.fixed)
+	}
+	return fillJSON(d, f, 2)
+}
+
 // fillFromGo converts a Go fill value (ArraySpec.FillValue) to the
 // in-memory representation. nil means the type's zero value.
 func fillFromGo(d DataType, v any) (fillValue, error) {
@@ -356,6 +376,9 @@ func fillFromGo(d DataType, v any) (fillValue, error) {
 	}
 	switch x := v.(type) {
 	case json.RawMessage:
+		if !utf8.Valid(x) {
+			return fillValue{}, fmt.Errorf("%w: fill value %q", ErrNotUTF8, x)
+		}
 		return parseFillValue(x, d)
 	case *NDArray:
 		if !x.DataType.Equal(d) || x.Len() != 1 {
@@ -368,6 +391,9 @@ func fillFromGo(d DataType, v any) (fillValue, error) {
 	case string:
 		// Strings are values for string types, and the JSON spellings
 		// ("NaN", "Infinity", "0x7fc00000", "NaT", base64) otherwise.
+		if (d.Kind == KindString || d.Kind == KindFixedString) && !utf8.ValidString(x) {
+			return fillValue{}, fmt.Errorf("%w: fill value %q", ErrNotUTF8, x)
+		}
 		if d.Kind == KindString {
 			return fillValue{str: x}, nil
 		}

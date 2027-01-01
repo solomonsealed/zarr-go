@@ -144,8 +144,17 @@ codec with unknown encoded size.
 the inner chunks a selection needs, coalescing nearby ones into one request
 as zarr-python does. Writes decode and re-encode only the inner chunks they
 touch, copy the others' bytes, and lay the shard out in zarr-python's Morton
-order. Nested sharding, `index_location: "start"` and any fixed-size index
-codecs work.
+order. One read or write decodes or encodes up to `Options.Concurrency` inner
+chunks at once. Nested sharding, `index_location: "start"` and any fixed-size
+index codecs work.
+
+A program that reads many small parts of the same shards, such as a tile
+server, can set `Options.ShardIndexCacheBytes`. The array then keeps the
+indexes of the shards it read last, and each further part takes one request
+instead of two. An index is only used together with inner chunks of the same
+version of the shard, so the store has to report versions (`ReportValue`). The
+stores of `httpstore` do if the server sends strong ETags. If a shard was
+rewritten, by whatever program, the read finds out and reads the new index.
 
 **Selections.** Every zarr-python selection kind, for reading and writing:
 
@@ -306,12 +315,13 @@ count) as a Go slice in C order, without an `NDArray`: `ReadInto` copies
 each decoded chunk straight into the caller's slice and `WriteFrom` writes
 from it without copying it first (on little-endian machines; big-endian ones
 copy), so neither allocates a buffer for the region (chunk buffers are still
-allocated), and neither converts element by element as `Convert` and
-`FromSlice` do (`BenchmarkTypedSlices` compares them). The element type must
-be the array's own, one of the fixed-width numbers `int8`–`int64`,
-`uint8`–`uint64`, `float32`, `float64`, `complex64` and `complex128` (named
-types such as `type Celsius float32` included), or `int64` counts for
-datetimes and timedeltas; anything else is an error, and `Read` with
+allocated, except to read uncompressed little-endian chunks, which are copied
+from the bytes the store returns), and neither makes a second copy of the
+numbers as `Convert` and `FromSlice` do (`BenchmarkTypedSlices` compares them).
+The element type must be the array's own, one of the fixed-width numbers
+`int8`–`int64`, `uint8`–`uint64`, `float32`, `float64`, `complex64` and
+`complex128` (named types such as `type Celsius float32` included), or `int64`
+counts for datetimes and timedeltas; anything else is an error, and `Read` with
 `Convert` converts.
 
 `Array.StreamChunks` reads a region one chunk or shard at a time. It yields
@@ -325,7 +335,9 @@ of the loop to stop before the next chunk is read.
 `ChunkSource` that returns chunks by grid coordinates (with byte ranges, for
 partial shard reads); a `ChunkWriter` makes it writable. This is how
 [icechunk-go](https://github.com/solomonsealed/icechunk-go) serves arrays from
-Icechunk repositories.
+Icechunk repositories. A source that can name the versions of a chunk, or whose
+chunks never change, can say so with `ReportValue`, which saves requests for
+shard indexes (see [Sharding](#features)).
 
 ## Limitations
 
@@ -413,6 +425,9 @@ Icechunk repositories.
   first number below zero and the padding of an edge chunk do the same. To
   keep such an array, copy it with v0.3.1 to one without the filter before a
   later version writes to it.
+- `quantize` with 5 or more digits on float16 data keeps numbers near zero
+  and makes the others infinite. In numcodecs the scale itself is infinite, so
+  every number becomes NaN.
 - Arrays whose chunk key template gives several chunks the same key
   (`"{0}{1}"`, which zarr-python 3.4.2 creates) are read-only, and Go
   refuses to create them.
@@ -440,6 +455,11 @@ Icechunk repositories.
 - A JSON string escape of a lone surrogate (`"\ud800"`, which Python
   keeps) is read as U+FFFD, so attributes holding one are written back
   changed.
+- Text to store has to be UTF-8: attributes, dimension names, string elements
+  and fill values, other text in metadata, and the paths of nodes in
+  consolidated metadata. Other text is refused with `ErrNotUTF8`. Documents of
+  other programs that hold such bytes, which zarr-python cannot read, open and
+  are written back with U+FFFD in place of each byte.
 - `ZipStore` keeps written values in memory until `Close`, which writes the
   archive to a temporary file beside its path and then renames it into
   place, so a file already at the path is unchanged until then. After

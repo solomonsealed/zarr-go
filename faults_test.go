@@ -67,6 +67,7 @@ func (s *faultStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, 
 	if err := s.enter(ctx); err != nil {
 		return nil, s.at%2 == 0, err
 	}
+	ReportValue(ctx, ValueInfo{Version: "1"})
 	return s.MemoryStore.Get(ctx, key, r)
 }
 
@@ -260,6 +261,14 @@ var faultCases = []faultCase{
 	})},
 	{name: "Get/sharded", open: openArrayAt("g/s"), op: readArray(func(ctx context.Context, a *Array) (*NDArray, error) {
 		return a.Get(ctx, Slice(1, 3), Slice(1, 7))
+	})},
+	{name: "Get/kept index", open: func(ctx context.Context, s *faultStore, o *Options) (any, error) {
+		return OpenArray(ctx, s, "g/s", &Options{Concurrency: o.Concurrency, ShardIndexCacheBytes: 1 << 20})
+	}, op: readArray(func(ctx context.Context, a *Array) (*NDArray, error) {
+		if _, err := a.Get(ctx, Slice(0, 2), Slice(0, 2)); err != nil {
+			return nil, err
+		}
+		return a.Get(ctx, Slice(0, 2), Slice(2, 8)) // of the same shard and the next
 	})},
 	{name: "GetCoordinates/sharded", open: openArrayAt("g/s"), op: readArray(func(ctx context.Context, a *Array) (*NDArray, error) {
 		return a.GetCoordinates(ctx, []int64{0, 3, 7, 1}, []int64{1, 6, 7, 1})

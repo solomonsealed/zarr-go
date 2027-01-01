@@ -142,6 +142,11 @@ func storedCases() []storedCase {
 		v2("v2-dtype->V3", v2Doc(`[5]`, `[2]`, `">V3"`, `"AAAA"`, ``)),
 		v2("v2-dtype-struct", v2Doc(`[5]`, `[2]`, `[["a", "<i1"], ["b", ">u1"], ["c", "<V2"]]`, `"AAAAAA=="`, ``)),
 		v2("v2-dtype-μs", v2Doc(`[5]`, `[2]`, `"<M8[3μs]"`, `null`, ``)),
+		// A struct's fill value is the bytes of an element, in the byte order
+		// of the dtype (#131), or an object of numbers.
+		v2("v2-fill-big-struct", v2Doc(`[5]`, `[2]`, `[["a", ">i4"], ["b", ">f4"]]`, `"AAAAAUAgAAA="`, ``)),
+		v2("v2-fill-big-struct-nested", v2Doc(`[5]`, `[2]`, `[["u", ">U2"], ["n", [["x", ">f8"], ["t", ">M8[s]"]]], ["s", "|S3"]]`, `"AAAAeAAAAHlABAAAAAAAAAAAAABeDV2lYWIA"`, ``)),
+		v2("v2-fill-big-struct-object", v2Doc(`[5]`, `[2]`, `[["a", ">i2"], ["n", [["x", ">f8"], ["y", ">u2"]]], ["m", [["x", ">i4"]]]]`, `{"a": 1, "n": "QAQAAAAAAAAAAw==", "m": {"x": -4}}`, ``)),
 		// Little-endian: big-endian generic times trip a zarr-python issue
 		// (TestKnownPythonIssues).
 		v2("v2-dtype-generic-scale", v2Doc(`[5]`, `[2]`, `"<m8[2generic]"`, `null`, ``)),

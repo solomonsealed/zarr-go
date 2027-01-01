@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // NDArray is an N-dimensional array in C (row-major) order.
@@ -258,6 +259,92 @@ func floatAt(dt DataType, b []byte) float64 {
 	return math.Float64frombits(binary.LittleEndian.Uint64(b))
 }
 
+// loadNumbers sets x to len(x) elements of type dt from b, converted to T from
+// what intAt, uintAt or floatAt gives for each. Of complex numbers it reads the
+// real and imaginary parts.
+func loadNumbers[T Number](x []T, dt DataType, b []byte) {
+	unsigned := dt.Kind == KindUint
+	switch size := dt.componentSize(); {
+	case dt.Kind == KindFloat || dt.Kind == KindComplex:
+		loadFloats(x, dt, b)
+	case size == 1 && unsigned:
+		loadInts[T, uint8](x, dt, b)
+	case size == 1:
+		loadInts[T, int8](x, dt, b)
+	case size == 2 && unsigned:
+		loadInts[T, uint16](x, dt, b)
+	case size == 2:
+		loadInts[T, int16](x, dt, b)
+	case size == 4 && unsigned:
+		loadInts[T, uint32](x, dt, b)
+	case size == 4:
+		loadInts[T, int32](x, dt, b)
+	case unsigned:
+		loadInts[T, uint64](x, dt, b)
+	default:
+		loadInts[T, int64](x, dt, b)
+	}
+}
+
+func loadInts[T Number, I int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](x []T, dt DataType, b []byte) {
+	size := int(unsafe.Sizeof(I(0)))
+	unused := (8*size - intBitsOf(dt)) & 7 // bits, in the types of less than a byte
+	for i := range x {
+		var v I
+		switch b := b[i*size:]; size {
+		case 1:
+			v = I(b[0])
+		case 2:
+			v = I(binary.LittleEndian.Uint16(b))
+		case 4:
+			v = I(binary.LittleEndian.Uint32(b))
+		case 8:
+			v = I(binary.LittleEndian.Uint64(b))
+		}
+		x[i] = T(v << unused >> unused)
+	}
+}
+
+// loadFloats converts float32 numbers by way of float64 even if T is float32,
+// as floatAt does: signaling NaNs become quiet.
+func loadFloats[T Number](x []T, dt DataType, b []byte) {
+	size := dt.componentSize()
+	switch ff := dt.floatFormat(); {
+	case ff != nil:
+		for i := range x {
+			x[i] = T(ff.decode(getUint(b[i*size:], size)))
+		}
+	case size == 4:
+		for i := range x {
+			x[i] = T(float64(math.Float32frombits(binary.LittleEndian.Uint32(b[4*i:]))))
+		}
+	default:
+		for i := range x {
+			x[i] = T(math.Float64frombits(binary.LittleEndian.Uint64(b[8*i:])))
+		}
+	}
+}
+
+// storeFloats writes x to b as floats of type dt, or as real and imaginary
+// parts of complex numbers, as putFloat does each.
+func storeFloats[T float32 | float64](b []byte, dt DataType, x []T) {
+	size := dt.componentSize()
+	switch ff := dt.floatFormat(); {
+	case ff != nil:
+		for i, v := range x {
+			putUint(b[i*size:(i+1)*size], ff.encode(float64(v)))
+		}
+	case size == 4:
+		for i, v := range x {
+			binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(float32(float64(v))))
+		}
+	default:
+		for i, v := range x {
+			binary.LittleEndian.PutUint64(b[8*i:], math.Float64bits(float64(v)))
+		}
+	}
+}
+
 // Values returns the elements as a typed slice:
 //
 //   - bool: []bool
@@ -286,85 +373,40 @@ func (n *NDArray) Values() (any, error) {
 		}
 		return out, nil
 	case KindInt, KindDatetime, KindTimedelta:
-		switch {
-		case es == 1:
-			out := make([]int8, cnt)
-			for i := range out {
-				out[i] = int8(intAt(d[i:], 1, dt.Bits))
-			}
-			return out, nil
-		case es == 2:
-			out := make([]int16, cnt)
-			for i := range out {
-				out[i] = int16(binary.LittleEndian.Uint16(d[2*i:]))
-			}
-			return out, nil
-		case es == 4:
-			out := make([]int32, cnt)
-			for i := range out {
-				out[i] = int32(binary.LittleEndian.Uint32(d[4*i:]))
-			}
-			return out, nil
-		case es == 8:
-			out := make([]int64, cnt)
-			for i := range out {
-				out[i] = int64(binary.LittleEndian.Uint64(d[8*i:]))
-			}
-			return out, nil
+		switch es {
+		case 1:
+			return Convert[int8](n)
+		case 2:
+			return Convert[int16](n)
+		case 4:
+			return Convert[int32](n)
+		case 8:
+			return Convert[int64](n)
 		}
 	case KindUint:
 		switch es {
 		case 1:
-			out := make([]uint8, cnt)
-			for i := range out {
-				out[i] = uint8(uintAt(d[i:], 1, dt.Bits))
-			}
-			return out, nil
+			return Convert[uint8](n)
 		case 2:
-			out := make([]uint16, cnt)
-			for i := range out {
-				out[i] = binary.LittleEndian.Uint16(d[2*i:])
-			}
-			return out, nil
+			return Convert[uint16](n)
 		case 4:
-			out := make([]uint32, cnt)
-			for i := range out {
-				out[i] = binary.LittleEndian.Uint32(d[4*i:])
-			}
-			return out, nil
+			return Convert[uint32](n)
 		case 8:
-			out := make([]uint64, cnt)
-			for i := range out {
-				out[i] = binary.LittleEndian.Uint64(d[8*i:])
-			}
-			return out, nil
+			return Convert[uint64](n)
 		}
 	case KindFloat:
 		if dt.Name == "float64" {
-			out := make([]float64, cnt)
-			for i := range out {
-				out[i] = math.Float64frombits(binary.LittleEndian.Uint64(d[8*i:]))
-			}
-			return out, nil
+			return Convert[float64](n)
 		}
-		out := make([]float32, cnt)
-		for i := range out {
-			out[i] = float32(floatAt(dt, d[i*es:]))
-		}
-		return out, nil
+		return Convert[float32](n)
 	case KindComplex:
-		h := es / 2
-		if dt.Size == 16 {
+		if es == 16 {
 			out := make([]complex128, cnt)
-			for i := range out {
-				out[i] = complex(floatAt(dt, d[i*es:]), floatAt(dt, d[i*es+h:]))
-			}
+			loadNumbers(components[float64](out), dt, d)
 			return out, nil
 		}
 		out := make([]complex64, cnt)
-		for i := range out {
-			out[i] = complex(float32(floatAt(dt, d[i*es:])), float32(floatAt(dt, d[i*es+h:])))
-		}
+		loadNumbers(components[float32](out), dt, d)
 		return out, nil
 	case KindString, KindBytes:
 		return append([]string(nil), n.Strings...), nil
@@ -586,39 +628,7 @@ func timeToDatetime(t time.Time, dt DataType) (int64, error) {
 
 // Float64s returns the elements of a real numeric or bool array converted to
 // float64.
-func (n *NDArray) Float64s() ([]float64, error) {
-	if err := n.validate(); err != nil {
-		return nil, err
-	}
-	out := make([]float64, n.Len())
-	for i := range out {
-		v, err := n.float64At(i)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = v
-	}
-	return out, nil
-}
-
-func (n *NDArray) float64At(i int) (float64, error) {
-	dt := n.DataType
-	b := n.Data[i*dt.Size:]
-	switch dt.Kind {
-	case KindBool:
-		if b[0] != 0 {
-			return 1, nil
-		}
-		return 0, nil
-	case KindInt, KindDatetime, KindTimedelta:
-		return float64(intAt(b, dt.Size, dt.Bits)), nil
-	case KindUint:
-		return float64(uintAt(b, dt.Size, dt.Bits)), nil
-	case KindFloat:
-		return floatAt(dt, b), nil
-	}
-	return 0, fmt.Errorf("%w: cannot convert %s to float64", ErrUnsupported, dt.Name)
-}
+func (n *NDArray) Float64s() ([]float64, error) { return Convert[float64](n) }
 
 // Number is the set of Go numeric types Convert can produce.
 type Number interface {
@@ -633,24 +643,19 @@ func Convert[T Number](n *NDArray) ([]T, error) {
 	if err := n.validate(); err != nil {
 		return nil, err
 	}
-	dt := n.DataType
-	out := make([]T, n.Len())
+	dt, out := n.DataType, make([]T, n.Len())
 	switch dt.Kind {
-	case KindInt, KindDatetime, KindTimedelta:
-		for i := range out {
-			out[i] = T(intAt(n.Data[i*dt.Size:], dt.Size, dt.Bits))
-		}
-	case KindUint:
-		for i := range out {
-			out[i] = T(uintAt(n.Data[i*dt.Size:], dt.Size, dt.Bits))
-		}
-	default:
-		for i := range out {
-			v, err := n.float64At(i)
-			if err != nil {
-				return nil, err
+	case KindBool:
+		for i, b := range n.Data {
+			if b != 0 {
+				out[i] = 1
 			}
-			out[i] = T(v)
+		}
+	case KindInt, KindUint, KindFloat, KindDatetime, KindTimedelta:
+		loadNumbers(out, dt, n.Data)
+	default:
+		if len(out) > 0 {
+			return nil, fmt.Errorf("%w: cannot convert %s to float64", ErrUnsupported, dt.Name)
 		}
 	}
 	return out, nil
@@ -740,19 +745,45 @@ func FromValues(shape []uint64, dt DataType, values any) (*NDArray, error) {
 				return nil, err
 			}
 			if dt.Kind == KindString && !utf8.ValidString(s) {
-				return nil, fmt.Errorf("zarr: string %q is not valid UTF-8", s)
+				return nil, fmt.Errorf("%w: string %q", ErrNotUTF8, s)
 			}
 			out.Strings[i] = s
 		}
 		return out, nil
 	}
 	out.Data = make([]byte, cnt*dt.Size)
+	if setNumbers(out.Data, dt, rv) {
+		return out, nil
+	}
 	for i := range cnt {
 		if err := setElement(out.Data[i*dt.Size:(i+1)*dt.Size], dt, rv.Index(i)); err != nil {
 			return nil, fmt.Errorf("zarr: element %d: %w", i, err)
 		}
 	}
 	return out, nil
+}
+
+// setNumbers encodes the slice v into b, an array of type dt, as setElement
+// does each element. It returns false, and leaves b alone, if elements have to
+// be checked, or are not plain numbers.
+func setNumbers(b []byte, dt DataType, v reflect.Value) bool {
+	elem := v.Type().Elem()
+	kind := elem.Kind()
+	isInt, isUint := kind >= reflect.Int && kind <= reflect.Int64, kind >= reflect.Uint && kind <= reflect.Uint64
+	switch {
+	case kind == reflect.Float32 && dt.Kind == KindFloat, kind == reflect.Complex64 && dt.Kind == KindComplex:
+		storeFloats(b, dt, elementsAs[float32](v))
+	case kind == reflect.Float64 && dt.Kind == KindFloat, kind == reflect.Complex128 && dt.Kind == KindComplex:
+		storeFloats(b, dt, elementsAs[float64](v))
+	case !littleEndian || int(elem.Size()) != dt.Size || dt.Bits != 0:
+		return false
+	case kind == reflect.Bool && dt.Kind == KindBool, isInt && dt.Kind == KindInt, isUint && dt.Kind == KindUint,
+		isInt && (dt.Kind == KindDatetime || dt.Kind == KindTimedelta) && elem != reflect.TypeFor[time.Duration]():
+		copy(b, elementsAs[byte](v))
+	default:
+		return false
+	}
+	return true
 }
 
 func stringValue(v reflect.Value) (string, error) {
@@ -766,6 +797,8 @@ func stringValue(v reflect.Value) (string, error) {
 	}
 	return "", fmt.Errorf("zarr: %s is not a string or []byte", v.Type())
 }
+
+var int64Type = MustDataType("int64")
 
 // setElement encodes one Go value as an element of dt into b.
 func setElement(b []byte, dt DataType, v reflect.Value) error {
@@ -814,7 +847,7 @@ func setElement(b []byte, dt DataType, v reflect.Value) error {
 			putInt(b, n)
 			return nil
 		}
-		return setInteger(b, MustDataType("int64"), v)
+		return setInteger(b, int64Type, v)
 	case KindFloat:
 		f, ok := numberOf(v)
 		if !ok {
@@ -842,6 +875,9 @@ func setElement(b []byte, dt DataType, v reflect.Value) error {
 		s, err := stringValue(v)
 		if err != nil {
 			return err
+		}
+		if !utf8.ValidString(s) {
+			return fmt.Errorf("%w: string %q", ErrNotUTF8, s)
 		}
 		clear(b)
 		i := 0

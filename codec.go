@@ -54,9 +54,7 @@ func Codec(name string, config map[string]any) CodecSpec {
 	if config == nil {
 		config = map[string]any{}
 	}
-	c := CodecSpec{Name: name}
-	c.Configuration, _ = marshalPython(config, -1)
-	return c
+	return CodecSpec{Name: name, Configuration: marshalConfig(config)}
 }
 
 // CodecJSON builds a CodecSpec from a name and raw JSON configuration
@@ -165,7 +163,8 @@ func (f BytesCodecFunc) Decode(in []byte) ([]byte, error) { return f(in) }
 // CodecFactory builds a codec from its JSON configuration. in describes
 // the chunks the codec receives when encoding (its data type matters for
 // e.g. blosc's typesize). It returns an ArrayToArrayCodec,
-// ArrayToBytesCodec or BytesCodec.
+// ArrayToBytesCodec or BytesCodec, which must be safe for concurrent use:
+// arrays code several chunks at once.
 type CodecFactory func(config json.RawMessage, in ChunkSpec) (any, error)
 
 // BytesCodecFactory builds a bytes-to-bytes codec from its JSON
@@ -456,7 +455,20 @@ func (p *pipeline) resolve(in ChunkSpec) ([]ChunkSpec, error) {
 	return specs, nil
 }
 
+// decode decodes a chunk into an array that belongs to the caller alone.
 func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDArray, error) {
+	return p.decodeChunk(ctx, data, in, false, nil)
+}
+
+// view decodes a chunk for a caller that only copies from it. The array may
+// share memory with data, which may be a stored value: nothing may change it.
+func (p *pipeline) view(ctx context.Context, data []byte, in ChunkSpec) (*NDArray, error) {
+	return p.decodeChunk(ctx, data, in, true, nil)
+}
+
+// decodeChunk is decode or, if view is true, view. If the chunk is a shard,
+// coding says how many of its inner chunks are decoded at once (see each).
+func (p *pipeline) decodeChunk(ctx context.Context, data []byte, in ChunkSpec, view bool, coding limiter) (*NDArray, error) {
 	specs, err := p.resolve(in)
 	if err != nil {
 		return nil, err
@@ -476,10 +488,14 @@ func (p *pipeline) decode(ctx context.Context, data []byte, in ChunkSpec) (*NDAr
 		owned = decodesOwned(p.bb[i], owned)
 	}
 	var a *NDArray
-	if bc, ok := p.ab.(*bytesCodec); ok {
-		a, err = bc.decode(data, specs[len(p.aa)], owned)
-	} else {
-		a, err = p.ab.Decode(ctx, data, specs[len(p.aa)])
+	switch ab := p.ab.(type) {
+	case *bytesCodec:
+		// Array-to-array codecs may work in place, so they get a copy.
+		a, err = ab.decode(data, specs[len(p.aa)], owned, view && len(p.aa) == 0)
+	case *shardingCodec:
+		a, err = ab.decode(ctx, data, specs[len(p.aa)], coding)
+	default:
+		a, err = ab.Decode(ctx, data, specs[len(p.aa)])
 	}
 	if err != nil {
 		return nil, err
@@ -520,6 +536,12 @@ func decodesOwned(c BytesCodec, inputOwned bool) bool {
 }
 
 func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte, error) {
+	return p.encodeChunk(ctx, a, in, nil)
+}
+
+// encodeChunk is encode. If the chunk is a shard, coding says how many of its
+// inner chunks are encoded at once (see each).
+func (p *pipeline) encodeChunk(ctx context.Context, a *NDArray, in ChunkSpec, coding limiter) ([]byte, error) {
 	specs, err := p.resolve(in)
 	if err != nil {
 		return nil, err
@@ -529,11 +551,17 @@ func (p *pipeline) encode(ctx context.Context, a *NDArray, in ChunkSpec) ([]byte
 			return nil, err
 		}
 	}
-	out, err := p.ab.Encode(ctx, a, specs[len(p.aa)])
+	sc := p.shard()
+	var out []byte
+	if sc != nil {
+		out, err = sc.encode(ctx, a, specs[len(p.aa)], coding)
+	} else {
+		out, err = p.ab.Encode(ctx, a, specs[len(p.aa)])
+	}
 	if err != nil {
 		return nil, err
 	}
-	if sc := p.shard(); sc != nil && out == nil {
+	if sc != nil && out == nil {
 		// Every inner chunk holds the shard's fill value. If that decodes to
 		// the fill value of in, the shard is no chunk at all (zarr-python's
 		// None), not one for the codecs after it to encode. Otherwise (delta

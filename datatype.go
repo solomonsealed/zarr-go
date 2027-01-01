@@ -1,10 +1,13 @@
 package zarr
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -112,10 +115,10 @@ func canonicalName(name string) string {
 // floatFormat returns the conversion rules of a narrow float type (or of
 // the components of a narrow complex type); nil for float32/float64.
 func (d DataType) floatFormat() *floatFormat {
-	switch d.Kind {
-	case KindFloat:
+	switch {
+	case d.Kind == KindFloat && d.Size < 4:
 		return floatFormats[d.Name]
-	case KindComplex:
+	case d.Kind == KindComplex && d.Size < 8:
 		return floatFormats[strings.TrimPrefix(d.Name, "complex_")]
 	}
 	return nil
@@ -178,6 +181,34 @@ func swapInPlace(d DataType, data []byte) {
 	if len(units) == 0 || d.Size == 0 {
 		return
 	}
+	size := units[0][1]
+	uniform := len(units)*size == d.Size && (size == 2 || size == 4 || size == 8)
+	for i, u := range units {
+		uniform = uniform && u == [2]int{i * size, size}
+	}
+	if uniform { // numbers of one size, one after another: eight bytes at a time
+		data = data[:len(data)/d.Size*d.Size]
+		n := len(data) / 8 * 8
+		switch le, be := binary.LittleEndian, binary.BigEndian; size {
+		case 2:
+			for i := 0; i < n; i += 8 {
+				v := le.Uint64(data[i:])
+				le.PutUint64(data[i:], v>>8&0x00ff00ff00ff00ff|v&0x00ff00ff00ff00ff<<8)
+			}
+		case 4:
+			for i := 0; i < n; i += 8 {
+				le.PutUint64(data[i:], bits.RotateLeft64(be.Uint64(data[i:]), 32))
+			}
+		case 8:
+			for i := 0; i < n; i += 8 {
+				le.PutUint64(data[i:], be.Uint64(data[i:]))
+			}
+		}
+		for i := n; i < len(data); i += size {
+			slices.Reverse(data[i : i+size])
+		}
+		return
+	}
 	for e := 0; e+d.Size <= len(data); e += d.Size {
 		for _, u := range units {
 			b := data[e+u[0] : e+u[0]+u[1]]
@@ -213,6 +244,11 @@ func parseDataType(raw json.RawMessage) (DataType, error) {
 		}
 		name, cfg = obj.Name, obj.Configuration
 	}
+	return dataTypeOf(name, cfg)
+}
+
+// dataTypeOf returns the data type with a name and a decoded configuration.
+func dataTypeOf(name string, cfg map[string]any) (DataType, error) {
 	d := DataType{Name: name, Configuration: cfg}
 	switch name {
 	case "bool":
@@ -278,7 +314,7 @@ func parseDataType(raw json.RawMessage) (DataType, error) {
 		d.Size = int(f)
 	case "struct", "structured":
 		d.Kind = KindStruct
-		if err := d.parseStructFields(raw); err != nil {
+		if err := d.parseStructFields(); err != nil {
 			return d, err
 		}
 	default:
@@ -307,33 +343,34 @@ func parseDataType(raw json.RawMessage) (DataType, error) {
 	return d, nil
 }
 
-func (d *DataType) parseStructFields(raw json.RawMessage) error {
-	var obj struct {
-		Configuration struct {
-			Fields []json.RawMessage `json:"fields"`
-		} `json:"configuration"`
-	}
-	if err := json.Unmarshal(raw, &obj); err != nil || len(obj.Configuration.Fields) == 0 {
+// parseStructFields reads the fields of a struct from its Configuration, and
+// those of a struct in it from the same decoded value. Decoding each level
+// again would take time and memory that grow with the square of the depth.
+func (d *DataType) parseStructFields() error {
+	fields, _ := jsonMemberOf(d.Configuration, "fields").([]any)
+	if len(fields) == 0 {
 		return fmt.Errorf("zarr: %s data type needs configuration.fields", d.Name)
 	}
 	seen := map[string]bool{}
-	for _, f := range obj.Configuration.Fields {
+	for _, f := range fields {
 		var name string
-		var dtRaw json.RawMessage
-		var canonical struct {
-			Name     *string         `json:"name"`
-			DataType json.RawMessage `json:"data_type"`
+		var dt any
+		ok := false
+		switch x := f.(type) {
+		case map[string]any:
+			name, ok = jsonMemberOf(x, "name").(string)
+			dt = jsonMemberOf(x, "data_type")
+		case []any: // the legacy form
+			if len(x) == 2 {
+				name, ok = x[0].(string)
+				ok = ok || x[0] == nil
+				dt = x[1]
+			}
 		}
-		var legacy []json.RawMessage
-		switch {
-		case json.Unmarshal(f, &canonical) == nil && canonical.Name != nil:
-			name, dtRaw = *canonical.Name, canonical.DataType
-		case json.Unmarshal(f, &legacy) == nil && len(legacy) == 2 && json.Unmarshal(legacy[0], &name) == nil:
-			dtRaw = legacy[1]
-		default:
-			return fmt.Errorf("zarr: invalid struct field %s", f)
+		if !ok {
+			return fmt.Errorf("zarr: invalid struct field %s", jsonText(f))
 		}
-		ft, err := parseDataType(dtRaw)
+		ft, err := fieldType(dt)
 		if err != nil {
 			return fmt.Errorf("zarr: struct field %q: %w", name, err)
 		}
@@ -351,6 +388,44 @@ func (d *DataType) parseStructFields(raw json.RawMessage) error {
 		d.Size += ft.Size
 	}
 	return nil
+}
+
+// fieldType parses the data_type of a struct field, which is a part of the
+// struct's Configuration.
+func fieldType(v any) (DataType, error) {
+	switch x := v.(type) {
+	case string:
+		return dataTypeOf(x, nil)
+	case map[string]any:
+		n, c := jsonMemberOf(x, "name"), jsonMemberOf(x, "configuration")
+		name, isString := n.(string)
+		cfg, isObject := c.(map[string]any)
+		if (isString || n == nil) && (isObject || c == nil) {
+			return dataTypeOf(name, cfg)
+		}
+	}
+	return DataType{}, fmt.Errorf("zarr: invalid data_type %s", jsonText(v))
+}
+
+// jsonMemberOf returns the value of key in a decoded JSON object. As
+// encoding/json does for the fields of a Go struct, it takes a key in another
+// case if there is no exact match.
+func jsonMemberOf(obj map[string]any, key string) any {
+	if v, ok := obj[key]; ok {
+		return v
+	}
+	for k, v := range obj {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return nil
+}
+
+// jsonText is a decoded JSON value for an error message.
+func jsonText(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 // timeUnit spells the microsecond unit as NumPy does ("us"; "μs" is
@@ -492,41 +567,64 @@ func parseV2Time(s string) (DataType, bool) {
 // object codec among the filters ("vlen-utf8", "vlen-bytes"), needed for
 // "|O". bigEndian reports the stored byte order.
 func parseV2DataType(raw json.RawMessage, objectCodec string) (d DataType, bigEndian bool, err error) {
-	var fields [][]json.RawMessage
-	if json.Unmarshal(raw, &fields) == nil {
-		d = DataType{Name: "struct", Kind: KindStruct}
-		anyBig, anyLittle := false, false
-		for _, f := range fields {
-			var name string
-			if len(f) < 2 || json.Unmarshal(f[0], &name) != nil {
-				return d, false, fmt.Errorf("zarr: invalid structured dtype %s", raw)
-			}
-			if len(f) > 2 {
-				return d, false, fmt.Errorf("%w: structured dtype with sub-array field %q", ErrUnsupported, name)
-			}
-			ft, big, err := parseV2DataType(f[1], "")
-			if err != nil {
-				return d, false, err
-			}
-			if needsEndian(ft) {
-				anyBig = anyBig || big
-				anyLittle = anyLittle || !big
-			}
-			if ft.Size > math.MaxInt32-d.Size { // NumPy's limit
-				return d, false, fmt.Errorf("%w: structured dtype of more than %d bytes", ErrUnsupported, math.MaxInt32)
-			}
-			d.Fields = append(d.Fields, StructField{Name: name, Type: ft, Offset: d.Size})
-			d.Size += ft.Size
-		}
-		if anyBig && anyLittle {
-			return d, false, fmt.Errorf("%w: structured dtype mixing byte orders", ErrUnsupported)
-		}
-		return d, anyBig, nil
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil || len(s) < 2 {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
 		return d, false, fmt.Errorf("zarr: invalid dtype %s", raw)
 	}
+	d, bigEndian, _, err = v2DataTypeOf(v, objectCodec)
+	return d, bigEndian, err
+}
+
+// v2DataTypeOf is parseV2DataType for a decoded value, of which the fields of
+// a structured dtype are parts (see parseStructFields). ordered is
+// needsEndian(d).
+func v2DataTypeOf(v any, objectCodec string) (d DataType, bigEndian, ordered bool, err error) {
+	fields, ok := v.([]any)
+	if !ok && v != nil {
+		s, _ := v.(string)
+		if len(s) < 2 {
+			return d, false, false, fmt.Errorf("zarr: invalid dtype %s", jsonText(v))
+		}
+		d, bigEndian, err = parseV2Scalar(s, objectCodec)
+		return d, bigEndian, needsEndian(d), err
+	}
+	d = DataType{Name: "struct", Kind: KindStruct}
+	anyBig, anyLittle := false, false
+	for _, field := range fields {
+		f, _ := field.([]any)
+		var name string
+		ok := len(f) >= 2
+		if ok && f[0] != nil {
+			name, ok = f[0].(string)
+		}
+		if !ok {
+			return d, false, false, fmt.Errorf("zarr: invalid structured dtype %s", jsonText(v))
+		}
+		if len(f) > 2 {
+			return d, false, false, fmt.Errorf("%w: structured dtype with sub-array field %q", ErrUnsupported, name)
+		}
+		ft, big, ordered, err := v2DataTypeOf(f[1], "")
+		if err != nil {
+			return d, false, false, err
+		}
+		if ordered {
+			anyBig = anyBig || big
+			anyLittle = anyLittle || !big
+		}
+		if ft.Size > math.MaxInt32-d.Size { // NumPy's limit
+			return d, false, false, fmt.Errorf("%w: structured dtype of more than %d bytes", ErrUnsupported, math.MaxInt32)
+		}
+		d.Fields = append(d.Fields, StructField{Name: name, Type: ft, Offset: d.Size})
+		d.Size += ft.Size
+	}
+	if anyBig && anyLittle {
+		return d, false, false, fmt.Errorf("%w: structured dtype mixing byte orders", ErrUnsupported)
+	}
+	return d, anyBig, anyBig || anyLittle, nil
+}
+
+// parseV2Scalar is parseV2DataType for a dtype without fields, such as "<f4".
+func parseV2Scalar(s, objectCodec string) (d DataType, bigEndian bool, err error) {
 	order, code := s[0], s[1:]
 	if order != '<' && order != '>' && order != '|' && order != '=' {
 		order, code = '|', s

@@ -190,6 +190,11 @@ var codecCases = []codecCase{
 	{name: "numcodecs.fixedscaleoffset", dtype: `"float64"`, filters: []string{`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 1000, "scale": 10, "dtype": "<f8", "astype": "<i4"}}`}, safe: true},
 	{name: "numcodecs.fixedscaleoffset-f32", dtype: `"float32"`, filters: []string{`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 0.5, "scale": 4.0}}`}, safe: true},
 	{name: "numcodecs.fixedscaleoffset-int", dtype: `"int32"`, filters: []string{`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 7, "scale": 3, "dtype": "<i4", "astype": "<i4"}}`}, safe: true},
+	// The offset is computed with as a float32, which does not hold it
+	// exactly (#151). A bool and an integer offset make an int64.
+	{name: "numcodecs.fixedscaleoffset-inexact", dtype: `"float32"`, filters: []string{`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 273.15, "scale": 100, "dtype": "<f4"}}`}, safe: true},
+	{name: "numcodecs.fixedscaleoffset-inexact-int", dtype: `"float32"`, filters: []string{`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 273.15, "scale": 100, "dtype": "<f4", "astype": "<i4"}}`}, safe: true},
+	{name: "numcodecs.fixedscaleoffset-bool", dtype: `"bool"`, filters: []string{`{"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 5, "scale": 3, "dtype": "|b1", "astype": "|i1"}}`}},
 	{name: "numcodecs.quantize", dtype: `"float64"`, filters: []string{`{"name": "numcodecs.quantize", "configuration": {"digits": 3}}`}, safe: true},
 	// (zarr-python 3.4 cannot read Quantize with an astype that differs
 	// from dtype; see TestKnownPythonIssues.)
@@ -270,6 +275,10 @@ func codecCasesV2() []Case {
 		{name: "delta-float-astype", dtype: `"<f8"`, filters: []string{`{"id": "delta", "dtype": "<f8", "astype": "<f4"}`}},
 		{name: "fixedscaleoffset", dtype: `"<f8"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 1000, "scale": 10, "dtype": "<f8", "astype": "<u2"}`}, safe: true},
 		{name: "fixedscaleoffset-f2", dtype: `"<f2"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 0.25, "scale": 3.0, "dtype": "<f2"}`}, safe: true},
+		// As in codecCases (#151).
+		{name: "fixedscaleoffset-inexact", dtype: `"<f4"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 273.15, "scale": 100, "dtype": "<f4"}`}, safe: true},
+		{name: "fixedscaleoffset-inexact-int", dtype: `"<f4"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 273.15, "scale": 100, "dtype": "<f4", "astype": "<i4"}`}, safe: true},
+		{name: "fixedscaleoffset-bool", dtype: `"|b1"`, filters: []string{`{"id": "fixedscaleoffset", "offset": 5, "scale": 3, "dtype": "|b1", "astype": "|i1"}`}},
 		{name: "quantize", dtype: `"<f8"`, filters: []string{`{"id": "quantize", "digits": 2, "dtype": "<f8"}`}, safe: true},
 		{name: "quantize-astype", dtype: `"<f8"`, filters: []string{`{"id": "quantize", "digits": 1, "dtype": "<f8", "astype": "<f4"}`}, safe: true},
 		{name: "astype", dtype: `"<f8"`, filters: []string{`{"id": "astype", "encode_dtype": "<f4", "decode_dtype": "<f8"}`}, safe: true},

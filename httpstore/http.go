@@ -53,8 +53,12 @@ type HTTP struct {
 
 // New returns a store reading keys below baseURL. Each key goes into the
 // URL's path, escaped segment by segment, and the URL's query, which may
-// name a version or hold a signature, is sent with every request. A nil
-// client means http.DefaultClient.
+// name a version or hold a signature, is sent with every request.
+//
+// A nil client means http.DefaultClient, which keeps up to 100 idle
+// connections to a host here, not 2, since a read has many requests in
+// progress. If the program has given it a transport, or has replaced
+// http.DefaultTransport, that one is used as it is.
 func New(baseURL string, client *http.Client) (*HTTP, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
@@ -105,7 +109,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 	default:
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", r.Offset, r.Offset+r.Length-1))
 	}
-	resp, err := s.client.Do(req)
+	resp, err := do(s.client, req)
 	if err != nil {
 		if ue, ok := errors.AsType[*url.Error](err); ok {
 			ue.URL = shown
@@ -134,6 +138,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		if err != nil {
 			return nil, true, err
 		}
+		reportETag(ctx, resp.Header)
 		return b, true, nil
 	case http.StatusPartialContent:
 		data, err := io.ReadAll(resp.Body)
@@ -143,6 +148,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		if err := checkRange(r, resp.Header.Get("Content-Range"), len(data)); err != nil {
 			return nil, true, fmt.Errorf("httpstore: GET %s: %w", shown, err)
 		}
+		reportETag(ctx, resp.Header)
 		return data, true, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
@@ -154,6 +160,38 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	return nil, false, &HTTPError{URL: shown, Status: resp.StatusCode, Body: string(bytes.TrimSpace(body))}
+}
+
+// netTransport is net/http's own default transport.
+var netTransport, _ = http.DefaultTransport.(*http.Transport)
+
+// pooledTransport returns a copy of netTransport, one for all stores, that
+// keeps the connections of concurrent requests to a host. Over HTTP/1.1 each
+// request in progress has its own, and netTransport closes all but 2 of them
+// when they become idle. Its limit for all hosts together, 100, stays.
+var pooledTransport = sync.OnceValue(func() *http.Transport {
+	t := netTransport.Clone()
+	t.MaxIdleConnsPerHost = 100
+	return t
+})
+
+// do sends req with client. http.DefaultClient uses pooledTransport, unless
+// the program has set a transport or a limit for idle connections to a host.
+func do(client *http.Client, req *http.Request) (*http.Response, error) {
+	if client == http.DefaultClient && client.Transport == nil && http.DefaultTransport == netTransport && netTransport.MaxIdleConnsPerHost == 0 {
+		c := *client
+		c.Transport = pooledTransport()
+		client = &c
+	}
+	return client.Do(req)
+}
+
+// reportETag tells the array that reads a value which version of it a response
+// holds. A weak ETag can be the same for different bytes.
+func reportETag(ctx context.Context, h http.Header) {
+	if etag := h.Get("ETag"); !strings.HasPrefix(etag, "W/") {
+		zarr.ReportValue(ctx, zarr.ValueInfo{Version: etag})
+	}
 }
 
 // DefaultMaxIgnoredRange is the MaxIgnoredRange of a store that leaves it

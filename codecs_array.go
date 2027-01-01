@@ -18,8 +18,8 @@ import (
 // quantize, astype, packbits, bitround, categorize) and the Zarr v3
 // scale_offset and cast_value codecs. Arithmetic follows NumPy 2: Python
 // numbers in configurations are "weak" (an operation on a float32 array
-// stays float32), float16 operations compute in float32 and round, and
-// integer arithmetic wraps.
+// takes them as float32 and stays float32), float16 operations compute in
+// float32 and round, and integer arithmetic wraps.
 
 // parseNumpyDType parses a NumPy dtype as numcodecs configurations write
 // it: "<i4", "i4", "|u1", "float64", "bool", "<U5", "|O".
@@ -100,6 +100,15 @@ func writeNumeric(dt DataType, b []byte, n numeric) {
 		}
 		putUint(b[:dt.Size], v)
 	}
+}
+
+// weak returns the Python number f as NumPy takes it in an operation with an
+// array of type dt: rounded to that type if it is a float type.
+func weak(dt DataType, f float64) float64 {
+	if dt.Kind == KindFloat {
+		return roundTo(dt, f)
+	}
+	return f
 }
 
 // roundTo rounds f to the precision of float type dt.
@@ -482,6 +491,11 @@ func init() {
 		scaleInt, scaleIsInt := pyInt(c.Scale)
 		off, scale := pyFloat(c.Offset), pyFloat(c.Scale)
 		f.encode = func(a *NDArray, from, to DataType) *NDArray {
+			off, scale := weak(from, off), weak(from, scale)
+			ints := from
+			if from.Kind == KindBool {
+				ints = MustDataType("int64") // what NumPy makes of a bool and an int
+			}
 			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
 				switch {
 				case from.Kind == KindFloat:
@@ -489,18 +503,19 @@ func init() {
 					return numeric{isFloat: true, f: roundTo(from, math.RoundToEven(x))}
 				case offIsInt && scaleIsInt:
 					// Integer arithmetic in dtype, wrapping.
-					tmp := make([]byte, from.Size)
-					writeNumeric(from, tmp, numeric{i: (v.i - offInt) * scaleInt, u: (v.u - uint64(offInt)) * uint64(scaleInt), unsigned: v.unsigned})
-					return readNumeric(from, tmp)
+					tmp := make([]byte, ints.Size)
+					writeNumeric(ints, tmp, numeric{i: (v.i - offInt) * scaleInt, u: (v.u - uint64(offInt)) * uint64(scaleInt), unsigned: v.unsigned})
+					return readNumeric(ints, tmp)
 				case offIsInt:
-					tmp := make([]byte, from.Size)
-					writeNumeric(from, tmp, numeric{i: v.i - offInt, u: v.u - uint64(offInt), unsigned: v.unsigned})
-					return numeric{isFloat: true, f: math.RoundToEven(readNumeric(from, tmp).float() * scale)}
+					tmp := make([]byte, ints.Size)
+					writeNumeric(ints, tmp, numeric{i: v.i - offInt, u: v.u - uint64(offInt), unsigned: v.unsigned})
+					return numeric{isFloat: true, f: math.RoundToEven(readNumeric(ints, tmp).float() * scale)}
 				}
 				return numeric{isFloat: true, f: math.RoundToEven((v.float() - off) * scale)}
 			})
 		}
 		f.decode = func(a *NDArray, from, to DataType) *NDArray {
+			off, scale := weak(from, off), weak(from, scale)
 			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
 				if from.Kind == KindFloat {
 					return numeric{isFloat: true, f: floatOp(from, add, floatOp(from, div, v.f, scale), off)}
@@ -537,6 +552,10 @@ func init() {
 		}
 		bits := math.Ceil(math.Log2(math.Pow(10, -exp)))
 		scale := math.Pow(2, bits)
+		// numcodecs rounds the scale to dtype as well. It is a power of two,
+		// so that matters only where it is too large for the type, as for 5
+		// digits in a float16. numcodecs then makes every number NaN. The
+		// scale is not rounded here, which keeps the numbers near zero.
 		f.encode = func(a *NDArray, from, to DataType) *NDArray {
 			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
 				x := roundTo(from, math.RoundToEven(floatOp(from, mul, scale, v.f)))
