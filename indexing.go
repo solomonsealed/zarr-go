@@ -481,17 +481,25 @@ func gatherFrom(out *NDArray, outStrides []uint64, c *NDArray, base uint64, p pr
 	})
 }
 
-// fillProjected stores the fill value at the projected positions of a chunk of
-// the given shape in out.
-func fillProjected(out *NDArray, outStrides, chunkShape []uint64, p projection, fill fillValue) {
+// fillProjected stores fill, unless it is nil, at the projected positions of a
+// chunk of the given shape in out.
+func fillProjected(out *NDArray, outStrides, chunkShape []uint64, p projection, fill *fillValue) {
+	if fill == nil {
+		return
+	}
 	es := uint64(out.DataType.Size)
 	p.walk(chunkShape, outStrides, func(_, _, oi, ostep, n uint64) {
-		for k := uint64(0); k < n; k++ {
-			o := oi + k*ostep
-			if out.Strings != nil {
-				out.Strings[o] = fill.str
-			} else {
-				copy(out.Data[o*es:(o+1)*es], fill.fixed)
+		switch {
+		case out.Strings != nil:
+			for k := uint64(0); k < n; k++ {
+				out.Strings[oi+k*ostep] = fill.str
+			}
+		case ostep == 1:
+			fillBytes(out.Data[oi*es:(oi+n)*es], fill.fixed)
+		default:
+			for k := uint64(0); k < n; k++ {
+				o := (oi + k*ostep) * es
+				copy(out.Data[o:o+es], fill.fixed)
 			}
 		}
 	})

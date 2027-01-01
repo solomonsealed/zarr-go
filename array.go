@@ -273,8 +273,8 @@ func (a *Array) Get(ctx context.Context, sel ...DimSelector) (*NDArray, error) {
 	if !canAllocate(shape, a.meta.DataType) {
 		return nil, fmt.Errorf("zarr: selection of shape %v is too large", squeezed)
 	}
-	out := newFilled(shape, a.meta.DataType, a.meta.fill)
-	if err := a.readTasks(ctx, orthoTasks(ctx, a.meta.grid, ds), out, stridesOf(shape)); err != nil {
+	out := newZeroed(shape, a.meta.DataType)
+	if err := a.readTasks(ctx, orthoTasks(ctx, a.meta.grid, ds), out, stridesOf(shape), a.fillOfZeroed()); err != nil {
 		return nil, err
 	}
 	if squeezed == nil {
@@ -342,8 +342,8 @@ func (a *Array) GetCoordinates(ctx context.Context, coords ...[]int64) (*NDArray
 	if err != nil {
 		return nil, err
 	}
-	out := newFilled([]uint64{uint64(len(points))}, a.meta.DataType, a.meta.fill)
-	if err := a.readTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points)), out, []uint64{1}); err != nil {
+	out := newZeroed([]uint64{uint64(len(points))}, a.meta.DataType)
+	if err := a.readTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points)), out, []uint64{1}, a.fillOfZeroed()); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -378,8 +378,8 @@ func (a *Array) GetMask(ctx context.Context, mask *NDArray) (*NDArray, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := newFilled(shape, a.meta.DataType, a.meta.fill)
-	if err := a.readTasks(ctx, slices.Values(tasks), out, []uint64{1}); err != nil {
+	out := newZeroed(shape, a.meta.DataType)
+	if err := a.readTasks(ctx, slices.Values(tasks), out, []uint64{1}, a.fillOfZeroed()); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -433,8 +433,18 @@ func (a *Array) ReadChunk(ctx context.Context, coords []uint64) (*NDArray, error
 	return c, nil
 }
 
-// readTasks reads the selected parts of chunks into out.
-func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *NDArray, outStrides []uint64) error {
+// fillOfZeroed returns what readTasks has to store for missing chunks in an
+// array that newZeroed made: nothing if the fill value is zero.
+func (a *Array) fillOfZeroed() *fillValue {
+	if a.meta.fill.str == "" && allZero(a.meta.fill.fixed) {
+		return nil
+	}
+	return &a.meta.fill
+}
+
+// readTasks reads the selected parts of chunks into out. Where a chunk, or an
+// inner chunk of a shard, is missing, it stores fill, or nothing if that is nil.
+func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *NDArray, outStrides []uint64, fill *fillValue) error {
 	p := newPool(ctx, a.concurrency)
 	sc := a.pipe.sharding()
 	// The pools of a shard's read nest in this one, so their store calls
@@ -447,17 +457,21 @@ func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *N
 			if sc != nil {
 				// Separate pool inside: waiting on the outer one from a
 				// task could deadlock.
-				if err := sc.readPartial(p.ctx, io.source(a.chunkBytes(t.coords)), spec, t.proj, out, outStrides, a.concurrency, coding, a.indexes.of(t.coords)); err != nil {
+				if err := sc.readPartial(p.ctx, io.source(a.chunkBytes(t.coords)), spec, t.proj, out, outStrides, a.concurrency, coding, a.indexes.of(t.coords), fill); err != nil {
 					return fmt.Errorf("zarr: reading shard %v: %w", t.coords, err)
 				}
 				return nil
 			}
 			if raw != nil {
-				return a.readRaw(p.ctx, raw, t, spec, out, outStrides)
+				return a.readRaw(p.ctx, raw, t, spec, out, outStrides, fill)
 			}
 			data, ok, err := a.src.GetChunk(p.ctx, t.coords, ByteRange{})
-			if err != nil || !ok {
+			if err != nil {
 				return err
+			}
+			if !ok {
+				fillProjected(out, outStrides, spec.Shape, t.proj, fill)
+				return nil
 			}
 			c, err := a.pipe.decodeChunk(p.ctx, data, spec, true, coding)
 			if err != nil {
@@ -490,8 +504,8 @@ const partGain = 1 << 20
 // only for the bytes from the first selected element to the last one. But a
 // chunk of the wrong size has to be an error all the same: if the store does
 // not tell the right size with the part, or cannot return it, the whole chunk
-// is read and checked.
-func (a *Array) readRaw(ctx context.Context, b *bytesCodec, t chunkTask, spec ChunkSpec, out *NDArray, outStrides []uint64) error {
+// is read and checked. For a missing chunk it stores fill, as readTasks does.
+func (a *Array) readRaw(ctx context.Context, b *bytesCodec, t chunkTask, spec ChunkSpec, out *NDArray, outStrides []uint64, fill *fillValue) error {
 	es := uint64(spec.DataType.Size)
 	lo, hi := t.proj.extent(spec.Shape)
 	size, part := int64(numElements(spec.Shape)*es), int64((hi-lo)*es)
@@ -502,8 +516,11 @@ func (a *Array) readRaw(ctx context.Context, b *bytesCodec, t chunkTask, spec Ch
 		data, ok, err := a.src.GetChunk(ctx, t.coords, ByteRange{Offset: int64(lo * es), Length: part})
 		switch {
 		case errors.Is(err, ErrOutOfRange), errors.Is(err, errors.ErrUnsupported):
-		case err != nil || !ok:
+		case err != nil:
 			return err
+		case !ok:
+			fillProjected(out, outStrides, spec.Shape, t.proj, fill)
+			return nil
 		case info().Size == size && int64(len(data)) == part:
 			a.parts.CompareAndSwap(partsUntried, partsWork)
 			c, err := b.decode(data, spec.withShape([]uint64{hi - lo}), false, true)
@@ -517,8 +534,12 @@ func (a *Array) readRaw(ctx context.Context, b *bytesCodec, t chunkTask, spec Ch
 	}
 	reportCtx, info := expectReport(ctx)
 	data, ok, err := a.src.GetChunk(reportCtx, t.coords, ByteRange{})
-	if err != nil || !ok {
+	if err != nil {
 		return err
+	}
+	if !ok {
+		fillProjected(out, outStrides, spec.Shape, t.proj, fill)
+		return nil
 	}
 	c, err := b.decode(data, spec, false, true)
 	if err != nil {

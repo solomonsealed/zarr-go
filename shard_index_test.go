@@ -13,8 +13,8 @@ import (
 	"testing"
 )
 
-// hashStore reports the hash of each value as its version, unless it is
-// silent, and counts what is read.
+// hashStore reports the size of each value and its hash as the version, unless
+// it is silent, and counts what is read.
 type hashStore struct {
 	*MemoryStore
 	silent bool
@@ -27,7 +27,7 @@ type hashStore struct {
 func (s *hashStore) Get(ctx context.Context, key string, r ByteRange) ([]byte, bool, error) {
 	v, ok, err := s.MemoryStore.Get(ctx, key, ByteRange{})
 	if ok && !s.silent {
-		ReportValue(ctx, ValueInfo{Version: fmt.Sprintf("%x", sha256.Sum256(v))})
+		ReportValue(ctx, ValueInfo{Size: int64(len(v)), Version: fmt.Sprintf("%x", sha256.Sum256(v))})
 	}
 	if ok {
 		v, err = r.Slice(v)
@@ -146,9 +146,15 @@ func TestShardIndexCacheSeesWrites(t *testing.T) {
 // A shard that is replaced or deleted between the requests of a read that uses
 // a kept index: the read starts over, and nothing of the old shard is left.
 func TestShardReplacedDuringRead(t *testing.T) {
+	for _, fill := range []string{"none", ""} {
+		t.Run(fmt.Sprintf("fill value %q", fill), func(t *testing.T) { shardReplacedDuringRead(t, fill) })
+	}
+}
+
+func shardReplacedDuringRead(t *testing.T, fill string) {
 	ctx := context.Background()
 	s := &hashStore{MemoryStore: NewMemoryStore()}
-	a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{7}, ChunkShape: []uint64{1}, ShardShape: []uint64{7}, DataType: "string", FillValue: "none", Compressors: []CodecSpec{}},
+	a, err := CreateArray(ctx, s, "a", ArraySpec{Shape: []uint64{7}, ChunkShape: []uint64{1}, ShardShape: []uint64{7}, DataType: "string", FillValue: fill, Compressors: []CodecSpec{}},
 		&CreateOptions{Options: Options{ShardIndexCacheBytes: 1 << 20, Concurrency: 1}})
 	must(t, err)
 	// The even strings take one request each: those between them are too long
@@ -167,7 +173,7 @@ func TestShardReplacedDuringRead(t *testing.T) {
 		must(t, err)
 		return b
 	}
-	old, replaced := []string{"a", "b", "c", "d"}, []string{"none", "longer", "none", "words"}
+	old, replaced := []string{"a", "b", "c", "d"}, []string{fill, "longer", fill, "words"}
 	next, first := shard(replaced...), shard(old...)
 	for _, c := range []struct {
 		what   string
@@ -175,7 +181,7 @@ func TestShardReplacedDuringRead(t *testing.T) {
 		want   []string
 	}{
 		{"replaced", func() error { return s.Set(ctx, "a/c/0", next) }, replaced},
-		{"deleted", func() error { return s.Delete(ctx, "a/c/0") }, []string{"none", "none", "none", "none"}},
+		{"deleted", func() error { return s.Delete(ctx, "a/c/0") }, []string{fill, fill, fill, fill}},
 	} {
 		for at := 1; at <= 4; at++ {
 			must(t, s.Set(ctx, "a/c/0", first))
