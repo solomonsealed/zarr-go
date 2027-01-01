@@ -466,7 +466,7 @@ func checkWritable(m *Metadata) error {
 }
 
 func (s ArraySpec) buildV2(dt DataType, big bool, shape, chunks []uint64, fill fillValue, attrs any, opts *Options) (*Metadata, error) {
-	var fillJ any = fillJSON(dt, fill, 2)
+	fillJ := v2FillJSON(dt, fill, big)
 	if raw, ok := s.FillValue.(json.RawMessage); ok && string(raw) == "null" {
 		fillJ = nil // an explicit null: readers use the type's default
 	}
