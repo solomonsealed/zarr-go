@@ -323,45 +323,75 @@ func (p orthoProj) covers(shape []uint64) bool {
 	return true
 }
 
+// walkAxis is a dimension of a walk with more than one position: n positions
+// that are a fixed distance apart in the chunk and in the output, or, if list
+// is not nil, its explicit positions, in units of cstep and ostep.
+type walkAxis struct {
+	n, cstep, ostep uint64
+	list            *dimProj
+}
+
+// walk merges neighbouring dimensions that are contiguous in the chunk and in
+// the output, and leaves out those with one position, so that fn receives runs
+// as long as possible: one for a chunk copied whole into rows of its own length,
+// a row of pixels rather than single pixels for images with bands last.
 func (p orthoProj) walk(chunkShape, outStrides []uint64, fn func(c, cstep, o, ostep, n uint64)) {
-	nd := len(p)
-	if nd == 0 {
-		fn(0, 1, 0, 1, 1)
-		return
-	}
-	for _, d := range p {
-		if d.len() == 0 {
+	cst := stridesOf(chunkShape)
+	var buf [6]walkAxis
+	axes := buf[:0]
+	var cb, ob uint64 // offsets of the first element
+	for d := range p {
+		q := &p[d]
+		n := q.len()
+		if n == 0 {
 			return
 		}
-	}
-	cst := stridesOf(chunkShape)
-	last := p[nd-1]
-	idx := make([]uint64, nd-1)
-	for {
-		var cb, ob uint64
-		for d := 0; d < nd-1; d++ {
-			c, o := p[d].at(idx[d])
+		if n == 1 {
+			c, o := q.at(0)
 			cb += c * cst[d]
 			ob += o * outStrides[d]
+			continue
 		}
-		if last.in == nil {
-			fn(cb+last.start*cst[nd-1], last.step*cst[nd-1], ob+last.out*outStrides[nd-1], outStrides[nd-1], last.n)
-		} else {
-			for i := range last.in {
-				fn(cb+last.in[i]*cst[nd-1], 1, ob+last.outp[i]*outStrides[nd-1], 1, 1)
-			}
+		if q.in != nil {
+			axes = append(axes, walkAxis{n: n, cstep: cst[d], ostep: outStrides[d], list: q})
+			continue
 		}
-		d := nd - 2
-		for ; d >= 0; d-- {
-			idx[d]++
-			if idx[d] < p[d].len() {
-				break
-			}
-			idx[d] = 0
+		cb += q.start * cst[d]
+		ob += q.out * outStrides[d]
+		x := walkAxis{n: n, cstep: q.step * cst[d], ostep: outStrides[d]}
+		if k := len(axes) - 1; k >= 0 && axes[k].list == nil && axes[k].cstep == n*x.cstep && axes[k].ostep == n*x.ostep {
+			x.n *= axes[k].n // the dimension before steps to where this one ends
+			axes[k] = x
+			continue
 		}
-		if d < 0 {
-			return
+		axes = append(axes, x)
+	}
+	if len(axes) == 0 {
+		fn(cb, 1, ob, 1, 1)
+		return
+	}
+	walkAxes(axes, cb, ob, fn)
+}
+
+// walkAxes calls fn for the positions along axes, in C order, from the offsets
+// cb in the chunk and ob in the output on.
+func walkAxes(axes []walkAxis, cb, ob uint64, fn func(c, cstep, o, ostep, n uint64)) {
+	x := axes[0]
+	switch {
+	case len(axes) > 1 && x.list != nil:
+		for i, c := range x.list.in {
+			walkAxes(axes[1:], cb+c*x.cstep, ob+x.list.outp[i]*x.ostep, fn)
 		}
+	case len(axes) > 1:
+		for i := uint64(0); i < x.n; i++ {
+			walkAxes(axes[1:], cb+i*x.cstep, ob+i*x.ostep, fn)
+		}
+	case x.list != nil:
+		for i, c := range x.list.in {
+			fn(cb+c*x.cstep, 1, ob+x.list.outp[i]*x.ostep, 1, 1)
+		}
+	default:
+		fn(cb, x.cstep, ob, x.ostep, x.n)
 	}
 }
 
@@ -447,10 +477,7 @@ func gatherFrom(out *NDArray, outStrides []uint64, c *NDArray, base uint64, p pr
 			copy(out.Data[oi*es:(oi+n)*es], c.Data[ci*es:(ci+n)*es])
 			return
 		}
-		for k := uint64(0); k < n; k++ {
-			o, s := (oi+k*ostep)*es, (ci+k*cstep)*es
-			copy(out.Data[o:o+es], c.Data[s:s+es])
-		}
+		copyRuns(out.Data[oi*es:], c.Data[ci*es:], es, axis{n, cstep * es, ostep * es}, nil)
 	})
 }
 
@@ -485,10 +512,7 @@ func scatter(c *NDArray, data *NDArray, dataStrides []uint64, p projection) {
 			copy(c.Data[ci*es:(ci+n)*es], data.Data[oi*es:(oi+n)*es])
 			return
 		}
-		for k := uint64(0); k < n; k++ {
-			d, s := (ci+k*cstep)*es, (oi+k*ostep)*es
-			copy(c.Data[d:d+es], data.Data[s:s+es])
-		}
+		copyRuns(c.Data[ci*es:], data.Data[oi*es:], es, axis{n, ostep * es, cstep * es}, nil)
 	})
 }
 
