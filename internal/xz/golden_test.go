@@ -3,7 +3,6 @@ package xz
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,10 +110,6 @@ func TestGoldenDecode(t *testing.T) {
 			if c.Error {
 				if err == nil {
 					t.Fatalf("decoded %d bytes, want an error (%s)", len(got), c.Note)
-				}
-				var pe *panicError
-				if errors.As(err, &pe) {
-					t.Fatalf("panic inside the LZMA decoder: %v", err)
 				}
 				return
 			}

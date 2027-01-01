@@ -4,20 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
-	"io"
-	"strings"
+	"math"
+	"slices"
+	"sync"
 
 	"github.com/ulikunitz/xz/lzma"
 )
-
-// maxRatio bounds how much output one byte of LZMA input can produce: with
-// probabilities saturated at 2017/2048 the cheapest symbol (a 273-byte rep0
-// match, 14 binary decisions) costs ~0.31 bits, i.e. ~7100 output bytes per
-// input byte. Dictionaries never need to be larger than
-// maxRatio*len(input), which bounds memory for small hostile inputs that
-// declare huge dictionaries. The factor 32768 leaves a wide safety margin.
-const maxRatio = 1 << 15
 
 const minDictCap = 4096
 
@@ -33,53 +25,6 @@ type sizes struct {
 
 var unknownSizes = sizes{-1, -1}
 
-// A match can only refer to bytes already decoded in this block.
-// Keep the dictionary bounded by the remaining output budget too.
-func boundedDict(size uint32, start, maxBytes int) uint32 {
-	if maxBytes >= 0 && uint64(maxBytes-start) < uint64(size) {
-		return uint32(maxBytes - start)
-	}
-	return size
-}
-
-// dictCaps returns the dictionary capacity to try first and the largest one
-// that can be needed. A dictionary never needs to exceed the output size, so
-// full is the declared size capped by the known size and by
-// maxRatio*len(input). With only an index hint, both are the hinted size.
-// With nothing known, first is a modest multiple of the input size; a
-// too-small dictionary can only make decoding fail (a match distance beyond
-// it is rejected), never produce wrong output, so callers retry with full
-// after such a failure.
-func dictCaps(declared uint32, sz sizes, inputLen int) (first, full int) {
-	clamp := func(c int64) int {
-		if c < minDictCap {
-			c = minDictCap
-		}
-		return int(c)
-	}
-	f := int64(declared)
-	if sz.known >= 0 && sz.known < f {
-		f = sz.known
-	}
-	if b := int64(inputLen) * maxRatio; b < f {
-		f = b
-	}
-	full = clamp(f)
-	switch {
-	case sz.known >= 0:
-		return full, full
-	case sz.hint >= 0:
-		// The index size is exact for any valid stream, and the index is
-		// validated after decoding, so no retry: a block that needs more
-		// is corrupt either way.
-		first = clamp(min(f, sz.hint))
-		return first, first
-	default:
-		first = clamp(min(f, max(1<<16, 16*int64(inputLen))))
-	}
-	return first, full
-}
-
 // outputHint is the output size to preallocate: the expected size, but
 // not more than max(1 MiB, 64*inputLen) so that a lying header or index
 // cannot force a huge allocation up front (larger outputs grow normally).
@@ -94,98 +39,23 @@ func outputHint(sz sizes, inputLen int) int {
 	return int(min(h, max(1<<20, 64*int64(inputLen))))
 }
 
-// withRetry runs decode with the first dictionary capacity and, if that
-// fails because a match reached beyond the dictionary (the only way a
-// too-small dictionary shows up in github.com/ulikunitz/xz/lzma: its
-// decoderDict.writeMatch rejects the distance), again with the full one.
-// TestFarMatchRetry covers this path.
-func withRetry(out []byte, first, full int, decode func(out []byte, dictCap int) ([]byte, int, error)) ([]byte, int, error) {
-	start := len(out)
-	res, n, err := decode(out, first)
-	if err != nil && first < full && errors.Is(err, ErrCorrupt) && strings.Contains(err.Error(), "distance out of range") {
-		res, n, err = decode(res[:start], full)
-	}
-	return res, n, err
-}
-
-// panicError wraps a panic raised inside the third-party LZMA code so that
-// corrupt input can never crash the caller.
-type panicError struct{ v any }
-
-func (p *panicError) Error() string {
-	return fmt.Sprintf("xz: internal error in LZMA decoder: %v", p.v)
-}
-func (p *panicError) Unwrap() error { return ErrCorrupt }
-
-// mapLZMAError classifies errors from the ulikunitz decoder.
-func mapLZMAError(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
-		return ErrTruncated
-	case errors.Is(err, ErrCorrupt), errors.Is(err, ErrTruncated), errors.Is(err, ErrMemLimit):
-		return err
-	}
-	return errorf(ErrCorrupt, "%v", err)
-}
-
-// readAll drains r into out. limit >= 0 is the exact number of bytes the
-// stream must produce (more is an error, reported as soon as it happens).
-// maxBytes applies to the entire result, including previous streams.
-func readAll(out []byte, r io.Reader, limit int64, hint, maxBytes int) (res []byte, err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			res, err = out, &panicError{p}
-		}
-	}()
-	start := len(out)
+// room returns how many bytes out can still take, or -1 if maxBytes is no
+// limit, and out with space for the output size expected.
+func room(out []byte, sz sizes, inputLen, maxBytes int) ([]byte, int) {
+	hint := outputHint(sz, inputLen)
+	left := -1
 	if maxBytes >= 0 {
-		hint = min(hint, maxBytes-start)
+		left = maxBytes - len(out)
+		hint = min(hint, left)
 	}
-	if hint > 0 && cap(out)-len(out) < hint {
-		grown := make([]byte, len(out), len(out)+hint)
-		copy(grown, out)
-		out = grown
+	if len(out) == 0 && cap(out) < hint {
+		return make([]byte, 0, hint), left
 	}
-	for {
-		if cap(out)-len(out) < 4096 {
-			grow := 4096 + len(out)/2
-			if maxBytes >= 0 && grow > maxBytes-len(out) {
-				grow = maxBytes - len(out) + 1
-			}
-			out = append(out, make([]byte, grow)...)[:len(out)]
-		}
-		buf := out[len(out):cap(out)]
-		if maxBytes >= 0 && len(buf) > maxBytes-len(out) {
-			buf = buf[:maxBytes-len(out)+1]
-		}
-		if limit >= 0 {
-			// Ask for at most one byte beyond the limit, without adding to
-			// the limit: an .xz block header can declare 2^63-1 bytes.
-			if rem := limit - int64(len(out)-start); int64(len(buf))-1 > rem {
-				buf = buf[:rem+1]
-			}
-		}
-		n, rerr := r.Read(buf)
-		out = out[:len(out)+n]
-		if maxBytes >= 0 && len(out) > maxBytes {
-			return out, ErrOutputLimit
-		}
-		if limit >= 0 && int64(len(out)-start) > limit {
-			return out, errorf(ErrCorrupt, "uncompressed data exceeds the declared size %d", limit)
-		}
-		if rerr == io.EOF {
-			return out, nil
-		}
-		if rerr != nil {
-			return out, mapLZMAError(rerr)
-		}
-		if n == 0 {
-			return out, errorf(ErrCorrupt, "LZMA decoder made no progress")
-		}
-	}
+	return slices.Grow(out, hint), left
 }
+
+// lzmaStates holds decoder states, 28 KB each, for reuse.
+var lzmaStates = sync.Pool{New: func() any { return new(lzmaState) }}
 
 // decodeLZMA2 decodes an LZMA2 chunk sequence (up to and including its end
 // marker) from the start of in, appending the output to out. It returns the
@@ -194,37 +64,114 @@ func decodeLZMA2(out, in []byte, dictSize uint32, sz sizes, maxBytes int) ([]byt
 	if dictSize > MaxDictSize {
 		return out, 0, errorf(ErrMemLimit, "LZMA2 dictionary size %d exceeds %d", dictSize, uint32(MaxDictSize))
 	}
-	if len(in) == 0 {
-		return out, 0, ErrTruncated
-	}
-	first, full := dictCaps(boundedDict(dictSize, len(out), maxBytes), sz, len(in))
-	return withRetry(out, first, full, func(out []byte, dictCap int) (res []byte, n int, err error) {
-		start := len(out)
-		br := bytes.NewReader(in)
-		var r *lzma.Reader2
-		func() {
-			defer func() {
-				if p := recover(); p != nil {
-					err = &panicError{p}
-				}
-			}()
-			r, err = lzma.Reader2Config{DictCap: dictCap}.NewReader2(br)
-		}()
-		if err != nil {
-			return out, 0, mapLZMAError(err)
-		}
-		out, err = readAll(out, r, sz.known, outputHint(sz, len(in)), maxBytes)
-		if err != nil {
-			return out, 0, err
-		}
-		if !r.EOS() {
+	s := lzmaStates.Get().(*lzmaState)
+	defer lzmaStates.Put(s)
+	start := len(out)
+	out, _ = room(out, sz, len(in), maxBytes)
+	base := start // where the dictionary starts
+	needDict, needProps := true, true
+	pos := 0
+	for {
+		if pos >= len(in) {
 			return out, 0, ErrTruncated
 		}
-		if sz.known >= 0 && int64(len(out)-start) != sz.known {
-			return out, 0, errorf(ErrCorrupt, "uncompressed size %d does not match the declared %d", len(out)-start, sz.known)
+		control := in[pos]
+		if control == 0 {
+			pos++
+			break
 		}
-		return out, len(in) - br.Len(), nil
-	})
+		head := 3
+		switch {
+		case control == 1 || control >= 0xE0: // the dictionary starts anew
+			needDict, needProps = false, true
+			base = len(out)
+		case needDict:
+			return out, 0, errorf(ErrCorrupt, "the first LZMA2 chunk does not reset the dictionary")
+		}
+		if control >= 0x80 {
+			head = 5
+			if control >= 0xC0 {
+				head = 6
+			} else if needProps {
+				return out, 0, errorf(ErrCorrupt, "LZMA2 chunk without properties")
+			}
+		} else if control > 2 {
+			return out, 0, errorf(ErrCorrupt, "invalid LZMA2 control byte 0x%02x", control)
+		}
+		if len(in)-pos < head {
+			return out, 0, ErrTruncated
+		}
+		hdr := in[pos : pos+head]
+		pos += head
+		size := int(binary.BigEndian.Uint16(hdr[1:])) + 1
+		if control >= 0x80 {
+			size += int(control&0x1F) << 16
+		}
+		if sz.known >= 0 && int64(len(out)-start+size) > sz.known {
+			return out, 0, errorf(ErrCorrupt, "uncompressed data exceeds the declared size %d", sz.known)
+		}
+		// A chunk that exceeds the limit is decoded up to it, as the data may
+		// be corrupt before.
+		whole := size
+		if maxBytes >= 0 {
+			size = min(size, maxBytes-len(out))
+		}
+		if control < 0x80 {
+			if len(in)-pos < size {
+				return out, 0, ErrTruncated
+			}
+			if size < whole {
+				return out, 0, ErrOutputLimit
+			}
+			out = append(out, in[pos:pos+size]...)
+			pos += size
+			continue
+		}
+		csize := int(binary.BigEndian.Uint16(hdr[3:])) + 1
+		if control >= 0xC0 {
+			p := hdr[5]
+			lc, lp, pb := uint32(p)%9, uint32(p)%45/9, uint32(p)/45
+			if p >= 225 || lc+lp > 4 {
+				return out, 0, errorf(ErrCorrupt, "invalid LZMA2 properties byte 0x%02x", p)
+			}
+			s.setProps(lc, lp, pb)
+			needProps = false
+		}
+		if control >= 0xA0 {
+			s.reset()
+		}
+		chunk := in[pos:min(pos+csize, len(in))]
+		var r rangeDecoder
+		err := r.init(chunk)
+		if err == nil {
+			out = slices.Grow(out, size) // at most 2 MiB
+			end, limit := len(out)+size, -1
+			if size < whole {
+				end, limit = limit, end
+			}
+			var marker bool
+			out, marker, err = s.decode(&r, out, base, end, max(dictSize, minDictCap), limit)
+			if err == nil && marker {
+				err = errorf(ErrCorrupt, "LZMA end marker in an LZMA2 chunk")
+			}
+		}
+		if err == nil && (r.pos != csize || r.code != 0) {
+			err = errorf(ErrCorrupt, "LZMA2 chunk of %d bytes ends after %d", csize, r.pos)
+		}
+		if err != nil {
+			if err == ErrTruncated && pos+csize < len(in) {
+				// The chunk takes more than it declares. Without more input,
+				// liblzma cannot tell that from a stream that is cut off.
+				err = errorf(ErrCorrupt, "LZMA2 chunk ends early")
+			}
+			return out, 0, err
+		}
+		pos += csize
+	}
+	if sz.known >= 0 && int64(len(out)-start) != sz.known {
+		return out, 0, errorf(ErrCorrupt, "uncompressed size %d does not match the declared %d", len(out)-start, sz.known)
+	}
+	return out, pos, nil
 }
 
 // lzmaProps converts and validates lc/lp/pb.
@@ -240,108 +187,55 @@ func lzmaProps(o lzmaOptions) (lzma.Properties, error) {
 // otherwise the stream ends after size bytes (an end marker may follow).
 // It returns the number of input bytes consumed.
 func decodeLZMA1(out, in []byte, o lzmaOptions, size int64, maxBytes int) (res []byte, n int, err error) {
-	props, err := lzmaProps(o)
-	if err != nil {
+	if _, err := lzmaProps(o); err != nil {
 		return out, 0, err
 	}
 	if o.dictSize > MaxDictSize {
 		return out, 0, errorf(ErrMemLimit, "LZMA dictionary size %d exceeds %d", o.dictSize, uint32(MaxDictSize))
 	}
-	if size == 0 {
-		// The ulikunitz decoder always decodes one symbol before checking
-		// the size; liblzma accepts a finished range coder (or an end
-		// marker) here, so handle that case directly.
-		if len(in) < 5 {
-			return out, 0, ErrTruncated
-		}
-		if in[0] != 0 {
-			return out, 0, errorf(ErrCorrupt, "invalid LZMA range coder start")
-		}
-		if in[1]|in[2]|in[3]|in[4] == 0 {
-			return out, 5, nil
-		}
-		// Otherwise only an immediate end marker is acceptable.
-		start := len(out)
-		out, n, err = decodeLZMA1(out, in, o, -1, maxBytes)
-		if err == nil && len(out) != start {
-			return out[:start], 0, errorf(ErrCorrupt, "data beyond the declared size 0")
-		}
-		return out, n, err
+	var r rangeDecoder
+	if err := r.init(in); err != nil {
+		return out, 0, err
 	}
-	sz := sizes{known: size, hint: -1}
-	first, full := dictCaps(boundedDict(o.dictSize, len(out), maxBytes), sz, len(in))
-	return withRetry(out, first, full, func(out []byte, dictCap int) (res []byte, n int, err error) {
-		pr := &prefixReader{data: in}
-		pr.hdr[0] = props.Code()
-		binary.LittleEndian.PutUint32(pr.hdr[1:5], uint32(dictCap))
-		if size < 0 {
-			binary.LittleEndian.PutUint64(pr.hdr[5:13], ^uint64(0))
-		} else {
-			binary.LittleEndian.PutUint64(pr.hdr[5:13], uint64(size))
+	start := len(out)
+	out, left := room(out, sizes{known: size, hint: -1}, len(in), maxBytes)
+	s := lzmaStates.Get().(*lzmaState)
+	defer lzmaStates.Put(s)
+	s.setProps(o.lc, o.lp, o.pb)
+	s.reset()
+	dict := max(o.dictSize, minDictCap)
+	// If the declared size exceeds the limit, decode up to the limit: the data
+	// may be corrupt before.
+	end := -1
+	if size >= 0 && (left < 0 || size <= int64(left)) && size <= int64(math.MaxInt-start) {
+		end = start + int(size)
+	}
+	out, marker, err := s.decode(&r, out, start, end, dict, maxBytes)
+	if err == nil && !marker && r.code != 0 {
+		// Only the end marker may follow.
+		var more []byte
+		more, marker, err = s.decode(&r, out, start, -1, dict, len(out))
+		switch {
+		case errors.Is(err, ErrOutputLimit):
+			err = errGoesOn
+		case err == nil && len(more) != len(out):
+			err = errGoesOn
 		}
-		var r *lzma.Reader
-		func() {
-			defer func() {
-				if p := recover(); p != nil {
-					err = &panicError{p}
-				}
-			}()
-			r, err = lzma.ReaderConfig{DictCap: dictCap}.NewReader(pr)
-		}()
-		if err != nil {
-			return out, 0, mapLZMAError(err)
-		}
-		start := len(out)
-		out, err = readAll(out, r, size, outputHint(sz, len(in)), maxBytes)
-		if err != nil {
-			return out, 0, err
-		}
-		if size >= 0 && int64(len(out)-start) != size {
-			return out, 0, errorf(ErrCorrupt, "uncompressed size %d does not match the declared %d", len(out)-start, size)
-		}
-		return out, pr.pos, nil
-	})
+	}
+	if err == nil && marker && r.code != 0 {
+		err = errorf(ErrCorrupt, "data after the LZMA end marker")
+	}
+	if err != nil {
+		return out, 0, err
+	}
+	if size >= 0 && int64(len(out)-start) != size {
+		return out, 0, errorf(ErrCorrupt, "uncompressed size %d does not match the declared %d", len(out)-start, size)
+	}
+	return out, r.pos, nil
 }
 
-// prefixReader serves a synthesized 13-byte .lzma header followed by data,
-// without copying data. It implements io.ByteReader so that the LZMA
-// decoder reads exactly the bytes it needs; pos is the number of data bytes
-// consumed.
-type prefixReader struct {
-	hdr  [lzma.HeaderLen]byte
-	hpos int
-	data []byte
-	pos  int
-}
-
-func (r *prefixReader) Read(p []byte) (int, error) {
-	n := 0
-	if r.hpos < len(r.hdr) {
-		n = copy(p, r.hdr[r.hpos:])
-		r.hpos += n
-	}
-	if n < len(p) {
-		k := copy(p[n:], r.data[r.pos:])
-		r.pos += k
-		n += k
-	}
-	if n == 0 && len(p) > 0 {
-		return 0, io.EOF
-	}
-	return n, nil
-}
-
-func (r *prefixReader) ReadByte() (byte, error) {
-	if r.hpos < len(r.hdr) {
-		r.hpos++
-		return r.hdr[r.hpos-1], nil
-	}
-	if r.pos >= len(r.data) {
-		return 0, io.EOF
-	}
-	r.pos++
-	return r.data[r.pos-1], nil
-}
+// errGoesOn is returned when data follows where a stream should end.
+var errGoesOn = errorf(ErrCorrupt, "data beyond the declared size")
 
 // encodeDictCap returns the dictionary capacity for the encoder: the
 // requested size shrunk to the input size (matches can never reach further
