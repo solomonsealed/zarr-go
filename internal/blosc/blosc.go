@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/solomonsealed/zarr-go/internal/lz4"
 	"github.com/solomonsealed/zarr-go/internal/zstdenc"
@@ -257,13 +258,16 @@ func Compress(src []byte, o Options) ([]byte, error) {
 	}
 
 	// initialize_context_compression.
+	dest := getWork(nbytes + headerLen) // numcodecs' destination size
+	defer putWork(dest)
 	c := &cctx{
 		code:     code,
 		clevel:   clevel,
 		typesize: typesize,
 		src:      src,
-		dest:     make([]byte, nbytes+headerLen), // numcodecs' destination size
+		dest:     *dest,
 	}
+	defer c.release()
 	c.blocksize = computeBlocksize(code, clevel, typesize, nbytes, o.BlockSize)
 	c.nblocks = nbytes / c.blocksize
 	c.leftover = nbytes % c.blocksize
@@ -310,17 +314,36 @@ func Compress(src []byte, o Options) ([]byte, error) {
 	}
 	if ntbytes == 0 {
 		// Incompressible (or clevel 0 / tiny buffer): store a plain copy.
-		c.flags |= flagMemcpyed
-		copy(d[headerLen:], src)
-		ntbytes = headerLen + nbytes
+		d[2] = c.flags | flagMemcpyed
+		binary.LittleEndian.PutUint32(d[12:], uint32(headerLen+nbytes))
+		return append(append(make([]byte, 0, headerLen+nbytes), d[:headerLen]...), src...), nil
 	}
 	d[2] = c.flags
 	binary.LittleEndian.PutUint32(d[12:], uint32(ntbytes))
-	if ntbytes < len(d)-len(d)/8 {
-		// Do not pin the len(src)-sized work buffer.
-		return append([]byte(nil), d[:ntbytes]...), nil
+	return append([]byte(nil), d[:ntbytes]...), nil
+}
+
+// workBufs holds work buffers for reuse. A chunk needs up to three of about
+// its own size, which would otherwise be cleared and collected every time.
+// They hold old data, so whoever takes one reads only what it has written.
+var workBufs = sync.Pool{New: func() any { return new([]byte) }}
+
+// maxWork is the size above which a work buffer is not kept.
+const maxWork = 32 << 20
+
+func getWork(n int) *[]byte {
+	b := workBufs.Get().(*[]byte)
+	if cap(*b) < n {
+		*b = make([]byte, n)
 	}
-	return d[:ntbytes:ntbytes], nil
+	*b = (*b)[:n]
+	return b
+}
+
+func putWork(b *[]byte) {
+	if b != nil && cap(*b) <= maxWork {
+		workBufs.Put(b)
+	}
 }
 
 // cctx holds the compression state (struct blosc_context).
@@ -330,8 +353,13 @@ type cctx struct {
 	src, dest              []byte
 	blocksize              int
 	nblocks, leftover      int
-	tmp, tmp2              []byte // shuffle output, bitshuffle scratch
+	tmp, tmp2              *[]byte // shuffle output, bitshuffle scratch
 	zstd                   *zstdenc.Encoder
+}
+
+func (c *cctx) release() {
+	putWork(c.tmp)
+	putWork(c.tmp2)
 }
 
 // serial is serial_blosc() for compression. It returns the total frame size,
@@ -373,10 +401,10 @@ func (c *cctx) block(src []byte, leftoverblock bool, ntbytes int) (int, error) {
 		shuffle(typesize, src, data)
 	} else if c.flags&flagBitShuffle != 0 && bsize >= typesize {
 		data = c.scratch(bsize)
-		if cap(c.tmp2) < bsize {
-			c.tmp2 = make([]byte, c.blocksize)
+		if c.tmp2 == nil {
+			c.tmp2 = getWork(c.blocksize)
 		}
-		bitshuffle(typesize, src, data, c.tmp2[:bsize])
+		bitshuffle(typesize, src, data, (*c.tmp2)[:bsize])
 	}
 
 	nsplits := 1
@@ -427,10 +455,10 @@ func (c *cctx) block(src []byte, leftoverblock bool, ntbytes int) (int, error) {
 }
 
 func (c *cctx) scratch(n int) []byte {
-	if cap(c.tmp) < n {
-		c.tmp = make([]byte, c.blocksize)
+	if c.tmp == nil {
+		c.tmp = getWork(c.blocksize)
 	}
-	return c.tmp[:n]
+	return (*c.tmp)[:n]
 }
 
 // compressSplit compresses one split into dst (len(dst) is the C maxout)
@@ -633,7 +661,11 @@ func (f *frame) decode(out []byte) error {
 		copy(out, f.src[headerLen:])
 		return nil
 	}
-	var tmp, tmp2 []byte
+	var tmp, tmp2 *[]byte
+	defer func() {
+		putWork(tmp)
+		putWork(tmp2)
+	}()
 	for j := range f.nblocks {
 		bsize, leftoverblock := f.blockSize(j)
 		dest := out[j*f.blocksize : j*f.blocksize+bsize]
@@ -642,9 +674,9 @@ func (f *frame) decode(out []byte) error {
 		target := dest
 		if doShuffle || doBitShuffle {
 			if tmp == nil {
-				tmp = make([]byte, f.blocksize)
+				tmp = getWork(f.blocksize)
 			}
-			target = tmp[:bsize]
+			target = (*tmp)[:bsize]
 		}
 		nsplits, neblock, err := f.splits(bsize, leftoverblock)
 		if err != nil {
@@ -670,9 +702,9 @@ func (f *frame) decode(out []byte) error {
 			unshuffle(f.typesize, target, dest)
 		case doBitShuffle:
 			if tmp2 == nil {
-				tmp2 = make([]byte, f.blocksize)
+				tmp2 = getWork(f.blocksize)
 			}
-			bitunshuffle(f.typesize, target, dest, f.version, tmp2[:bsize])
+			bitunshuffle(f.typesize, target, dest, f.version, (*tmp2)[:bsize])
 		}
 	}
 	return nil
