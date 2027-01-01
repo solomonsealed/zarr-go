@@ -418,7 +418,13 @@ func isFill(n *NDArray, fill fillValue) bool {
 		return true
 	}
 	es := len(fill.fixed)
-	if es == 0 {
+	if es == 0 || len(n.Data) < es {
+		return true
+	}
+	// If the first element is the fill value and each one has the bytes of the
+	// one before it, all of them are. This compares many elements at a time.
+	data := n.Data[:len(n.Data)/es*es]
+	if n.DataType.Kind != KindStruct && bytes.Equal(data[:es], fill.fixed) && bytes.Equal(data[es:], data[:len(data)-es]) {
 		return true
 	}
 	eq := elementEqual(n.DataType, fill.fixed)
