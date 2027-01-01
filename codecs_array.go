@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/big"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -122,25 +121,133 @@ func roundTo(dt DataType, f float64) float64 {
 	return f
 }
 
-// floatOp applies op in the arithmetic of float type dt (float16 and
-// narrower compute in float32 and round, as NumPy does).
-func floatOp(dt DataType, op func(a, b float64) float64, a, b float64) float64 {
+// rounder returns the function that rounds the result of an operation on
+// elements of float type dt, given in float64: float16 and narrower compute
+// in float32 and round, as NumPy does. It returns nil for float64.
+func rounder(dt DataType) func(float64) float64 {
+	ff := dt.floatFormat()
 	switch {
-	case dt.Size == 8:
-		return op(a, b)
-	case dt.Size == 4 && dt.floatFormat() == nil:
-		return float64(float32(op(a, b)))
+	case ff != nil:
+		return func(f float64) float64 { return ff.decode(ff.encode(float64(float32(f)))) }
+	case dt.Size == 4:
+		return func(f float64) float64 { return float64(float32(f)) }
+	}
+	return nil
+}
+
+// eachFloat replaces every element of x by op of it, rounded to float type
+// dt. The common types do not call a function to round.
+func eachFloat(dt DataType, x []float64, op func(float64) float64) {
+	switch round := rounder(dt); {
+	case round == nil:
+		for i, v := range x {
+			x[i] = op(v)
+		}
+	case dt.Size == 4:
+		for i, v := range x {
+			x[i] = float64(float32(op(v)))
+		}
 	default:
-		return roundTo(dt, float64(float32(op(a, b))))
+		for i, v := range x {
+			x[i] = round(op(v))
+		}
 	}
 }
 
-func sub(a, b float64) float64 { return a - b }
-func add(a, b float64) float64 { return a + b }
-func mul(a, b float64) float64 { return a * b }
-func div(a, b float64) float64 { return a / b }
-
 func elementCount(a *NDArray) int { return int(numElements(a.Shape)) }
+
+// filterBlock is how many elements the filters load, compute and store at a
+// time, so that the type of the elements is looked at once a block.
+const filterBlock = 512
+
+// mapFloats converts a to type to, computing on blocks of its elements of type
+// from as float64 numbers.
+func mapFloats(a *NDArray, from, to DataType, f func(x []float64)) *NDArray {
+	return mapBlocks(a, from, to, loadReals, f, storeReals)
+}
+
+// mapInts is mapFloats for integer types, with 64 bits that wrap.
+func mapInts(a *NDArray, from, to DataType, f func(x []uint64)) *NDArray {
+	return mapBlocks(a, from, to, loadNumbers[uint64], f, storeInts)
+}
+
+func mapBlocks[T float64 | uint64](a *NDArray, from, to DataType, load func([]T, DataType, []byte), f func([]T), store func([]byte, DataType, []T)) *NDArray {
+	n := elementCount(a)
+	out := &NDArray{Shape: a.Shape, DataType: to, Data: make([]byte, n*to.Size)}
+	var buf [filterBlock]T
+	for i := 0; i < n; i += filterBlock {
+		x := buf[:min(filterBlock, n-i)]
+		load(x, from, a.Data[i*from.Size:])
+		f(x)
+		store(out.Data[i*to.Size:], to, x)
+	}
+	return out
+}
+
+// loadReals sets x to elements of b as numeric.float gives them.
+func loadReals(x []float64, dt DataType, b []byte) {
+	if dt.Kind != KindBool {
+		loadNumbers(x, dt, b)
+		return
+	}
+	for i := range x {
+		x[i] = float64(b[i] & 1)
+	}
+}
+
+// storeReals writes x as writeNumeric does.
+func storeReals(b []byte, dt DataType, x []float64) {
+	switch {
+	case dt.Kind == KindFloat:
+		storeFloats(b, dt, x)
+	case isInt(dt):
+		var ints [filterBlock]uint64
+		for i, v := range x {
+			if v >= math.MaxInt64 {
+				ints[i] = uint64(v)
+			} else {
+				ints[i] = uint64(int64(v)) // truncates
+			}
+		}
+		storeInts(b, dt, ints[:len(x)])
+	default:
+		for i, v := range x {
+			writeNumeric(dt, b[i*dt.Size:], numeric{isFloat: true, f: v})
+		}
+	}
+}
+
+// storeInts writes the low bits of x as an integer type.
+func storeInts(b []byte, dt DataType, x []uint64) {
+	switch dt.Size {
+	case 1:
+		mask := byte(1<<intBitsOf(dt) - 1)
+		for i, v := range x {
+			b[i] = byte(v) & mask
+		}
+	case 2:
+		for i, v := range x {
+			binary.LittleEndian.PutUint16(b[2*i:], uint16(v))
+		}
+	case 4:
+		for i, v := range x {
+			binary.LittleEndian.PutUint32(b[4*i:], uint32(v))
+		}
+	default:
+		for i, v := range x {
+			binary.LittleEndian.PutUint64(b[8*i:], v)
+		}
+	}
+}
+
+// isInt reports whether dt is an integer type, also one of less than a byte.
+func isInt(dt DataType) bool {
+	switch dt.Kind {
+	case KindInt, KindUint, KindDatetime, KindTimedelta:
+		return true
+	}
+	return false
+}
 
 // mapArray converts every element of a (type from) into a new array of
 // type to and shape.
@@ -160,7 +267,15 @@ func castArray(a *NDArray, from, to DataType) *NDArray {
 	if from.Equal(to) {
 		return &NDArray{Shape: a.Shape, DataType: to, Data: slices.Clone(a.Data)}
 	}
-	out := mapArray(a, from, to, a.Shape, func(v numeric) numeric { return v })
+	var out *NDArray
+	switch {
+	case from.Kind == KindFloat && (to.Kind == KindFloat || isInt(to)):
+		out = mapFloats(a, from, to, func([]float64) {})
+	case isInt(from) && isInt(to):
+		out = mapInts(a, from, to, func([]uint64) {})
+	default:
+		out = mapArray(a, from, to, a.Shape, func(v numeric) numeric { return v })
+	}
 	// NumPy converts a float16 NaN itself, keeping the sign and the leading
 	// bits of the payload. Between float32 and float64 the processor does.
 	mantissa := map[string]int{"float16": 10, "float32": 23, "float64": 52}
@@ -432,15 +547,35 @@ func init() {
 		}
 		f.check = checkFirst
 		f.encode = func(a *NDArray, from, to DataType) *NDArray {
-			first, prev := true, numeric{}
+			first := true
+			switch {
+			case from.Kind == KindFloat:
+				prev := 0.0
+				return mapFloats(a, from, to, func(x []float64) {
+					was := x[0]
+					eachFloat(from, x, func(v float64) float64 {
+						d := v - prev
+						prev = v
+						return d
+					})
+					if first {
+						x[0], first = roundTo(from, was), false
+					}
+				})
+			case isInt(from) && isInt(to) && intBitsOf(to) <= intBitsOf(from):
+				// Cutting the difference off to dtype first changes nothing.
+				var prev uint64
+				return mapInts(a, from, to, func(x []uint64) {
+					for i, v := range x {
+						x[i], prev = v-prev, v
+					}
+				})
+			}
+			prev := numeric{}
 			tmp := make([]byte, from.Size)
 			return mapArray(a, from, to, a.Shape, func(cur numeric) numeric {
 				d := cur
-				switch {
-				case first:
-				case from.Kind == KindFloat:
-					d = numeric{isFloat: true, f: floatOp(from, sub, cur.f, prev.f)}
-				default:
+				if !first {
 					d = numeric{unsigned: cur.unsigned, i: cur.i - prev.i, u: cur.u - prev.u}
 				}
 				first, prev = false, cur
@@ -452,21 +587,39 @@ func init() {
 		f.decode = func(a *NDArray, from, to DataType) *NDArray {
 			// np.cumsum(enc, out=dec): accumulate in sumType, store as dtype.
 			sum := sumType(from, to)
-			first := true
-			var accF float64
-			var accI uint64
-			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
-				switch {
-				case sum.Kind != KindFloat:
-					accI += v.bits()
-					return numeric{i: int64(accI), u: accI, unsigned: to.Kind == KindUint}
-				case first:
-					accF = v.float()
-				default:
-					accF = floatOp(sum, add, accF, v.float())
+			if sum.Kind != KindFloat {
+				var acc uint64
+				if isInt(from) && isInt(to) {
+					return mapInts(a, from, to, func(x []uint64) {
+						for i, v := range x {
+							acc += v
+							x[i] = acc
+						}
+					})
 				}
-				first = false
-				return numeric{isFloat: true, f: accF}
+				return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
+					acc += v.bits()
+					return numeric{i: int64(acc), u: acc, unsigned: to.Kind == KindUint}
+				})
+			}
+			round, first, acc := rounder(sum), true, 0.0
+			return mapFloats(a, from, to, func(x []float64) {
+				for i, v := range x {
+					switch {
+					case first:
+						acc, first = v, false
+					case acc != acc:
+						// The first NaN stays as in NumPy, whose sum makes it a
+						// quiet one. A sum of two NaNs here could be either of them,
+						// as the compiler orders them.
+						acc = math.Float64frombits(math.Float64bits(acc) | 1<<51)
+					case round == nil:
+						acc += v
+					default:
+						acc = round(acc + v)
+					}
+					x[i] = acc
+				}
 			})
 		}
 		return f, nil
@@ -496,18 +649,21 @@ func init() {
 			if from.Kind == KindBool {
 				ints = MustDataType("int64") // what NumPy makes of a bool and an int
 			}
+			if from.Kind == KindFloat {
+				return mapFloats(a, from, to, func(x []float64) {
+					eachFloat(from, x, func(v float64) float64 { return v - off })
+					eachFloat(from, x, func(v float64) float64 { return v * scale })
+					eachFloat(from, x, math.RoundToEven)
+				})
+			}
+			tmp := make([]byte, ints.Size)
 			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
 				switch {
-				case from.Kind == KindFloat:
-					x := floatOp(from, mul, floatOp(from, sub, v.f, off), scale)
-					return numeric{isFloat: true, f: roundTo(from, math.RoundToEven(x))}
 				case offIsInt && scaleIsInt:
 					// Integer arithmetic in dtype, wrapping.
-					tmp := make([]byte, ints.Size)
 					writeNumeric(ints, tmp, numeric{i: (v.i - offInt) * scaleInt, u: (v.u - uint64(offInt)) * uint64(scaleInt), unsigned: v.unsigned})
 					return readNumeric(ints, tmp)
 				case offIsInt:
-					tmp := make([]byte, ints.Size)
 					writeNumeric(ints, tmp, numeric{i: v.i - offInt, u: v.u - uint64(offInt), unsigned: v.unsigned})
 					return numeric{isFloat: true, f: math.RoundToEven(readNumeric(ints, tmp).float() * scale)}
 				}
@@ -516,11 +672,15 @@ func init() {
 		}
 		f.decode = func(a *NDArray, from, to DataType) *NDArray {
 			off, scale := weak(from, off), weak(from, scale)
-			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
+			return mapFloats(a, from, to, func(x []float64) {
 				if from.Kind == KindFloat {
-					return numeric{isFloat: true, f: floatOp(from, add, floatOp(from, div, v.f, scale), off)}
+					eachFloat(from, x, func(v float64) float64 { return v / scale })
+					eachFloat(from, x, func(v float64) float64 { return v + off })
+					return
 				}
-				return numeric{isFloat: true, f: v.float()/scale + off}
+				for i, v := range x {
+					x[i] = v/scale + off
+				}
 			})
 		}
 		return f, nil
@@ -557,9 +717,10 @@ func init() {
 		// digits in a float16. numcodecs then makes every number NaN. The
 		// scale is not rounded here, which keeps the numbers near zero.
 		f.encode = func(a *NDArray, from, to DataType) *NDArray {
-			return mapArray(a, from, to, a.Shape, func(v numeric) numeric {
-				x := roundTo(from, math.RoundToEven(floatOp(from, mul, scale, v.f)))
-				return numeric{isFloat: true, f: floatOp(from, div, x, scale)}
+			return mapFloats(a, from, to, func(x []float64) {
+				eachFloat(from, x, func(v float64) float64 { return scale * v })
+				eachFloat(from, x, math.RoundToEven)
+				eachFloat(from, x, func(v float64) float64 { return v / scale })
 			})
 		}
 		f.decode = castArray
@@ -864,59 +1025,104 @@ func (s *scaleOffset) Decode(_ context.Context, a *NDArray, in ChunkSpec) (*NDAr
 }
 
 func (s *scaleOffset) apply(a *NDArray, dt DataType, encode bool) (*NDArray, error) {
-	out := &NDArray{Shape: a.Shape, DataType: dt, Data: make([]byte, len(a.Data))}
-	for i := range elementCount(a) {
-		v := readNumeric(dt, a.Data[i*dt.Size:])
-		r, ok := numeric{isFloat: true}, true
-		switch {
-		case dt.Kind != KindFloat:
-			r, ok = checkedIntOp(dt, v, s.offset, s.scale, encode)
-		case encode:
-			r.f = floatOp(dt, mul, floatOp(dt, sub, v.f, s.offset.f), s.scale.f)
-		default:
-			r.f = floatOp(dt, add, floatOp(dt, div, v.f, s.scale.f), s.offset.f)
-		}
-		if !ok && encode {
-			lo, hi := intBounds(dt)
-			return nil, fmt.Errorf("zarr: scale_offset produced a value outside the range of %s [%d, %d]", dt.Name, lo, hi)
-		}
-		if !ok {
-			return nil, fmt.Errorf("zarr: scale_offset decode of %v is not exact or out of range for %s", v.float(), dt.Name)
-		}
-		writeNumeric(dt, out.Data[i*dt.Size:], r)
+	off, scale := s.offset.f, s.scale.f
+	switch {
+	case dt.Kind == KindFloat && encode:
+		return mapFloats(a, dt, dt, func(x []float64) {
+			eachFloat(dt, x, func(v float64) float64 { return v - off })
+			eachFloat(dt, x, func(v float64) float64 { return v * scale })
+		}), nil
+	case dt.Kind == KindFloat:
+		return mapFloats(a, dt, dt, func(x []float64) {
+			eachFloat(dt, x, func(v float64) float64 { return v / scale })
+			eachFloat(dt, x, func(v float64) float64 { return v + off })
+		}), nil
 	}
-	return out, nil
+	op, bad, badAt := newIntOp(dt, s.offset, s.scale), false, numeric{}
+	out := mapArray(a, dt, dt, a.Shape, func(v numeric) numeric {
+		r, ok := numeric{}, false
+		if encode {
+			r, ok = op.encode(v)
+		} else {
+			r, ok = op.decode(v)
+		}
+		if !ok && !bad {
+			bad, badAt = true, v
+		}
+		return r
+	})
+	switch {
+	case !bad:
+		return out, nil
+	case encode:
+		lo, hi := intBounds(dt)
+		return nil, fmt.Errorf("zarr: scale_offset produced a value outside the range of %s [%d, %d]", dt.Name, lo, hi)
+	}
+	return nil, fmt.Errorf("zarr: scale_offset decode of %v is not exact or out of range for %s", badAt.float(), dt.Name)
 }
 
-// checkedIntOp computes (v - off) * scale (encode) or v / scale + off
-// (decode, requiring exact division) exactly, failing if the result is
-// outside dt.
-func checkedIntOp(dt DataType, v, off, scale numeric, encode bool) (numeric, bool) {
-	toBig := func(n numeric) *big.Int {
-		if n.unsigned {
-			return new(big.Int).SetUint64(n.u)
-		}
-		return big.NewInt(n.i)
+// signed is an integer as sign and magnitude. The difference of two numbers
+// of the same integer type always fits.
+type signed struct {
+	neg bool
+	abs uint64
+}
+
+func (n numeric) signed() signed {
+	if n.unsigned || n.i >= 0 {
+		return signed{abs: n.bits()}
 	}
-	x, o, k := toBig(v), toBig(off), toBig(scale)
-	if encode {
-		x.Sub(x, o).Mul(x, k)
-	} else {
-		var m big.Int
-		x.QuoRem(x, k, &m)
-		if m.Sign() != 0 {
-			return numeric{}, false
-		}
-		x.Add(x, o)
+	return signed{neg: true, abs: -uint64(n.i)}
+}
+
+// add returns a+b; ok is false if the magnitude overflows.
+func (a signed) add(b signed) (signed, bool) {
+	switch {
+	case a.neg == b.neg:
+		sum, carry := bits.Add64(a.abs, b.abs, 0)
+		return signed{a.neg, sum}, carry == 0
+	case a.abs >= b.abs:
+		return signed{a.neg, a.abs - b.abs}, true
 	}
+	return signed{b.neg, b.abs - a.abs}, true
+}
+
+// intOp computes (v - off) * scale (encode) or v / scale + off (decode,
+// requiring exact division) exactly, failing if the result is outside dt.
+type intOp struct {
+	off, minusOff, scale signed
+	below, above         uint64 // the magnitudes of dt's bounds
+	unsigned             bool
+}
+
+func newIntOp(dt DataType, off, scale numeric) *intOp {
 	lo, hi := intBounds(dt)
-	if x.Cmp(big.NewInt(lo)) < 0 || x.Cmp(new(big.Int).SetUint64(hi)) > 0 {
+	o := off.signed()
+	return &intOp{off: o, minusOff: signed{!o.neg, o.abs}, scale: scale.signed(), below: -uint64(lo), above: hi, unsigned: dt.Kind == KindUint}
+}
+
+func (o *intOp) result(r signed, ok bool) (numeric, bool) {
+	if !ok || r.neg && r.abs > o.below || !r.neg && r.abs > o.above {
 		return numeric{}, false
 	}
-	if x.Sign() < 0 {
-		return numeric{i: x.Int64()}, true
+	v := r.abs
+	if r.neg {
+		v = -v
 	}
-	return numeric{unsigned: true, u: x.Uint64()}, true
+	return numeric{unsigned: o.unsigned, i: int64(v), u: v}, true
+}
+
+func (o *intOp) encode(v numeric) (numeric, bool) {
+	d, ok := v.signed().add(o.minusOff)
+	hi, lo := bits.Mul64(d.abs, o.scale.abs)
+	return o.result(signed{d.neg != o.scale.neg, lo}, ok && hi == 0)
+}
+
+func (o *intOp) decode(v numeric) (numeric, bool) {
+	x := v.signed()
+	q := x.abs / o.scale.abs
+	r, ok := signed{x.neg != o.scale.neg, q}.add(o.off)
+	return o.result(r, ok && q*o.scale.abs == x.abs)
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,6 +1241,11 @@ func (c *castValue) convert(a *NDArray, from, to DataType, smap [][2]json.RawMes
 		k := readNumeric(from, kf.fixed)
 		maps = append(maps, mapping{key: k, isNaN: k.isFloat && math.IsNaN(k.f), val: vf.fixed})
 	}
+	if len(maps) == 0 {
+		if out, err, ok := c.convertBlocks(a, from, to); ok {
+			return out, err
+		}
+	}
 	n := elementCount(a)
 	out := &NDArray{Shape: a.Shape, DataType: to, Data: make([]byte, n*to.Size)}
 	for i := range n {
@@ -1052,6 +1263,58 @@ func (c *castValue) convert(a *NDArray, from, to DataType, smap [][2]json.RawMes
 		}
 	}
 	return out, nil
+}
+
+// convertBlocks is convert for the common casts without a scalar map, a
+// block of elements at a time: floats to integers of whole bytes, and floats
+// and integers of up to 32 bits, which float64 holds exactly, to float32 and
+// float64. ok is false for other casts. Elements out of range are left to
+// castOne.
+func (c *castValue) convertBlocks(a *NDArray, from, to DataType) (out *NDArray, err error, ok bool) {
+	wide := func(dt DataType) bool { return dt.Kind == KindFloat && dt.Size >= 4 }
+	toInt := wide(from) && wholeInts(to)
+	toFloat := wide(to) && (wide(from) || wholeInts(from) && from.Size <= 4) && (c.rounding == roundNearestEven || to.Size == 8)
+	if !toInt && !toFloat {
+		return nil, nil, false
+	}
+	n := elementCount(a)
+	out = &NDArray{Shape: a.Shape, DataType: to, Data: make([]byte, n*to.Size)}
+	var buf [filterBlock]float64
+	low, high := 0.0, 0.0 // the range [low, high) of an integer type
+	if toInt {
+		lo, hi := intBounds(to)
+		low, high = float64(lo), float64(hi)+1
+	}
+	for i := 0; i < n; i += filterBlock {
+		x := buf[:min(filterBlock, n-i)]
+		src, dst := a.Data[i*from.Size:], out.Data[i*to.Size:]
+		loadReals(x, from, src)
+		if toInt {
+			roundBlock(x, c.rounding)
+		}
+		storeReals(dst, to, x)
+		for k, v := range x {
+			if toInt && v >= low && v < high || toFloat && (to.Size == 8 || math.Abs(v) <= math.MaxFloat32) {
+				continue
+			}
+			if err := castOne(dst[k*to.Size:(k+1)*to.Size], readNumeric(from, src[k*from.Size:]), to, c.rounding, c.outOfRange); err != nil {
+				return nil, err, true
+			}
+		}
+	}
+	return out, nil, true
+}
+
+func roundBlock(x []float64, mode roundingMode) {
+	if mode == roundNearestEven {
+		for i, v := range x {
+			x[i] = math.RoundToEven(v)
+		}
+		return
+	}
+	for i, v := range x {
+		x[i] = roundWith(v, mode)
+	}
 }
 
 func numericEqual(a, b numeric) bool {
