@@ -2,11 +2,11 @@ package zarr
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"iter"
 	"math"
 	"slices"
-	"sort"
 )
 
 // Selections follow zarr-python (and so NumPy) indexing rules:
@@ -419,16 +419,8 @@ type pointProj struct {
 }
 
 func (p *pointProj) split(chunk []uint64, fn func([]uint64, projection) bool) {
-	points := make([][]uint64, len(p.out))
-	for i := range points {
-		points[i] = p.coords[i*p.nd : (i+1)*p.nd]
-	}
-	for _, t := range pointTasks(regularGrid(chunk), p.nd, points) {
-		q := t.proj.(*pointProj)
-		for j, o := range q.out {
-			q.out[j] = p.out[o]
-		}
-		if !fn(t.coords, q) {
+	for _, t := range pointTasks(regularGrid(chunk), p.nd, p.coords, p.out) {
+		if !fn(t.coords, t.proj) {
 			return
 		}
 	}
@@ -634,38 +626,109 @@ func orthoTasks(ctx context.Context, g chunkGrid, sel []dimSel) iter.Seq[chunkTa
 	}
 }
 
-// pointTasks splits a coordinate selection (points[i] holds the nd
-// coordinates of point i) into per-chunk tasks, in chunk order.
-func pointTasks(g chunkGrid, nd int, points [][]uint64) []chunkTask {
-	type entry struct {
-		key    []uint64
-		coords []uint64
-		out    uint64
+// pointTasks splits a coordinate selection into per-chunk tasks, in chunk order.
+// points holds nd coordinates for each point, and out its position in the
+// output, which is its number if out is nil.
+func pointTasks(g chunkGrid, nd int, points, out []uint64) []chunkTask {
+	if len(points) == 0 {
+		return nil
 	}
-	entries := make([]entry, len(points))
-	for i, pt := range points {
-		e := entry{key: make([]uint64, nd), coords: make([]uint64, nd), out: uint64(i)}
-		for d := range pt {
-			e.key[d] = g.index(d, pt[d])
-			cs, _ := g.span(d, e.key[d])
-			e.coords[d] = pt[d] - cs
+	last := make([]uint64, nd)
+	for i, x := range points {
+		last[i%nd] = max(last[i%nd], x)
+	}
+	groups := groupPoints(g, last)
+	for i := range len(points) / nd {
+		at := uint64(i)
+		if out != nil {
+			at = out[i]
 		}
-		entries[i] = e
+		groups.add(points[i*nd:(i+1)*nd], at)
 	}
-	sort.SliceStable(entries, func(a, b int) bool { return slices.Compare(entries[a].key, entries[b].key) < 0 })
-	var tasks []chunkTask
-	for i := 0; i < len(entries); {
-		j := i
-		p := &pointProj{nd: nd}
-		for j < len(entries) && slices.Equal(entries[j].key, entries[i].key) {
-			p.coords = append(p.coords, entries[j].coords...)
-			p.out = append(p.out, entries[j].out)
-			j++
+	return groups.tasks()
+}
+
+// pointGroups collects points by chunk. Those of a chunk stay in the order in
+// which they are added, because the last of repeated points is the one to store.
+type pointGroups struct {
+	grid         chunkGrid
+	chunk, local []uint64 // of the point that is added
+	strides      []uint64 // to number the chunks, nil if the numbers would overflow
+	number       uint64   // of the last point's chunk
+	last         *pointProj
+	byNumber     map[uint64]*pointProj
+	byCoords     map[string]*pointProj // without strides
+	chunks       []chunkTask
+}
+
+// groupPoints returns groups for points that lie, in each dimension, at last or
+// before it.
+func groupPoints(g chunkGrid, last []uint64) *pointGroups {
+	nd := len(last)
+	p := &pointGroups{grid: g, chunk: make([]uint64, nd), local: make([]uint64, nd)}
+	box := make([]uint64, nd) // of chunks, which can be far fewer than the array has
+	for d, x := range last {
+		box[d] = g.index(d, x) + 1
+	}
+	if _, ok := countElements(box); ok {
+		p.strides, p.byNumber = stridesOf(box), map[uint64]*pointProj{}
+	} else {
+		p.byCoords = map[string]*pointProj{}
+	}
+	return p
+}
+
+// add adds the point at pos, whose value is at out in the output.
+func (p *pointGroups) add(pos []uint64, out uint64) {
+	for d, x := range pos {
+		p.chunk[d] = p.grid.index(d, x)
+		start, _ := p.grid.span(d, p.chunk[d])
+		p.local[d] = x - start
+	}
+	proj := p.find()
+	proj.coords = append(proj.coords, p.local...)
+	proj.out = append(proj.out, out)
+}
+
+// find returns the points of p.chunk.
+func (p *pointGroups) find() *pointProj {
+	if p.strides == nil {
+		key := make([]byte, 0, 64)
+		for _, c := range p.chunk {
+			key = binary.LittleEndian.AppendUint64(key, c)
 		}
-		tasks = append(tasks, chunkTask{coords: entries[i].key, proj: p})
-		i = j
+		proj := p.byCoords[string(key)]
+		if proj == nil {
+			proj = p.start()
+			p.byCoords[string(key)] = proj
+		}
+		return proj
 	}
-	return tasks
+	var number uint64
+	for d, c := range p.chunk {
+		number += c * p.strides[d]
+	}
+	if p.last == nil || number != p.number {
+		p.number, p.last = number, p.byNumber[number]
+		if p.last == nil {
+			p.last = p.start()
+			p.byNumber[number] = p.last
+		}
+	}
+	return p.last
+}
+
+// start begins the list of points of p.chunk.
+func (p *pointGroups) start() *pointProj {
+	proj := &pointProj{nd: len(p.chunk)}
+	p.chunks = append(p.chunks, chunkTask{coords: slices.Clone(p.chunk), proj: proj})
+	return proj
+}
+
+// tasks returns the chunks in order.
+func (p *pointGroups) tasks() []chunkTask {
+	slices.SortFunc(p.chunks, func(a, b chunkTask) int { return slices.Compare(a.coords, b.coords) })
+	return p.chunks
 }
 
 // forEachIndex visits every multi-index in grid in C order with its linear

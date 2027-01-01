@@ -88,7 +88,7 @@ func (a *Array) SetCoordinates(ctx context.Context, data *NDArray, coords ...[]i
 	if err != nil {
 		return err
 	}
-	n := uint64(len(points))
+	n := uint64(len(points) / a.NDim())
 	if err := a.validateWriteData(data); err != nil {
 		return err
 	}
@@ -96,7 +96,7 @@ func (a *Array) SetCoordinates(ctx context.Context, data *NDArray, coords ...[]i
 	if err != nil {
 		return err
 	}
-	return a.writeTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points)), data, strides)
+	return a.writeTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points, nil)), data, strides)
 }
 
 // SetMask writes the elements where mask is true (see GetMask).
@@ -104,11 +104,22 @@ func (a *Array) SetMask(ctx context.Context, data *NDArray, mask *NDArray) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	coords, err := a.maskCoords(mask)
+	if err := a.validateMask(mask); err != nil {
+		return err
+	}
+	if err := a.validateWriteData(data); err != nil {
+		return err
+	}
+	n := uint64(len(mask.Data) - bytes.Count(mask.Data, []byte{0}))
+	strides, err := broadcastStrides(data, []uint64{n})
 	if err != nil {
 		return err
 	}
-	return a.SetCoordinates(ctx, data, coords...)
+	tasks, err := a.maskTasks(ctx, mask.Data)
+	if err != nil {
+		return err
+	}
+	return a.writeTasks(ctx, slices.Values(tasks), data, strides)
 }
 
 // SetBlocks writes whole chunks selected by chunk index (see GetBlocks).

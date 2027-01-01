@@ -342,8 +342,8 @@ func (a *Array) GetCoordinates(ctx context.Context, coords ...[]int64) (*NDArray
 	if err != nil {
 		return nil, err
 	}
-	out := newZeroed([]uint64{uint64(len(points))}, a.meta.DataType)
-	if err := a.readTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points)), out, []uint64{1}, a.fillOfZeroed()); err != nil {
+	out := newZeroed([]uint64{uint64(len(points) / a.NDim())}, a.meta.DataType)
+	if err := a.readTasks(ctx, slices.Values(pointTasks(a.meta.grid, a.NDim(), points, nil)), out, []uint64{1}, a.fillOfZeroed()); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -554,8 +554,9 @@ func (a *Array) readRaw(ctx context.Context, b *bytesCodec, t chunkTask, spec Ch
 	return nil
 }
 
-// points validates coordinate lists and transposes them into points.
-func (a *Array) points(coords [][]int64) ([][]uint64, error) {
+// points validates coordinate lists and returns the coordinates of the first
+// point, then those of the second, and so on.
+func (a *Array) points(coords [][]int64) ([]uint64, error) {
 	nd := a.NDim()
 	if len(coords) != nd {
 		return nil, fmt.Errorf("zarr: coordinate selection has %d index lists for %d dimensions", len(coords), nd)
@@ -580,20 +581,18 @@ func (a *Array) points(coords [][]int64) ([][]uint64, error) {
 			n = 0
 		}
 	}
-	points := make([][]uint64, n)
-	for i := range points {
-		pt := make([]uint64, nd)
+	points := make([]uint64, n*nd)
+	for i := range n {
 		for d, c := range coords {
 			v := c[0]
 			if len(c) > 1 {
 				v = c[i]
 			}
 			var err error
-			if pt[d], err = wrapIndex(v, a.meta.Shape[d], d); err != nil {
+			if points[i*nd+d], err = wrapIndex(v, a.meta.Shape[d], d); err != nil {
 				return nil, err
 			}
 		}
-		points[i] = pt
 	}
 	return points, nil
 }
@@ -608,31 +607,17 @@ func (a *Array) validateMask(mask *NDArray) error {
 	return mask.validate()
 }
 
-func (a *Array) maskCoords(mask *NDArray) ([][]int64, error) {
-	if err := a.validateMask(mask); err != nil {
-		return nil, err
-	}
-	coords := make([][]int64, a.NDim())
-	forEachIndex(a.meta.Shape, func(i uint64, idx []uint64) bool {
-		if mask.Data[i] != 0 {
-			for d := range idx {
-				coords[d] = append(coords[d], int64(idx[d]))
-			}
-		}
-		return true
-	})
-	return coords, nil
-}
-
-// maskTasks groups selected elements by chunk while preserving their flat
-// output positions. Scratch coordinates are reused across the scan.
+// maskTasks groups the selected elements by chunk.
 func (a *Array) maskTasks(ctx context.Context, mask []byte) ([]chunkTask, error) {
-	nd := a.NDim()
-	axisStrides := stridesOf(a.meta.Shape)
-	gridStrides := stridesOf(a.meta.GridShape())
-	coords, local := make([]uint64, nd), make([]uint64, nd)
-	byChunk := make(map[uint64]*pointProj)
-	var tasks []chunkTask
+	if len(mask) == 0 {
+		return nil, nil
+	}
+	strides := stridesOf(a.meta.Shape)
+	pos := make([]uint64, a.NDim())
+	for d, n := range a.meta.Shape {
+		pos[d] = n - 1
+	}
+	groups := groupPoints(a.meta.grid, pos)
 	var out uint64
 	for i, set := range mask {
 		if i%1024 == 0 {
@@ -643,28 +628,15 @@ func (a *Array) maskTasks(ctx context.Context, mask []byte) ([]chunkTask, error)
 		if set == 0 {
 			continue
 		}
-		index := uint64(i)
-		var key uint64
-		for d, stride := range axisStrides {
-			pos := index / stride
-			index %= stride
-			coords[d] = a.meta.grid.index(d, pos)
-			start, _ := a.meta.grid.span(d, coords[d])
-			local[d] = pos - start
-			key += coords[d] * gridStrides[d]
+		rest := uint64(i)
+		for d, stride := range strides {
+			pos[d] = rest / stride
+			rest %= stride
 		}
-		proj := byChunk[key]
-		if proj == nil {
-			proj = &pointProj{nd: nd}
-			byChunk[key] = proj
-			tasks = append(tasks, chunkTask{coords: slices.Clone(coords), proj: proj})
-		}
-		proj.coords = append(proj.coords, local...)
-		proj.out = append(proj.out, out)
+		groups.add(pos, out)
 		out++
 	}
-	slices.SortFunc(tasks, func(a, b chunkTask) int { return slices.Compare(a.coords, b.coords) })
-	return tasks, nil
+	return groups.tasks(), nil
 }
 
 // blockSelection converts a selection over the chunk grid to one over
