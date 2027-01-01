@@ -58,7 +58,6 @@ func BenchmarkShuffle(b *testing.B) {
 		src, _ := genSpec("walk32:262144:9")
 		dst := make([]byte, len(src))
 		back := make([]byte, len(src))
-		scratch := make([]byte, len(src))
 		b.Run(fmt.Sprintf("byte/%d", ts), func(b *testing.B) {
 			b.SetBytes(int64(len(src)))
 			for b.Loop() {
@@ -74,13 +73,13 @@ func BenchmarkShuffle(b *testing.B) {
 		b.Run(fmt.Sprintf("bit/%d", ts), func(b *testing.B) {
 			b.SetBytes(int64(len(src)))
 			for b.Loop() {
-				bitshuffle(ts, src, dst, scratch)
+				bitshuffle(ts, src, dst)
 			}
 		})
 		b.Run(fmt.Sprintf("unbit/%d", ts), func(b *testing.B) {
 			b.SetBytes(int64(len(src)))
 			for b.Loop() {
-				bitunshuffle(ts, dst, back, 2, scratch)
+				bitunshuffle(ts, dst, back, 2)
 			}
 		})
 	}
