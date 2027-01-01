@@ -208,9 +208,10 @@ func compressorInputs(n int) map[string][]byte {
 	return map[string][]byte{"empty": {}, "1B": {7}, "64KiB": seq, "field": field}
 }
 
-// The gzip, zlib and zstd codecs reuse writers and encoders. Their output
-// must be the same as a new writer's, as before, belong to the caller, and
-// be the same when several goroutines encode at once.
+// The gzip, zlib and zstd codecs reuse writers and encoders. Their output must
+// not depend on what was encoded before, belong to the caller, and be the same
+// when several goroutines encode at once. For zstd, and for gzip and zlib above
+// level 6, it is that of a plain encoder or writer.
 func TestCompressorReuse(t *testing.T) {
 	inputs := compressorInputs(256)
 	type compressor struct {
@@ -226,23 +227,37 @@ func TestCompressorReuse(t *testing.T) {
 		}
 		return buf.Bytes()
 	}
+	unpooled := func(level int, in []byte, compress func([]byte, int) ([]byte, error)) []byte {
+		clear(gzipWriters[:])
+		clear(zlibWriters[:])
+		clear(huffmanWriters[:])
+		out, err := compress(in, level)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
 	var cases []compressor
 	for level := range 10 {
 		cases = append(cases, compressor{Codec("gzip", map[string]any{"level": level}), func(in []byte) []byte {
+			if level >= 1 && level <= 6 {
+				return unpooled(level, in, gzipBytes)
+			}
 			var buf bytes.Buffer
 			w, _ := gzip.NewWriterLevel(&buf, level)
 			return deflate(w, &buf, in)
 		}})
 	}
 	cases = append(cases, compressor{Codec("numcodecs.gzip", nil), func(in []byte) []byte {
-		var buf bytes.Buffer
-		w, _ := gzip.NewWriterLevel(&buf, 1)
-		return deflate(w, &buf, in)
+		return unpooled(1, in, gzipBytes)
 	}})
 	for _, level := range []int{-3, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12} {
 		cases = append(cases, compressor{Codec("numcodecs.zlib", map[string]any{"level": level}), func(in []byte) []byte {
+			if level != 0 && level <= 6 {
+				return unpooled(level, in, zlibBytes)
+			}
 			var buf bytes.Buffer
-			w, _ := zlib.NewWriterLevel(&buf, min(max(level, -1), 9))
+			w, _ := zlib.NewWriterLevel(&buf, min(level, 9))
 			return deflate(w, &buf, in)
 		}})
 	}
@@ -253,7 +268,7 @@ func TestCompressorReuse(t *testing.T) {
 				lvl = 3
 			}
 			enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(max(lvl, 1))),
-				zstd.WithEncoderCRC(checksum), zstd.WithEncoderConcurrency(1), zstd.WithZeroFrames(true))
+				zstd.WithEncoderCRC(checksum), zstd.WithEncoderConcurrency(1), zstd.WithZeroFrames(true), zstd.WithAllLitEntropyCompression(true))
 			if err != nil {
 				t.Fatal(err)
 			}

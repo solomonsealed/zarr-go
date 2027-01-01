@@ -3,6 +3,7 @@ package zarr
 import (
 	"bytes"
 	"compress/bzip2"
+	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
 	"encoding/base64"
@@ -422,56 +423,115 @@ func unbzip2(in []byte, max int) ([]byte, error) {
 // Writers and buffers reused across encodes, as internal/blosc does: a
 // deflate writer allocates about 1 MB of state.
 var (
-	gzipWriters [10]sync.Pool // by level, 0-9
-	zlibWriters [11]sync.Pool // by level + 1, -1 (the default) to 9
-	deflateBufs = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+	gzipWriters    deflatePools
+	zlibWriters    deflatePools
+	huffmanWriters deflatePools // *flate.Writer, only flate.HuffmanOnly
+	deflateBufs    = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 )
 
-// deflate compresses in with a writer from pool, or one from newWriter if
-// the pool is empty. The result is a copy the caller owns.
-func deflate[W interface {
+// deflatePools holds writers by level + 2, from flate.HuffmanOnly (-2) to 9.
+type deflatePools [12]sync.Pool
+
+type deflateWriter interface {
 	io.WriteCloser
+	Flush() error
 	Reset(io.Writer)
-}](pool *sync.Pool, in []byte, newWriter func(io.Writer) (W, error)) ([]byte, error) {
+}
+
+const (
+	// deflateBlock is what compress/flate compresses at a time at levels 1 to 6.
+	deflateBlock = 65535
+	// smallestCoded is the size from which a block is worth a code of its own.
+	smallestCoded = 1 << 10
+)
+
+// deflate compresses in with a writer from pools, or a new one if there is none.
+// The result is a copy the caller owns.
+//
+// At levels 1 to 6, compress/flate stores a block as it is if it finds no match
+// in it (from Go 1.27 on). Measured numbers seldom repeat, but their signs and
+// exponents hardly vary, so a code for single bytes saves about a fifth. C zlib
+// always tries one. So at these levels, a block that did not get smaller is
+// replaced by one with such a code.
+func deflate[W deflateWriter](pools *deflatePools, in []byte, level int, newWriter func(io.Writer, int) (W, error)) ([]byte, error) {
 	buf := deflateBufs.Get().(*bytes.Buffer)
 	defer deflateBufs.Put(buf)
 	buf.Reset()
-	w, ok := pool.Get().(W)
-	if ok {
-		w.Reset(buf)
-	} else {
-		var err error
-		if w, err = newWriter(buf); err != nil {
-			return nil, err
+	w, err := pooledWriter(pools, buf, level, newWriter)
+	if err != nil {
+		return nil, err
+	}
+	if level != flate.NoCompression && level <= 6 {
+		w.Write(nil) // the header
+		for len(in) >= smallestCoded {
+			block := in[:min(len(in), deflateBlock)]
+			start := buf.Len()
+			w.Write(block)
+			// This ends the block at a whole byte, so another one fits in its
+			// place. Later blocks can refer to its data in any case.
+			if err := w.Flush(); err != nil {
+				return nil, err
+			}
+			if buf.Len()-start >= len(block) {
+				if err := codeBlock(buf, start, block); err != nil {
+					return nil, err
+				}
+			}
+			in = in[len(block):]
 		}
 	}
 	w.Write(in)
 	if err := w.Close(); err != nil {
 		return nil, err
 	}
-	pool.Put(w)
+	pools[level+2].Put(w)
 	return bytes.Clone(buf.Bytes()), nil
 }
 
+func pooledWriter[W deflateWriter](pools *deflatePools, buf *bytes.Buffer, level int, newWriter func(io.Writer, int) (W, error)) (W, error) {
+	if w, ok := pools[level+2].Get().(W); ok {
+		w.Reset(buf)
+		return w, nil
+	}
+	return newWriter(buf, level)
+}
+
+// codeBlock replaces the block of a deflate stream from start on, which holds
+// data, by one that codes each byte, if that is shorter.
+func codeBlock(buf *bytes.Buffer, start int, data []byte) error {
+	coded := deflateBufs.Get().(*bytes.Buffer)
+	defer deflateBufs.Put(coded)
+	coded.Reset()
+	w, err := pooledWriter(&huffmanWriters, coded, flate.HuffmanOnly, flate.NewWriter)
+	if err != nil {
+		return err
+	}
+	w.Write(data)
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	huffmanWriters[flate.HuffmanOnly+2].Put(w)
+	if coded.Len() < buf.Len()-start {
+		buf.Truncate(start)
+		buf.Write(coded.Bytes())
+	}
+	return nil
+}
+
 func gzipBytes(in []byte, level int) ([]byte, error) {
-	return deflate(&gzipWriters[level], in, func(w io.Writer) (*gzip.Writer, error) {
-		z, err := gzip.NewWriterLevel(w, level)
-		if err != nil {
-			return nil, fmt.Errorf("zarr: gzip: %w", err)
-		}
-		return z, nil
-	})
+	out, err := deflate(&gzipWriters, in, level, gzip.NewWriterLevel)
+	if err != nil {
+		return nil, fmt.Errorf("zarr: gzip: %w", err)
+	}
+	return out, nil
 }
 
 func zlibBytes(in []byte, level int) ([]byte, error) {
-	level = min(max(level, -1), 9)
-	return deflate(&zlibWriters[level+1], in, func(w io.Writer) (*zlib.Writer, error) {
-		z, err := zlib.NewWriterLevel(w, level)
-		if err != nil {
-			return nil, fmt.Errorf("zarr: zlib: %w", err)
-		}
-		return z, nil
-	})
+	out, err := deflate(&zlibWriters, in, min(max(level, -1), 9), zlib.NewWriterLevel)
+	if err != nil {
+		return nil, fmt.Errorf("zarr: zlib: %w", err)
+	}
+	return out, nil
 }
 
 const (

@@ -18,9 +18,6 @@ type Options struct {
 	Level zstd.EncoderLevel
 	// Checksum adds the frame checksum.
 	Checksum bool
-	// AllLiterals codes the literals of blocks without matches, as C zstd
-	// does, instead of storing such blocks as they are.
-	AllLiterals bool
 }
 
 // Compress compresses src into one frame, a slice without room to spare.
@@ -52,7 +49,7 @@ var (
 	// pools holds the encoders that are not in use, by their options. The
 	// garbage collector removes them from there. One takes 3 to 7 MiB for
 	// chunks of 1 MiB, and 37 at the best level.
-	pools [zstd.SpeedBestCompression + 1][2][2]sync.Pool
+	pools [zstd.SpeedBestCompression + 1][2]sync.Pool
 	// slots has room for as many encoders in use as can run at once. More
 	// would only take memory.
 	slots = sync.OnceValue(func() chan struct{} { return make(chan struct{}, runtime.GOMAXPROCS(0)) })
@@ -63,7 +60,7 @@ var (
 // caller must not hold one already.
 func Get(o Options, n int) (*Encoder, error) {
 	slots() <- struct{}{}
-	pool := &pools[o.Level][index(o.Checksum)][index(o.AllLiterals)]
+	pool := &pools[o.Level][index(o.Checksum)]
 	e, _ := pool.Get().(*Encoder)
 	// Leave one that is too small to the garbage collector, so that chunks of
 	// several sizes do not keep an encoder each.
@@ -159,7 +156,10 @@ func newEncoder(o Options, n int) (*Encoder, error) {
 		zstd.WithEncoderLevel(o.Level), // sets a window and a block size
 		zstd.WithWindowSize(window),
 		zstd.WithEncoderCRC(o.Checksum),
-		zstd.WithAllLitEntropyCompression(o.AllLiterals || o.Level > zstd.SpeedDefault),
+		// Like C zstd, code the literals of blocks without matches. By default
+		// the library stores such blocks as they are at its two fast levels, and
+		// most measured floats are in such blocks.
+		zstd.WithAllLitEntropyCompression(true),
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithLowerEncoderMem(lowMem),
 		zstd.WithZeroFrames(true))

@@ -140,13 +140,7 @@ func zlibDecompress(src, dst []byte) error {
 
 // zstdEncoder returns an encoder for blocks of up to n bytes.
 func zstdEncoder(level, n int) (*zstdenc.Encoder, error) {
-	e, err := zstdenc.Get(zstdenc.Options{
-		Level: zstd.EncoderLevelFromZstd(level),
-		// Like C zstd, entropy-code the literals of blocks without matches
-		// (klauspost skips this below SpeedBetterCompression, which makes
-		// e.g. shuffled text incompressible).
-		AllLiterals: true,
-	}, n)
+	e, err := zstdenc.Get(zstdenc.Options{Level: zstd.EncoderLevelFromZstd(level)}, n)
 	if err != nil {
 		return nil, fmt.Errorf("blosc: zstd: %w", err)
 	}
