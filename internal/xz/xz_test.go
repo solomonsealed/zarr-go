@@ -22,14 +22,6 @@ func delta(dist int) Filter          { return Filter{ID: FilterDelta, Options: m
 func bcj(id uint64, off int) Filter {
 	return Filter{ID: id, Options: map[string]any{"start_offset": off}}
 }
-func mustNotPanicErr(t *testing.T, err error) {
-	t.Helper()
-	var pe *panicError
-	if errors.As(err, &pe) {
-		t.Fatalf("panic inside the LZMA decoder: %v", err)
-	}
-}
-
 func testData(n int, seed int64) []byte {
 	r := rand.New(rand.NewSource(seed))
 	words := []string{"zarr ", "chunk ", "array ", "lzma ", "delta ", "0.125 ", "\n", "float32 ", "shape "}
@@ -413,7 +405,6 @@ func TestBlockDeclaresHugeSize(t *testing.T) {
 			{"header only after a stream", append(append([]byte{}, valid...), header...), ErrTruncated},
 		} {
 			out, err := Decompress(c.in, FormatXZ, nil)
-			mustNotPanicErr(t, err)
 			if !errors.Is(err, c.want) || err == nil && !bytes.Equal(out, in) {
 				t.Errorf("size %d, %s: decoded %d bytes, err %v; want %v", usize, c.name, len(out), err, c.want)
 			}
@@ -422,7 +413,6 @@ func TestBlockDeclaresHugeSize(t *testing.T) {
 	// A compressed size the input cannot hold is an error, not a panic.
 	for _, csize := range []uint64{1<<63 - 1, 1 << 62} {
 		_, err := Decompress(emptyBlockXZ(csize, 0), FormatXZ, nil)
-		mustNotPanicErr(t, err)
 		if err == nil {
 			t.Errorf("compressed size %d accepted", csize)
 		}
@@ -456,11 +446,10 @@ func emptyBlockXZ(csize, usize uint64) []byte {
 	return append(out, 0, 0, 0, 0)
 }
 
-// TestFarMatchRetry: without a known size, decoding first tries a
-// dictionary of max(64 KiB, 16*len(input)) and must transparently retry with
-// the full one when a match reaches further back. Also checks the .xz index
-// read-ahead (sizes absent from block headers) with the same data.
-func TestFarMatchRetry(t *testing.T) {
+// TestFarMatch: matches can reach back 4 MiB, far more than a small input lets
+// one expect, without a known size. Also checks the .xz index read-ahead (sizes
+// absent from block headers) with the same data.
+func TestFarMatch(t *testing.T) {
 	x := make([]byte, 100<<10)
 	rand.New(rand.NewSource(5)).Read(x)
 	in := append(append(append([]byte{}, x...), make([]byte, 4<<20)...), x...)
@@ -476,9 +465,6 @@ func TestFarMatchRetry(t *testing.T) {
 		comp, err := Compress(in, c.format, -1, -1, c.filters)
 		if err != nil {
 			t.Fatal(err)
-		}
-		if first, _ := dictCaps(8<<20, unknownSizes, len(comp)); first >= len(in)-len(x) {
-			t.Fatalf("test data does not force a retry: first cap %d, input %d", first, len(comp))
 		}
 		got, err := Decompress(comp, c.format, c.filters)
 		if err != nil || !bytes.Equal(got, in) {
@@ -675,6 +661,31 @@ func TestDecompressNoAlias(t *testing.T) {
 
 // Every truncation of every golden vector must fail cleanly (or, for
 // prefixes ending exactly at a stream boundary, succeed), never panic.
+// After a complete raw stream, Python's lzma ignores bytes that start no other,
+// and reports one that ends early. The sizes are those of lzma.decompress.
+func TestBytesAfterRawStream(t *testing.T) {
+	in := testData(3000, 1)
+	comp, err := Compress(in, FormatRaw, -1, -1, []Filter{lz2(nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		after string
+		want  error
+		size  int
+	}{
+		{"\x00", nil, 3000}, {"\x02", nil, 3000}, {"\x03\x03\x03", nil, 3000}, {"\x80", nil, 3000}, {"garbage", nil, 3000},
+		{"\x01\x00\x00\x07\x00", nil, 3001}, // a stream of one byte
+		{"\x01", ErrTruncated, 0}, {"\x01\x00\x00\x07", ErrTruncated, 0}, {"\xff", ErrTruncated, 0},
+		{string(comp[:len(comp)-1]), ErrTruncated, 0},
+	} {
+		out, err := Decompress(append(bytes.Clone(comp), c.after...), FormatRaw, []Filter{lz2(nil)})
+		if !errors.Is(err, c.want) || len(out) != c.size {
+			t.Errorf("%.20q after the stream: %d bytes, %v; want %d, %v", c.after, len(out), err, c.size, c.want)
+		}
+	}
+}
+
 func TestTruncationsAndBitFlips(t *testing.T) {
 	g := loadGolden(t)
 	r := rand.New(rand.NewSource(1))
@@ -686,16 +697,13 @@ func TestTruncationsAndBitFlips(t *testing.T) {
 			step = len(data) / 150
 		}
 		for i := 0; i < len(data); i += step {
-			_, err := Decompress(data[:i], c.Format, filters)
-			mustNotPanicErr(t, err)
+			Decompress(data[:i], c.Format, filters)
 		}
 		for k := 0; k < 100 && len(data) > 0; k++ {
 			b := append([]byte(nil), data...)
 			b[r.Intn(len(b))] ^= byte(1 << r.Intn(8))
-			_, err := Decompress(b, c.Format, filters)
-			mustNotPanicErr(t, err)
-			_, err = Decompress(b, FormatAuto, nil)
-			mustNotPanicErr(t, err)
+			Decompress(b, c.Format, filters)
+			Decompress(b, FormatAuto, nil)
 		}
 	}
 }
@@ -729,10 +737,6 @@ func FuzzDecompress(f *testing.F) {
 			filters = fuzzRawChains[int(sel/4)%len(fuzzRawChains)]
 		}
 		out, err := Decompress(data, format, filters)
-		var pe *panicError
-		if errors.As(err, &pe) {
-			t.Fatalf("panic inside the LZMA decoder: %v", err)
-		}
 		if err == nil && format == FormatXZ && len(out) > 0 {
 			// Valid input: re-encoding round-trips.
 			comp, err := Compress(out, FormatXZ, -1, 0, nil)

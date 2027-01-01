@@ -3,9 +3,9 @@
 // lzma.decompress for the .xz, .lzma ("alone") and raw container formats,
 // with LZMA1/LZMA2 plus the delta and BCJ filters.
 //
-// The LZMA/LZMA2 entropy coding is delegated to github.com/ulikunitz/xz/lzma;
-// the .xz/.lzma containers, integrity checks, filter chains, the delta filter
-// and the BCJ filters are implemented here. Everything is pure Go.
+// github.com/ulikunitz/xz/lzma encodes LZMA and LZMA2. Their decoders, the
+// .xz/.lzma containers, integrity checks, filter chains, the delta filter and
+// the BCJ filters are implemented here. Everything is pure Go.
 //
 // Output is not byte-identical to liblzma (the LZMA encoder differs), but it
 // is decodable by liblzma/Python for the same format and filter chain, and
