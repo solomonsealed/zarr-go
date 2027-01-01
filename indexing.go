@@ -249,6 +249,9 @@ type projection interface {
 	// and output linear offsets o, o+ostep, ... for a chunk of the given
 	// shape and output strides.
 	walk(chunkShape, outStrides []uint64, fn func(c, cstep, o, ostep, n uint64))
+	// extent returns the first of the chunk linear offsets that walk visits,
+	// and the last one plus 1.
+	extent(chunkShape []uint64) (lo, hi uint64)
 }
 
 // dimProj maps positions along one dimension of a chunk to output
@@ -362,6 +365,22 @@ func (p orthoProj) walk(chunkShape, outStrides []uint64, fn func(c, cstep, o, os
 	}
 }
 
+func (p orthoProj) extent(chunkShape []uint64) (lo, hi uint64) {
+	for d, st := range stridesOf(chunkShape) {
+		q := p[d]
+		if q.len() == 0 {
+			return 0, 0
+		}
+		first, last := q.start, q.start+(q.len()-1)*q.step
+		if q.in != nil {
+			first, last = slices.Min(q.in), slices.Max(q.in)
+		}
+		lo += first * st
+		hi += last * st
+	}
+	return lo, hi + 1
+}
+
 // pointProj is a list of points inside a chunk (coordinate selection).
 type pointProj struct {
 	nd     int
@@ -400,11 +419,24 @@ func (p *pointProj) walk(chunkShape, outStrides []uint64, fn func(c, cstep, o, o
 	}
 }
 
+func (p *pointProj) extent(chunkShape []uint64) (lo, hi uint64) {
+	lo = math.MaxUint64
+	p.walk(chunkShape, []uint64{1}, func(c, _, _, _, _ uint64) { lo, hi = min(lo, c), max(hi, c+1) })
+	return min(lo, hi), hi
+}
+
 // gather copies the projected elements of chunk c into out (whose
 // strides are outStrides; for point selections out is 1-D).
 func gather(out *NDArray, outStrides []uint64, c *NDArray, p projection) {
+	gatherFrom(out, outStrides, c, 0, p)
+}
+
+// gatherFrom is gather for a chunk c of which c.Data has only a part, from the
+// element at linear offset base on.
+func gatherFrom(out *NDArray, outStrides []uint64, c *NDArray, base uint64, p projection) {
 	es := uint64(out.DataType.Size)
 	p.walk(c.Shape, outStrides, func(ci, cstep, oi, ostep, n uint64) {
+		ci -= base
 		if out.Strings != nil {
 			for k := uint64(0); k < n; k++ {
 				out.Strings[oi+k*ostep] = c.Strings[ci+k*cstep]

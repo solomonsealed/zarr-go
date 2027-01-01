@@ -3,6 +3,7 @@ package zarr
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"slices"
@@ -60,7 +61,8 @@ type Array struct {
 	// noWrites, if set, is why the chunks cannot be written: their keys,
 	// in the store, are not all distinct.
 	noWrites error
-	indexes  *indexCache // nil without Options.ShardIndexCacheBytes
+	indexes  *indexCache  // nil without Options.ShardIndexCacheBytes
+	parts    atomic.Int32 // see readRaw
 
 	// For arrays opened from a store.
 	store Store
@@ -438,6 +440,7 @@ func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *N
 	// The pools of a shard's read nest in this one, so their store calls
 	// share one limit, and so do the inner chunks they decode.
 	io, coding := a.newLimiter(), a.newLimiter()
+	raw := a.pipe.uncompressed()
 	for t := range tasks {
 		if !p.do(func() error {
 			_, spec := a.chunkSpec(t.coords)
@@ -448,6 +451,9 @@ func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *N
 					return fmt.Errorf("zarr: reading shard %v: %w", t.coords, err)
 				}
 				return nil
+			}
+			if raw != nil {
+				return a.readRaw(p.ctx, raw, t, spec, out, outStrides)
 			}
 			data, ok, err := a.src.GetChunk(p.ctx, t.coords, ByteRange{})
 			if err != nil || !ok {
@@ -464,6 +470,67 @@ func (a *Array) readTasks(ctx context.Context, tasks iter.Seq[chunkTask], out *N
 		}
 	}
 	return p.wait()
+}
+
+// What an array knows about reading parts of its uncompressed chunks: it needs
+// a store that tells the size of the chunk with each part.
+const (
+	partsUntried int32 = iota
+	partsWork
+	partsUseless
+)
+
+// partGain is how many bytes a part has to save, beyond its own size, while
+// partsUntried. If the store does not tell the size, the part was read in vain
+// and the whole chunk takes another request. About this many bytes arrive in
+// the time of a request.
+const partGain = 1 << 20
+
+// readRaw reads the selected part of an uncompressed chunk into out. It asks
+// only for the bytes from the first selected element to the last one. But a
+// chunk of the wrong size has to be an error all the same: if the store does
+// not tell the right size with the part, or cannot return it, the whole chunk
+// is read and checked.
+func (a *Array) readRaw(ctx context.Context, b *bytesCodec, t chunkTask, spec ChunkSpec, out *NDArray, outStrides []uint64) error {
+	es := uint64(spec.DataType.Size)
+	lo, hi := t.proj.extent(spec.Shape)
+	size, part := int64(numElements(spec.Shape)*es), int64((hi-lo)*es)
+	known := a.parts.Load()
+	tried := known == partsWork && part < size || known == partsUntried && size-2*part >= partGain
+	if tried {
+		ctx, info := expectReport(ctx)
+		data, ok, err := a.src.GetChunk(ctx, t.coords, ByteRange{Offset: int64(lo * es), Length: part})
+		switch {
+		case errors.Is(err, ErrOutOfRange), errors.Is(err, errors.ErrUnsupported):
+		case err != nil || !ok:
+			return err
+		case info().Size == size && int64(len(data)) == part:
+			a.parts.CompareAndSwap(partsUntried, partsWork)
+			c, err := b.decode(data, spec.withShape([]uint64{hi - lo}), false, true)
+			if err != nil {
+				return err
+			}
+			c.Shape = spec.Shape
+			gatherFrom(out, outStrides, c, lo, t.proj)
+			return nil
+		}
+	}
+	reportCtx, info := expectReport(ctx)
+	data, ok, err := a.src.GetChunk(reportCtx, t.coords, ByteRange{})
+	if err != nil || !ok {
+		return err
+	}
+	c, err := b.decode(data, spec, false, true)
+	if err != nil {
+		return fmt.Errorf("zarr: decoding chunk %v: %w", t.coords, err)
+	}
+	if tried {
+		a.parts.Store(partsUseless) // as the chunk is fine
+	} else if info().Size == size {
+		a.parts.CompareAndSwap(partsUntried, partsWork)
+	}
+	gather(out, outStrides, c, t.proj)
+	return nil
 }
 
 // points validates coordinate lists and transposes them into points.

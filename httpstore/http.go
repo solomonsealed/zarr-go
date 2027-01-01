@@ -127,6 +127,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 			if err != nil {
 				return nil, true, err
 			}
+			reportValue(ctx, resp.Header, int64(len(data)))
 			return data, true, nil
 		}
 		// The server ignored the range and is sending the whole value.
@@ -138,7 +139,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		if err != nil {
 			return nil, true, err
 		}
-		reportETag(ctx, resp.Header)
+		reportValue(ctx, resp.Header, max(resp.ContentLength, 0))
 		return b, true, nil
 	case http.StatusPartialContent:
 		data, err := io.ReadAll(resp.Body)
@@ -148,7 +149,7 @@ func (s *HTTP) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, b
 		if err := checkRange(r, resp.Header.Get("Content-Range"), len(data)); err != nil {
 			return nil, true, fmt.Errorf("httpstore: GET %s: %w", shown, err)
 		}
-		reportETag(ctx, resp.Header)
+		reportValue(ctx, resp.Header, sizeOf(resp.Header))
 		return data, true, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
@@ -186,13 +187,41 @@ func do(client *http.Client, req *http.Request) (*http.Response, error) {
 	return client.Do(req)
 }
 
-// reportETag tells the array that reads a value which version of it a response
-// holds. A weak ETag can be the same for different bytes.
-func reportETag(ctx context.Context, h http.Header) {
-	if etag := h.Get("ETag"); !strings.HasPrefix(etag, "W/") {
-		zarr.ReportValue(ctx, zarr.ValueInfo{Version: etag})
+// reportValue tells the array that reads a value how many bytes it has, and
+// which version of it a response is of. A weak ETag can be the same for
+// different bytes.
+func reportValue(ctx context.Context, h http.Header, size int64) {
+	etag := h.Get("ETag")
+	if strings.HasPrefix(etag, "W/") {
+		etag = ""
 	}
+	zarr.ReportValue(ctx, zarr.ValueInfo{Version: etag, Size: size})
 }
+
+// sizeOf returns the size of the value that a 206 response is a part of, or 0
+// if it does not say.
+func sizeOf(h http.Header) int64 {
+	_, _, size, ok := parseContentRange(h.Get("Content-Range"))
+	if !ok {
+		return 0
+	}
+	return max(size, 0)
+}
+
+// ignoredRangeError says that a server ignored a range, and the value is too
+// long to take the range from it.
+type ignoredRangeError struct {
+	r     zarr.ByteRange
+	limit int64
+}
+
+func (e *ignoredRangeError) Error() string {
+	return fmt.Sprintf("httpstore: the server ignored the range (%v), and the value is longer than MaxIgnoredRange (%d bytes)", e.r, e.limit)
+}
+
+// Is makes it match errors.ErrUnsupported, so that arrays read uncompressed
+// chunks whole.
+func (e *ignoredRangeError) Is(target error) bool { return target == errors.ErrUnsupported }
 
 // DefaultMaxIgnoredRange is the MaxIgnoredRange of a store that leaves it
 // zero.
@@ -219,7 +248,7 @@ func readIgnoredRange(body io.Reader, r zarr.ByteRange, limit int64) ([]byte, er
 		return nil, err
 	}
 	if limit >= 0 && int64(len(data)) > limit {
-		return nil, fmt.Errorf("httpstore: the server ignored the range (%v), and the value is longer than MaxIgnoredRange (%d bytes)", r, limit)
+		return nil, &ignoredRangeError{r, limit}
 	}
 	return r.Slice(data)
 }

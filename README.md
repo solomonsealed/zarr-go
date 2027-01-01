@@ -135,6 +135,12 @@ them, what a compressor behind the shard may decompress to. It does not
 bound a selection, codec work buffers or intermediate data after a custom
 codec with unknown encoded size.
 
+**Parts of uncompressed chunks.** If a chunk is stored without a compressor,
+filter or checksum, a read asks only for the bytes from the first element it
+needs to the last one. The store has to report the size of the value
+(`ReportValue`), or a chunk of the wrong length would pass unnoticed: the stores
+of this module do, except `ZipStore`, whose checksum needs the whole chunk.
+
 **Sharding.** Reads fetch the shard index with one ranged request, then only
 the inner chunks a selection needs, coalescing nearby ones into one request
 as zarr-python does. Writes decode and re-encode only the inner chunks they
@@ -328,11 +334,12 @@ of the loop to stop before the next chunk is read.
 
 `NewArray(doc, src, opts)` opens an array from its metadata document and a
 `ChunkSource` that returns chunks by grid coordinates (with byte ranges, for
-partial shard reads); a `ChunkWriter` makes it writable. This is how
+parts of shards and of uncompressed chunks); a `ChunkWriter` makes it writable. This is how
 [icechunk-go](https://github.com/solomonsealed/icechunk-go) serves arrays from
 Icechunk repositories. A source that can name the versions of a chunk, or whose
 chunks never change, can say so with `ReportValue`, which saves requests for
-shard indexes (see [Sharding](#features)).
+shard indexes (see [Sharding](#features)). One that reports the size of each
+chunk saves reading large uncompressed ones whole.
 
 ## Limitations
 
