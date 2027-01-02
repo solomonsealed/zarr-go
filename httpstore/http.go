@@ -33,7 +33,8 @@ var _ zarr.Store = (*HTTP)(nil)
 type HTTP struct {
 	base   *url.URL // without a fragment
 	client *http.Client
-	// Header is added to every request (e.g. Authorization).
+	// Header is added to every request (e.g. Authorization). Set it before
+	// the store is in use: requests read it without a lock.
 	Header http.Header
 	// MaxIgnoredRange bounds what Get reads when a server ignores Range and
 	// answers a ranged request with the whole value (a 200). Get reads the
@@ -43,8 +44,6 @@ type HTTP struct {
 	// DefaultMaxIgnoredRange, and a negative value no limit. Reads of
 	// whole values are not limited.
 	MaxIgnoredRange int64
-
-	mu sync.Mutex
 
 	// For a store from NewObject: the object's URL, and the key it
 	// answers to.

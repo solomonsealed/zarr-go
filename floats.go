@@ -314,11 +314,8 @@ func (f *floatFormat) encodeE8M0(v float64, mode roundingMode, clamp bool) (uint
 	return uint64(e + 127), true
 }
 
-// Half precision shortcuts.
-var (
-	halfFormat     = floatFormats["float16"]
-	bfloat16Format = floatFormats["bfloat16"]
-)
+// Half precision shortcut.
+var halfFormat = floatFormats["float16"]
 
 func halfToFloat32(h uint16) float32 { return float32(halfFormat.decode(uint64(h))) }
 
