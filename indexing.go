@@ -107,13 +107,6 @@ func (s dimSel) len() uint64 {
 	return s.count
 }
 
-func (s dimSel) at(i uint64) uint64 {
-	if s.list != nil {
-		return s.list[i]
-	}
-	return s.start + i*s.step
-}
-
 func wrapIndex(i int64, n uint64, dim int) (uint64, error) {
 	v := i
 	if v < 0 {
